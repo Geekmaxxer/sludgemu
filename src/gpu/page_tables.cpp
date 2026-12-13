@@ -1648,7 +1648,7 @@ static ID3D12Resource* pool_tile(u32 tile, u64* offset) {
 // Maps new heaps of the pool into the views, and unmaps those retiring (empty, released once no view maps
 // them: gpu_tile_heap_retiring), so the views never name a released heap. A heap a view maps is neither
 // released nor replaced before the view unmaps it.
-static void map_pool_heaps() {
+static void map_pool_heaps(u32* unviewed, u32* unviewed_count) {
     for (u32 h = 0; h < GPU_TILE_MAX_HEAPS; h++) {
         D3D12_TILED_RESOURCE_COORDINATE at = {(h % POOL_VIEW_HEAPS) * GPU_TILE_HEAP_TILES, 0, 0, 0};
         D3D12_TILE_REGION_SIZE region = {GPU_TILE_HEAP_TILES, FALSE, 0, 0, 0};
@@ -1661,7 +1661,8 @@ static void map_pool_heaps() {
             g_pt.queue->UpdateTileMappings(view, 1, &at, &region, nullptr, 1, &unmapped, nullptr, &count,
                                            D3D12_TILE_MAPPING_FLAG_NONE);
             g_pt.pool_serials[h] = 0;
-            gpu_tile_heap_unviewed(h);
+            if (*unviewed_count < GPU_TILE_MAX_HEAPS)
+                unviewed[(*unviewed_count)++] = h;
         }
         if (!gpu_tile_heap_serial(h * GPU_TILE_HEAP_TILES))
             continue; // no heap there (a read without the pool's lock: one made since is mapped next time)
@@ -1674,6 +1675,12 @@ static void map_pool_heaps() {
                                        D3D12_TILE_MAPPING_FLAG_NONE);
         g_pt.pool_serials[h] = serial;
     }
+}
+
+static void release_unviewed_heaps(const u32* unviewed, u32* count) {
+    for (u32 i = 0; i < *count; i++)
+        gpu_tile_heap_unviewed(unviewed[i]);
+    *count = 0;
 }
 
 // Applies the pending segment mappings, a call per segment and heap. Page tables lock held.
@@ -2350,10 +2357,12 @@ static void flush_locked() {
     u64 total_bytes = prepare_units(prof ? &work_ticks : nullptr, prof ? &diff_ticks : nullptr);
     sort_uploads_by_tile();
     u32 upload_pos = 0;
+    u32 unviewed[GPU_TILE_MAX_HEAPS];
+    u32 unviewed_count = 0;
     if (total_bytes > PT_STAGING_CHUNK) {
         // Large upload bursts stream through <= 32 MiB copy lists so g_pt.staging stays within soft_cap
         // and CPU staging overlaps with GPU PCIe DMA.
-        map_pool_heaps();
+        map_pool_heaps(unviewed, &unviewed_count);
         while (upload_pos < s_uploads.count) {
             u32 end = upload_pos;
             u64 slice_bytes = 0;
@@ -2377,6 +2386,7 @@ static void flush_locked() {
                 u64 e0 = prof ? prof_now_qpc() : 0;
                 ID3D12CommandList* lists[] = {cl.list};
                 u64 number = gpu_queue_execute(g_pt.queue, g_pt.slot, 1, lists);
+                release_unviewed_heaps(unviewed, &unviewed_count);
                 if (prof)
                     exec_ticks += prof_now_qpc() - e0;
                 cl.submission = number;
@@ -2428,12 +2438,16 @@ static void flush_locked() {
         prof_record(PROF_PT_RECORD_UNITS, prof_qpc_to_us(rec_excl), 0, "gpu", "PTRecordUnits");
     }
     if (!copied && !g_pt.maps.count) {
+        if (unviewed_count) {
+            g_pt.last_submission = gpu_queue_execute(g_pt.queue, g_pt.slot, 0, nullptr);
+            release_unviewed_heaps(unviewed, &unviewed_count);
+        }
         release_freed_tiles(); // no mapping change pending: counted flushes unmapped them already
         if (prof && exec_ticks)
             prof_record(PROF_PT_EXECUTE, prof_qpc_to_us(exec_ticks), 0, "gpu", "PTExecute");
         return; // only units waiting for devices
     }
-    map_pool_heaps(); // before copies reach new tiles through the view
+    map_pool_heaps(unviewed, &unviewed_count); // before copies reach new tiles through the view
     // A page changed several times since the last flush has several maps: each maps what the page shows
     // now, so their order doesn't matter.
     for (u32 i = 0; i < g_pt.maps.count; i++) {
@@ -2447,6 +2461,7 @@ static void flush_locked() {
         prof_record(PROF_PT_APPLY_MAPS, prof_qpc_to_us(pt_t3 - pt_t2), 0, "gpu", "PTApplyMaps");
     ID3D12CommandList* lists[] = {l.list};
     u64 number = gpu_queue_execute(g_pt.queue, g_pt.slot, copied ? 1 : 0, lists); // after the mappings
+    release_unviewed_heaps(unviewed, &unviewed_count);
     release_freed_tiles(); // their unmapping is counted now
     if (prof)
         prof_record(PROF_PT_EXECUTE, prof_qpc_to_us(exec_ticks + (prof_now_qpc() - pt_t3)), 0, "gpu",
