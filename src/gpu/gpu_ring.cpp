@@ -8,8 +8,9 @@
 // How often gpu_ring_trim looks at a ring: long enough that the bursts of one loading phase count as one.
 #define RING_LOOK_PERIOD_MS 4000
 
-// Bytes of ring buffers (memory reports), [0] default heaps, [1] upload heaps: the rings' current
-// buffers, and every buffer until it is destroyed (retired ones live on until the GPU is done with them).
+// Bytes of ring buffers (memory reports), [0] VRAM (default / GPU_UPLOAD heaps), [1] system memory
+// (upload heaps): the rings' current buffers, and every buffer until it is destroyed (retired ones live
+// on until the GPU is done with them).
 static volatile s64 g_ring_current[2];
 static volatile s64 g_ring_alive[2];
 
@@ -66,7 +67,7 @@ static void count_buffer(ID3D12Resource* buffer, u32 kind, u64 bytes) {
 
 // Gives up a ring's buffer, once the GPU is done with it.
 static void retire_buffer(GpuRing* r) {
-    InterlockedAdd64(&g_ring_current[r->upload ? 1 : 0], -(s64)r->space.size);
+    InterlockedAdd64(&g_ring_current[r->in_local ? 0 : 1], -(s64)r->space.size);
     gpu_retire(r->buffer);
 }
 
@@ -98,12 +99,23 @@ static bool create(GpuRing* r, u64 size) {
     ID3D12Resource* buffer = nullptr;
     u8* mapped = nullptr;
     HRESULT hr = E_FAIL;
+    bool in_local = !r->upload;
     if (r->upload && !ring_is_uma()) {
-        D3D12_HEAP_PROPERTIES wc_l0 = {D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE,
-                                       D3D12_MEMORY_POOL_L0, 0, 0};
-        hr = gpu_device()->CreateCommittedResource3(&wc_l0, D3D12_HEAP_FLAG_NONE, &desc,
-                                                    D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr, 0,
-                                                    nullptr, IID_PPV_ARGS(&buffer));
+        if (gpu_upload_heap()) {
+            D3D12_HEAP_PROPERTIES gpu_up = {D3D12_HEAP_TYPE_GPU_UPLOAD};
+            hr = gpu_device()->CreateCommittedResource3(&gpu_up, D3D12_HEAP_FLAG_NONE, &desc,
+                                                        D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr, 0,
+                                                        nullptr, IID_PPV_ARGS(&buffer));
+            if (SUCCEEDED(hr))
+                in_local = true;
+        }
+        if (FAILED(hr)) {
+            D3D12_HEAP_PROPERTIES wc_l0 = {D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE,
+                                           D3D12_MEMORY_POOL_L0, 0, 0};
+            hr = gpu_device()->CreateCommittedResource3(&wc_l0, D3D12_HEAP_FLAG_NONE, &desc,
+                                                        D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr, 0,
+                                                        nullptr, IID_PPV_ARGS(&buffer));
+        }
     }
     if (FAILED(hr)) {
         hr = gpu_device()->CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc,
@@ -111,7 +123,8 @@ static bool create(GpuRing* r, u64 size) {
                                                     nullptr, IID_PPV_ARGS(&buffer));
     }
     if (SUCCEEDED(hr) && r->upload) {
-        hr = buffer->Map(0, nullptr, (void**)&mapped);
+        D3D12_RANGE none = {0, 0};
+        hr = buffer->Map(0, &none, (void**)&mapped);
         if (FAILED(hr))
             buffer->Release();
     }
@@ -123,11 +136,13 @@ static bool create(GpuRing* r, u64 size) {
     gpu_set_name(buffer, "GPU ring (%llu MiB)", size >> 20);
     if (r->buffer)
         retire_buffer(r); // what was handed out from it is kept alive by its users' references
-    InterlockedAdd64(&g_ring_current[r->upload ? 1 : 0], (s64)size);
-    count_buffer(buffer, r->upload ? 1 : 0, size);
+    u32 kind = in_local ? 0 : 1;
+    InterlockedAdd64(&g_ring_current[kind], (s64)size);
+    count_buffer(buffer, kind, size);
     r->buffer = buffer;
     r->mapped = mapped;
     r->address = buffer->GetGPUVirtualAddress();
+    r->in_local = in_local;
     ring_space_move(&r->space, size);
     return true;
 }
