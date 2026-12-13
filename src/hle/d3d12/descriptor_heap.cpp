@@ -1561,7 +1561,6 @@ void console_descriptor_tick() {
 // A descriptor shadow buffer of `bytes`, mapped for good (upload heap memory is write-combined: written,
 // never read back). Created zeroed: no view in any slot.
 static ID3D12Resource* create_shadow_buffer(u64 bytes, u8** mapped) {
-    D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_UPLOAD};
     D3D12_RESOURCE_DESC1 desc = {};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
     desc.Width = bytes;
@@ -1571,11 +1570,22 @@ static ID3D12Resource* create_shadow_buffer(u64 bytes, u8** mapped) {
     desc.SampleDesc.Count = 1;
     desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     ID3D12Resource* shadow = nullptr;
-    HRESULT hr = gpu_device()->CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                                        D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr, 0,
-                                                        nullptr, IID_PPV_ARGS(&shadow));
+    HRESULT hr = E_FAIL;
+    if (gpu_upload_heap()) {
+        D3D12_HEAP_PROPERTIES gpu_up = {D3D12_HEAP_TYPE_GPU_UPLOAD};
+        hr = gpu_device()->CreateCommittedResource3(&gpu_up, D3D12_HEAP_FLAG_NONE, &desc,
+                                                    D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr, 0,
+                                                    nullptr, IID_PPV_ARGS(&shadow));
+    }
+    if (FAILED(hr)) {
+        D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_UPLOAD};
+        hr = gpu_device()->CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                    D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr, 0,
+                                                    nullptr, IID_PPV_ARGS(&shadow));
+    }
     if (SUCCEEDED(hr)) {
-        hr = shadow->Map(0, nullptr, (void**)mapped);
+        D3D12_RANGE none = {0, 0}; // write-combined: written, never read back
+        hr = shadow->Map(0, &none, (void**)mapped);
         if (FAILED(hr)) {
             shadow->Release();
             shadow = nullptr;

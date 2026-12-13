@@ -340,7 +340,6 @@ bool console_allocator_scratch(ConsoleCommandAllocator* self, u64 size, ID3D12Re
 #define UPLOAD_BYTES KiB(64)
 
 static ID3D12Resource* upload_buffer(u32 size, u8** cpu) {
-    D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_UPLOAD};
     D3D12_RESOURCE_DESC1 desc = {};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
     desc.Width = size;
@@ -350,9 +349,19 @@ static ID3D12Resource* upload_buffer(u32 size, u8** cpu) {
     desc.SampleDesc.Count = 1;
     desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     ID3D12Resource* buffer = nullptr;
-    HRESULT hr = gpu_device()->CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                                        D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr, 0,
-                                                        nullptr, IID_PPV_ARGS(&buffer));
+    HRESULT hr = E_FAIL;
+    if (gpu_upload_heap()) {
+        D3D12_HEAP_PROPERTIES gpu_up = {D3D12_HEAP_TYPE_GPU_UPLOAD};
+        hr = gpu_device()->CreateCommittedResource3(&gpu_up, D3D12_HEAP_FLAG_NONE, &desc,
+                                                    D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr, 0,
+                                                    nullptr, IID_PPV_ARGS(&buffer));
+    }
+    if (FAILED(hr)) {
+        D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_UPLOAD};
+        hr = gpu_device()->CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                    D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr, 0,
+                                                    nullptr, IID_PPV_ARGS(&buffer));
+    }
     void* mapped = nullptr;
     if (SUCCEEDED(hr)) {
         D3D12_RANGE none = {0, 0}; // never read by the CPU
