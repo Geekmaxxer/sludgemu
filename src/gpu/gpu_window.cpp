@@ -249,29 +249,76 @@ static MemBlock window_extent(const MemBlock& block, u64 address, u64 size) {
     // cover what is accessed and back nothing more (memory only the GPU uses stays in video memory).
     // Lazily-committed virtual ranges use an 8 MiB granule for coherent sections (and
     // LAZY_COMMIT_GRANULE for GPU-local sections, whose commits happen a granule at a time) so
-    // opening a GPU window doesn't over-commit and pin untouched pages on 16 GiB hosts.
+    // opening a GPU window doesn't over-commit and pin untouched pages on 16 GiB hosts. When a
+    // lazy GPU-local window merges with an existing private window, adjacent already-committed
+    // slices are absorbed first (without committing new pages), and if it still grows past the
+    // replaced window it doubles geometrically up to WINDOW_GRANULE to avoid quadratic
+    // overlapping-heap churn while leaving coherent sections and unmerged 1 MiB windows untouched.
     u32 chunk;
     u64 chunk_offset;
     bool linear = mem_linear_location(block.host, &chunk, &chunk_offset);
     MemRange mr;
     bool has_mr = !linear && mem_query_range((const void*)address, &mr);
+    bool lazy_gpu_local =
+        !linear && has_mr && (mr.flags & MEM_RANGE_LAZY) && (mr.flags & MEM_RANGE_GPU_LOCAL);
     u64 granule = gpu_window_granule(linear, has_mr, has_mr ? mr.flags : 0);
-    u64 block_end = (u64)block.base + block.size;
+    u64 block_base = (u64)block.base;
+    u64 block_end = block_base + block.size;
     u64 lo = ALIGN_DOWN(address, granule);
     u64 hi = ALIGN_UP(address + size, granule);
-    lo = lo > (u64)block.base ? lo : (u64)block.base;
+    lo = lo > block_base ? lo : block_base;
     hi = hi < block_end ? hi : block_end;
+    u64 orig_lo = lo;
+    u64 orig_hi = hi;
+    bool merged_private = false;
+    u64 max_replaced = 0;
+    auto absorb = [&]() -> bool {
+        bool grew = false;
+        for (u32 i = windows_at_or_below(hi - 1); i-- > 0 && g_windows.list.entries[i].end > lo;) {
+            const Window& e = g_windows.list.entries[i];
+            if (e.own_heap) {
+                merged_private = true;
+                u64 esize = e.end - e.base;
+                if (esize > max_replaced)
+                    max_replaced = esize;
+            }
+            if (e.base < lo) {
+                lo = e.base;
+                grew = true;
+            }
+            if (e.end > hi) {
+                hi = e.end;
+                grew = true;
+            }
+        }
+        return grew;
+    };
     AcquireSRWLockShared(&g_windows.lock);
-    for (u32 i = windows_at_or_below(hi - 1); i-- > 0 && g_windows.list.entries[i].end > lo;) {
-        if (g_windows.list.entries[i].base < lo)
-            lo = g_windows.list.entries[i].base;
-        if (g_windows.list.entries[i].end > hi)
-            hi = g_windows.list.entries[i].end;
+    while (absorb()) {
     }
     ReleaseSRWLockShared(&g_windows.lock);
-    lo = lo > (u64)block.base ? lo : (u64)block.base; // a translation can't reach past its block
+    if (lazy_gpu_local && merged_private) {
+        u64 span_cap = (hi - lo) + WINDOW_GRANULE;
+        if (span_cap > MiB(256))
+            span_cap = MiB(256);
+        mem_committed_span((const void*)address, lo, hi, granule, span_cap, &lo, &hi);
+        lo = lo > block_base ? lo : block_base;
+        hi = hi < block_end ? hi : block_end;
+        AcquireSRWLockShared(&g_windows.lock);
+        while (absorb()) {
+        }
+        u64 before_lo = lo;
+        u64 before_hi = hi;
+        gpu_window_merge_grow(&lo, &hi, orig_lo, orig_hi, max_replaced, granule, block_base, block_end);
+        if (lo != before_lo || hi != before_hi) {
+            while (absorb()) {
+            }
+        }
+        ReleaseSRWLockShared(&g_windows.lock);
+    }
+    lo = lo > block_base ? lo : block_base; // a translation can't reach past its block
     hi = hi < block_end ? hi : block_end;
-    return {(u8*)lo, hi - lo, block.host + (lo - (u64)block.base)};
+    return {(u8*)lo, hi - lo, block.host + (lo - block_base)};
 }
 
 // Set after the runtime reports that opening a heap over host memory is unavailable.

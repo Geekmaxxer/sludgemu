@@ -2338,6 +2338,127 @@ static void test_gpu_window_granule() {
     CHECK(gpu_window_granule(false, false, 0) == MiB(64));
 }
 
+static void test_committed_span() {
+    MemAddressLimits limits = {};
+    limits.alignment = LAZY_COMMIT_GRANULE;
+    u8* sec = (u8*)mem_alloc_virtual(nullptr, MiB(16), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, limits,
+                                     MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS | MEM_RANGE_GPU_LOCAL, 0);
+    CHECK(sec != nullptr);
+    if (sec) {
+        // Commit [0, 4 MiB) and [6, 8 MiB), leaving [4, 6 MiB) and [8, 16 MiB) uncommitted.
+        for (u32 m = 0; m < 4; m++)
+            ((volatile u8*)sec)[MiB(m)] = (u8)(m + 1);
+        for (u32 m = 6; m < 8; m++)
+            ((volatile u8*)sec)[MiB(m)] = (u8)(m + 1);
+        CHECK(mem_backing_host_ptr(sec + MiB(4), PAGE, false) == nullptr);
+        CHECK(mem_backing_host_ptr(sec + MiB(8), PAGE, false) == nullptr);
+
+        u64 lo = 0, hi = 0;
+        CHECK(mem_committed_span(sec + MiB(2), (u64)(sec + MiB(2)), (u64)(sec + MiB(3)), LAZY_COMMIT_GRANULE,
+                                 WINDOW_GRANULE, &lo, &hi));
+        CHECK(lo == (u64)sec && hi == (u64)(sec + MiB(4)));
+        // Expanding across committed slices must never commit adjacent untouched slices.
+        CHECK(mem_backing_host_ptr(sec + MiB(4), PAGE, false) == nullptr);
+        CHECK(mem_backing_host_ptr(sec + MiB(8), PAGE, false) == nullptr);
+
+        // max_span cap stops expansion at 2 MiB.
+        CHECK(mem_committed_span(sec + MiB(2), (u64)(sec + MiB(2)), (u64)(sec + MiB(3)), LAZY_COMMIT_GRANULE,
+                                 MiB(2), &lo, &hi));
+        CHECK(hi - lo == MiB(2) && lo == (u64)(sec + MiB(1)) && hi == (u64)(sec + MiB(3)));
+
+        // Uncommitted holes stop both backward and forward expansion.
+        CHECK(mem_committed_span(sec + MiB(6), (u64)(sec + MiB(6)), (u64)(sec + MiB(7)), LAZY_COMMIT_GRANULE,
+                                 WINDOW_GRANULE, &lo, &hi));
+        CHECK(lo == (u64)(sec + MiB(6)) && hi == (u64)(sec + MiB(8)));
+
+        // Invalid bounds / null outputs rejected.
+        CHECK(!mem_committed_span(sec, (u64)(sec + MiB(2)), (u64)(sec + MiB(2)), LAZY_COMMIT_GRANULE,
+                                  WINDOW_GRANULE, &lo, &hi));
+        CHECK(!mem_committed_span(sec, (u64)sec, (u64)(sec + MiB(1)), LAZY_COMMIT_GRANULE, WINDOW_GRANULE,
+                                  nullptr, &hi));
+        CHECK(mem_release(sec));
+    }
+
+    // Placeholder ranges return false.
+    MemAddressLimits ph_limits = {};
+    u8* ph = (u8*)mem_reserve_placeholder(MiB(1), ph_limits, 0, PAGE_READWRITE, 0);
+    CHECK(ph != nullptr);
+    if (ph) {
+        u64 lo = 0, hi = 0;
+        CHECK(!mem_committed_span(ph, (u64)ph, (u64)(ph + PAGE), LAZY_COMMIT_GRANULE, WINDOW_GRANULE, &lo,
+                                  &hi));
+        CHECK(mem_release(ph));
+    }
+}
+
+static void test_gpu_window_merge_grow() {
+    const u64 base = 0x500000000ull;
+    const u64 block_end = base + MiB(128);
+    const u64 g = LAZY_COMMIT_GRANULE;
+
+    // Non-growth no-ops: span <= max_replaced or already at WINDOW_GRANULE.
+    u64 lo = base, hi = base + MiB(4);
+    gpu_window_merge_grow(&lo, &hi, base, base + MiB(4), MiB(4), g, base, block_end);
+    CHECK(lo == base && hi == base + MiB(4));
+
+    lo = base;
+    hi = base + WINDOW_GRANULE;
+    gpu_window_merge_grow(&lo, &hi, base + MiB(32), base + WINDOW_GRANULE, MiB(32), g, base, block_end);
+    CHECK(lo == base && hi == base + WINDOW_GRANULE);
+
+    // Upward geometric progression: 1 -> 2 -> 4 -> 8 -> 16 -> 32 -> 64 MiB.
+    u64 cur = MiB(1);
+    u32 steps = 0;
+    while (cur < WINDOW_GRANULE) {
+        lo = base;
+        hi = base + cur + g;
+        gpu_window_merge_grow(&lo, &hi, base + cur, base + cur + g, cur, g, base, block_end);
+        CHECK(lo == base && hi == base + cur * 2);
+        cur = hi - lo;
+        steps++;
+    }
+    CHECK(cur == WINDOW_GRANULE && steps == 6);
+
+    // Upward clamp at block_end.
+    lo = base;
+    hi = base + MiB(5);
+    gpu_window_merge_grow(&lo, &hi, base + MiB(4), base + MiB(5), MiB(4), g, base, base + MiB(6));
+    CHECK(lo == base && hi == base + MiB(6));
+
+    // Downward merge grows downward, then clamps at block_base.
+    lo = base + MiB(9);
+    hi = base + MiB(14);
+    gpu_window_merge_grow(&lo, &hi, base + MiB(9), base + MiB(10), MiB(4), g, base, block_end);
+    CHECK(lo == base + MiB(6) && hi == base + MiB(14));
+
+    lo = base + MiB(1);
+    hi = base + MiB(6);
+    gpu_window_merge_grow(&lo, &hi, base + MiB(1), base + MiB(2), MiB(4), g, base, block_end);
+    CHECK(lo == base && hi == base + MiB(6));
+
+    // Crossing past WINDOW_GRANULE steps by WINDOW_LARGE_STEP instead of linear 1 MiB merges.
+    lo = base;
+    hi = base + MiB(65);
+    gpu_window_merge_grow(&lo, &hi, base + MiB(64), base + MiB(65), MiB(64), g, base, block_end);
+    CHECK(lo == base && hi == base + MiB(80));
+
+    lo = base;
+    hi = base + MiB(65);
+    gpu_window_merge_grow(&lo, &hi, base + MiB(60), base + MiB(65), MiB(60), g, base, block_end);
+    CHECK(lo == base && hi == base + MiB(76));
+
+    lo = base;
+    hi = base + MiB(81);
+    gpu_window_merge_grow(&lo, &hi, base + MiB(80), base + MiB(81), MiB(80), g, base, block_end);
+    CHECK(lo == base && hi == base + MiB(96));
+
+    // Downward crossing past WINDOW_GRANULE expands downward cleanly.
+    lo = base + MiB(31);
+    hi = base + MiB(96);
+    gpu_window_merge_grow(&lo, &hi, base + MiB(31), base + MiB(32), MiB(64), g, base, block_end);
+    CHECK(lo == base + MiB(16) && hi == base + MiB(96));
+}
+
 static void test_committed_bitmap_and_ranges() {
     mem_add_write_listener(on_write);
     MemAddressLimits limits = {};
@@ -3294,6 +3415,8 @@ int main(int argc, char** argv) {
     test_mapped_copy_and_bound_ptr();
     test_committed_bitmap_and_ranges();
     test_gpu_window_granule();
+    test_committed_span();
+    test_gpu_window_merge_grow();
     test_nonmonotonic_frame_watch();
     test_backing_host_ptr();
     test_frame_aliases_many();

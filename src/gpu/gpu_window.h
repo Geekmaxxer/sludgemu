@@ -35,6 +35,50 @@ inline u64 gpu_window_granule(bool linear, bool has_range, u32 range_flags) {
     return WINDOW_GRANULE;
 }
 
+// Geometric growth when a lazy GPU-local private window merges with an existing window: avoids
+// quadratic 1 -> 2 -> ... -> N MiB overlapping heaps (which stay pinned by persistent descriptors)
+// while keeping unmerged 1 MiB lazy windows small. Below WINDOW_GRANULE, merges double up to
+// WINDOW_GRANULE; once a window crosses WINDOW_GRANULE, merges step by WINDOW_LARGE_STEP so pools
+// past 64 MiB don't revert to linear 1 MiB orphans. Unit-tested in tests/memory_test.cpp.
+#define WINDOW_LARGE_STEP MiB(16)
+inline void gpu_window_merge_grow(u64* lo_io, u64* hi_io, u64 orig_lo, u64 orig_hi, u64 max_replaced,
+                                  u64 granule, u64 block_base, u64 block_end) {
+    if (!lo_io || !hi_io || !max_replaced || !granule)
+        return;
+    u64 lo = *lo_io;
+    u64 hi = *hi_io;
+    if (lo >= hi)
+        return;
+    u64 span = hi - lo;
+    if (span <= max_replaced)
+        return;
+    u64 target;
+    if (max_replaced < WINDOW_GRANULE / 2) {
+        target = ALIGN_UP(max_replaced * 2, granule);
+        if (target > WINDOW_GRANULE)
+            target = WINDOW_GRANULE;
+    } else if (span <= WINDOW_GRANULE) {
+        target = WINDOW_GRANULE;
+    } else {
+        u64 next = max_replaced + WINDOW_LARGE_STEP;
+        u64 min_next = span + WINDOW_LARGE_STEP / 2;
+        target = ALIGN_UP(next > min_next ? next : min_next, granule);
+    }
+    if (target <= span)
+        return;
+    u64 add = target - span;
+    bool grew_up = !(hi > orig_hi && lo == orig_lo);
+    if (grew_up) {
+        u64 room = block_end > hi ? block_end - hi : 0;
+        hi += add < room ? add : room;
+    } else {
+        u64 room = lo > block_base ? lo - block_base : 0;
+        lo -= add < room ? add : room;
+    }
+    *lo_io = lo;
+    *hi_io = hi;
+}
+
 // Translates title GPU addresses [address, address + size) to a window over title memory. Fails
 // (logged) if the range isn't mapped or isn't inside one block of title memory. Frames mapped there that
 // nothing has written yet get system memory (and may form a block then).

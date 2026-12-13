@@ -406,6 +406,12 @@ bool mem_bound_physical_block(const void* addr, u64 size, MemBlock* out);
 // Returns nullptr for placeholder ranges or untracked/out-of-bounds addresses.
 u8* mem_backing_host_ptr(const void* va, u64 size, bool bind);
 
+// Expands [lo_in, hi_in) within the non-placeholder tracked range containing `addr` across adjacent
+// already-committed `step`-sized slices up to `max_span` bytes (at least `hi_in - lo_in`). Never
+// commits any new pages. Returns false for placeholder ranges, untracked addresses, or invalid bounds.
+bool mem_committed_span(const void* addr, u64 lo_in, u64 hi_in, u64 step, u64 max_span, u64* lo_out,
+                        u64* hi_out);
+
 // The frames mapped at `count` pages from `va` in a placeholder range, by page number
 // (MEM_INVALID_PFN where nothing is mapped). False if the pages aren't all in one placeholder range.
 bool mem_frames_at(const void* va, u64 count, u64* pfns);
