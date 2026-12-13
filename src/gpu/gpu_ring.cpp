@@ -1,6 +1,7 @@
 #include "gpu/gpu_ring.h"
 
 #include "common/log.h"
+#include "gpu/upload_attempt.h"
 
 #define RING_MIN_SIZE MiB(16)
 // A ring this large means the GPU is far behind the submissions using it (or blocked on later work).
@@ -60,9 +61,10 @@ static void count_buffer(ID3D12Resource* buffer, u32 kind, u64 bytes) {
     counter->kind = kind;
     counter->bytes = bytes;
     InterlockedAdd64(&g_ring_alive[kind], (s64)bytes);
-    if (FAILED(buffer->SetPrivateDataInterface(k_buffer_bytes_guid, counter)))
-        InterlockedAdd64(&g_ring_alive[kind], -(s64)bytes); // not counted past its retirement then
-    counter->Release();                                     // the buffer's reference is the one left
+    // On failure the buffer holds no reference: the Release below drops the last one, which is what
+    // decrements the counter (exactly once; an extra manual decrement here double-counted).
+    (void)buffer->SetPrivateDataInterface(k_buffer_bytes_guid, counter);
+    counter->Release(); // the buffer's reference is the one left (or the last one, on failure)
 }
 
 // Gives up a ring's buffer, once the GPU is done with it.
@@ -86,7 +88,6 @@ static bool ring_is_uma() {
 }
 
 static bool create(GpuRing* r, u64 size) {
-    D3D12_HEAP_PROPERTIES heap = {r->upload ? D3D12_HEAP_TYPE_UPLOAD : D3D12_HEAP_TYPE_DEFAULT};
     D3D12_RESOURCE_DESC1 desc = {};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
     desc.Width = size;
@@ -96,38 +97,21 @@ static bool create(GpuRing* r, u64 size) {
     desc.SampleDesc.Count = 1;
     desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     desc.Flags = r->upload ? D3D12_RESOURCE_FLAG_NONE : D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    ID3D12Resource* buffer = nullptr;
     u8* mapped = nullptr;
-    HRESULT hr = E_FAIL;
-    bool in_local = !r->upload;
-    if (r->upload && !ring_is_uma()) {
-        if (gpu_upload_heap()) {
-            D3D12_HEAP_PROPERTIES gpu_up = {D3D12_HEAP_TYPE_GPU_UPLOAD};
-            hr = gpu_device()->CreateCommittedResource3(&gpu_up, D3D12_HEAP_FLAG_NONE, &desc,
-                                                        D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr, 0,
-                                                        nullptr, IID_PPV_ARGS(&buffer));
-            if (SUCCEEDED(hr))
-                in_local = true;
-        }
-        if (FAILED(hr)) {
-            D3D12_HEAP_PROPERTIES wc_l0 = {D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE,
-                                           D3D12_MEMORY_POOL_L0, 0, 0};
-            hr = gpu_device()->CreateCommittedResource3(&wc_l0, D3D12_HEAP_FLAG_NONE, &desc,
-                                                        D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr, 0,
-                                                        nullptr, IID_PPV_ARGS(&buffer));
-        }
-    }
-    if (FAILED(hr)) {
-        hr = gpu_device()->CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                                    D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr, 0,
-                                                    nullptr, IID_PPV_ARGS(&buffer));
-    }
-    if (SUCCEEDED(hr) && r->upload) {
-        D3D12_RANGE none = {0, 0};
-        hr = buffer->Map(0, &none, (void**)&mapped);
-        if (FAILED(hr))
-            buffer->Release();
-    }
+    // Shared attempt policy (gpu/upload_attempt.h): GPU_UPLOAD, then write-combined L0, then a
+    // standard upload heap for upload rings; UMA and non-upload rings try only their one heap.
+    // Nothing is counted until an attempt succeeds.
+    UploadHeapAttemptSpec specs[3];
+    u32 spec_count = upload_heap_attempt_specs(r->upload, r->upload && ring_is_uma(), gpu_upload_heap(),
+                                               true, specs);
+    UploadHeapDeviceCtx ctx = {gpu_device(), &desc, (void**)&mapped, r->upload};
+    UploadHeapOps ops = {upload_heap_device_create, upload_heap_device_map, upload_heap_device_release,
+                         gpu_device_lost, &ctx};
+    void* resource = nullptr;
+    UploadHeapAttemptSpec chosen = specs[0];
+    HRESULT hr = run_upload_heap_attempts(specs, spec_count, ops, &resource, &chosen);
+    ID3D12Resource* buffer = (ID3D12Resource*)resource;
+    bool in_local = chosen.local;
     if (FAILED(hr)) {
         if (!gpu_device_lost(hr))
             LOG_E("gpu", "cannot create a %llu MiB GPU ring (0x%08lx)", size >> 20, (unsigned long)hr);

@@ -15,6 +15,7 @@
 #include "gpu/gpu.h"
 #include "gpu/gpu_window.h"
 #include "gpu/page_tables.h"
+#include "gpu/upload_attempt.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/d3d12_tables.h"
 #include "hle/d3d12/view_records.h"
@@ -1569,28 +1570,15 @@ static ID3D12Resource* create_shadow_buffer(u64 bytes, u8** mapped) {
     desc.MipLevels = 1;
     desc.SampleDesc.Count = 1;
     desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    ID3D12Resource* shadow = nullptr;
-    HRESULT hr = E_FAIL;
-    if (gpu_upload_heap()) {
-        D3D12_HEAP_PROPERTIES gpu_up = {D3D12_HEAP_TYPE_GPU_UPLOAD};
-        hr = gpu_device()->CreateCommittedResource3(&gpu_up, D3D12_HEAP_FLAG_NONE, &desc,
-                                                    D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr, 0,
-                                                    nullptr, IID_PPV_ARGS(&shadow));
-    }
-    if (FAILED(hr)) {
-        D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_UPLOAD};
-        hr = gpu_device()->CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                                    D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr, 0,
-                                                    nullptr, IID_PPV_ARGS(&shadow));
-    }
-    if (SUCCEEDED(hr)) {
-        D3D12_RANGE none = {0, 0}; // write-combined: written, never read back
-        hr = shadow->Map(0, &none, (void**)mapped);
-        if (FAILED(hr)) {
-            shadow->Release();
-            shadow = nullptr;
-        }
-    }
+    // Shared attempt policy (gpu/upload_attempt.h): GPU_UPLOAD when supported, then upload heap.
+    UploadHeapAttemptSpec specs[3];
+    u32 spec_count = upload_heap_attempt_specs(true, false, gpu_upload_heap(), false, specs);
+    UploadHeapDeviceCtx ctx = {gpu_device(), &desc, (void**)mapped, true};
+    UploadHeapOps ops = {upload_heap_device_create, upload_heap_device_map, upload_heap_device_release,
+                         gpu_device_lost, &ctx};
+    void* resource = nullptr;
+    HRESULT hr = run_upload_heap_attempts(specs, spec_count, ops, &resource, nullptr);
+    ID3D12Resource* shadow = (ID3D12Resource*)resource;
     if (FAILED(hr)) {
         LOG_E("d3d12", "cannot create a %llu KiB descriptor shadow (0x%08lx)", bytes >> 10, (unsigned long)hr);
         return nullptr;
