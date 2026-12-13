@@ -50,6 +50,10 @@ static void test_entry_encoding() {
           !pt_entry_mapped(PT_ENTRY_PREFER_WINDOW));
     CHECK(pt_entry_tile(tile_entry(0, false)) == 0 && pt_entry_tile(tile_entry(41, true)) == 41);
     CHECK(pt_entry_tile(tile_entry(41, true) | PT_ENTRY_PARTIAL_WRITE) == 41);
+    CHECK(pt_entry_tile(tile_entry(41, true) | PT_ENTRY_SPLIT) == 41);
+    CHECK(pt_entry_tile(tile_entry(41, false) | PT_ENTRY_SPLIT | PT_ENTRY_PARTIAL_WRITE) == 41);
+    CHECK(!pt_entry_mapped(PT_ENTRY_WINDOW | PT_ENTRY_SPLIT));
+    CHECK(pt_entry_tile(PT_ENTRY_WINDOW | PT_ENTRY_SPLIT) == PT_NO_TILE);
     CHECK(pt_entry_tile(PT_ENTRY_STALE) == PT_NO_TILE &&
           pt_entry_tile(PT_ENTRY_PREFER_WINDOW) == PT_NO_TILE && pt_entry_tile(0) == PT_NO_TILE);
 }

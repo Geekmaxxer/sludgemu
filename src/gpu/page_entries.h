@@ -31,11 +31,14 @@
 // that views writing the page are served as it is (the title made it GPU read-only: they read it).
 // PARTIAL_WRITE marks a writable tile whose GPU write views cover only a subset of its 4 KiB host sub-pages,
 // so subsequent GPU writes check whether they widen the unit's write sub-page mask.
-#define PT_ENTRY_PREFER_WINDOW 0x3FFFFFFCu
-#define PT_ENTRY_WINDOW        0x3FFFFFFDu
-#define PT_ENTRY_EMPTY         0x3FFFFFFEu
-#define PT_ENTRY_STALE         0x3FFFFFFFu
-#define PT_ENTRY_VALUE         0x3FFFFFFFu
+// SPLIT marks a 64 KiB page serving byte-disjoint subranges via both a page-table tile and a GPU window;
+// lock-free fast paths re-enter under g_pt.lock for exact subrange routing.
+#define PT_ENTRY_PREFER_WINDOW 0x1FFFFFFCu
+#define PT_ENTRY_WINDOW        0x1FFFFFFDu
+#define PT_ENTRY_EMPTY         0x1FFFFFFEu
+#define PT_ENTRY_STALE         0x1FFFFFFFu
+#define PT_ENTRY_VALUE         0x1FFFFFFFu
+#define PT_ENTRY_SPLIT         0x20000000u
 #define PT_ENTRY_PARTIAL_WRITE 0x40000000u
 #define PT_ENTRY_WRITABLE      0x80000000u
 

@@ -114,11 +114,85 @@ struct Counters {
     u64 clipped; // pages GPU write views reach that the title made GPU read-only (resolved for reading)
 };
 
+static inline bool is_lazy_gpu_local(const MemRange& r) {
+    return (r.flags & (MEM_RANGE_GPU_LOCAL | MEM_RANGE_SECTION | MEM_RANGE_LAZY)) ==
+               (MEM_RANGE_GPU_LOCAL | MEM_RANGE_SECTION | MEM_RANGE_LAZY) &&
+           !(r.flags & MEM_RANGE_PLACEHOLDER);
+}
+
+struct ByteRange {
+    u32 lo; // [0, MEM_PAGE_SIZE)
+    u32 hi; // (lo, MEM_PAGE_SIZE]
+};
+
+#define SPLIT_MAX_RANGES 8u
+struct SplitPage {
+    ByteRange tiled[SPLIT_MAX_RANGES];
+    ByteRange win[SPLIT_MAX_RANGES];
+    u8 tiled_count;
+    u8 win_count;
+};
+
+static inline void page_byte_range(u64 page_va, u64 req_va, u64 req_size, u32* lo_out, u32* hi_out) {
+    if (!req_size) {
+        *lo_out = 0;
+        *hi_out = MEM_PAGE_SIZE;
+        return;
+    }
+    u64 lo = req_va > page_va ? req_va - page_va : 0;
+    u64 req_end = req_va + req_size;
+    u64 page_end = page_va + MEM_PAGE_SIZE;
+    u64 hi = req_end < page_end ? req_end - page_va : MEM_PAGE_SIZE;
+    if (hi <= lo) {
+        *lo_out = 0;
+        *hi_out = 0;
+        return;
+    }
+    *lo_out = (u32)lo;
+    *hi_out = (u32)hi;
+}
+
+static inline bool ranges_overlap(const ByteRange* arr, u8 count, u32 lo, u32 hi) {
+    for (u8 i = 0; i < count; i++)
+        if (arr[i].lo < hi && lo < arr[i].hi)
+            return true;
+    return false;
+}
+
+static void ranges_add(ByteRange* arr, u8* count, u32 lo, u32 hi) {
+    if (hi <= lo)
+        return;
+    u8 n = *count;
+    u8 out = 0;
+    for (u8 i = 0; i < n; i++) {
+        if (arr[i].lo <= hi && lo <= arr[i].hi) {
+            if (arr[i].lo < lo)
+                lo = arr[i].lo;
+            if (arr[i].hi > hi)
+                hi = arr[i].hi;
+        } else {
+            arr[out++] = arr[i];
+        }
+    }
+    if (out < SPLIT_MAX_RANGES) {
+        arr[out++] = {lo, hi};
+        *count = out;
+        return;
+    }
+    // Full (> SPLIT_MAX_RANGES disjoint intervals on one 64 KiB page): conservatively span the whole page.
+    arr[0] = {0, MEM_PAGE_SIZE};
+    *count = 1;
+}
+
 // The units of a range of graphics memory outside physical memory, one per page.
 struct SectionUnits {
     u64 base;
     u64 size;
     Unit* units;
+    u32* split_idx; // 1-based index into `splits` (0 = whole-page state only), lazy GPU-local only
+    SplitPage* splits;
+    u32 splits_count;
+    u32 splits_cap;
 };
 
 struct PendingMap {
@@ -327,14 +401,21 @@ static SectionUnits* find_section(u64 va) {
 }
 
 static SectionUnits* add_section(const MemRange& range) {
-    Unit* units = (Unit*)calloc(range.size >> MEM_PAGE_SHIFT, sizeof(Unit));
+    u64 pages = range.size >> MEM_PAGE_SHIFT;
+    Unit* units = (Unit*)calloc(pages, sizeof(Unit));
     if (!units)
         FATAL("out of memory for GPU page tables");
-    for (u64 i = 0; i < range.size >> MEM_PAGE_SHIFT; i++) {
+    for (u64 i = 0; i < pages; i++) {
         units[i].tile = GPU_NO_TILE;
         units[i].va = (u64)range.base + (i << MEM_PAGE_SHIFT);
     }
-    SectionUnits entry = {(u64)range.base, range.size, units};
+    u32* split_idx = nullptr;
+    if (is_lazy_gpu_local(range)) {
+        split_idx = (u32*)calloc(pages, sizeof(u32));
+        if (!split_idx)
+            FATAL("out of memory for GPU page tables");
+    }
+    SectionUnits entry = {(u64)range.base, range.size, units, split_idx, nullptr, 0, 0};
     g_pt.sections.push(entry);
     u32 at = g_pt.sections.count - 1;
     while (at > 0 && g_pt.sections.items[at - 1].base > entry.base) {
@@ -343,6 +424,34 @@ static SectionUnits* add_section(const MemRange& range) {
     }
     g_pt.sections.items[at] = entry;
     return &g_pt.sections.items[at];
+}
+
+static SplitPage* ensure_split_page(SectionUnits* sec, u64 sp, bool was_whole_tiled, bool was_whole_win) {
+    u32 idx = sec->split_idx[sp];
+    if (!idx) {
+        if (sec->splits_count == 0)
+            sec->splits_count = 1; // slot 0 unused
+        if (sec->splits_count >= sec->splits_cap) {
+            u32 grown = sec->splits_cap ? sec->splits_cap * 2 : 64;
+            SplitPage* p = (SplitPage*)realloc(sec->splits, grown * sizeof(SplitPage));
+            if (!p)
+                FATAL("out of memory for GPU page tables");
+            sec->splits = p;
+            sec->splits_cap = grown;
+        }
+        idx = sec->splits_count++;
+        sec->splits[idx] = {};
+        if (was_whole_tiled) {
+            sec->splits[idx].tiled[0] = {0, MEM_PAGE_SIZE};
+            sec->splits[idx].tiled_count = 1;
+        }
+        if (was_whole_win) {
+            sec->splits[idx].win[0] = {0, MEM_PAGE_SIZE};
+            sec->splits[idx].win_count = 1;
+        }
+        sec->split_idx[sp] = idx;
+    }
+    return &sec->splits[idx];
 }
 
 static Unit* unit_of(u64 key) {
@@ -729,9 +838,10 @@ static bool resolve_page(u32 index, u32 page, bool writable, u32 route_reason = 
         mark_writable(u, key, subpage_mask_4k(va, req_va, req_size));
     bool write_served = (u->flags & UNIT_WRITABLE) || read_only;
     bool partial = (u->flags & UNIT_WRITABLE) && !read_only && u->write_4k != 0xFFFFu;
+    u32 split = page_entry(&g_pt.entries, index, page) & PT_ENTRY_SPLIT;
     set_entry(index, page,
               (u->tile + 1) | (write_served ? PT_ENTRY_WRITABLE : 0) |
-                  (partial ? PT_ENTRY_PARTIAL_WRITE : 0));
+                  (partial ? PT_ENTRY_PARTIAL_WRITE : 0) | split);
     return true;
 }
 
@@ -753,10 +863,10 @@ static bool page_ready(u32 entry, GpuAccess access) {
     return access == GPU_READ || (entry & PT_ENTRY_WRITABLE);
 }
 
-// Lock-free fast-path check: partial-write tiles re-enter under g_pt.lock on GPU_WRITE so a new write view
-// hitting a different 4 KiB sub-page within the same 64 KiB unit widens `write_4k`.
+// Lock-free fast-path check: split boundary pages and partial-write tiles re-enter under g_pt.lock so split
+// pages route by byte subrange and new write views widen `write_4k`.
 static bool page_ready_fast(u32 entry, GpuAccess access) {
-    if (!page_ready(entry, access))
+    if ((entry & PT_ENTRY_SPLIT) || !page_ready(entry, access))
         return false;
     return access == GPU_READ || !(entry & PT_ENTRY_PARTIAL_WRITE);
 }
@@ -842,15 +952,13 @@ static bool prefers_window_ex(u64 address, u64 size, u32* miss_reason, bool* out
             return false;
         }
         if (range.flags & MEM_RANGE_GPU_LOCAL) {
-            // Lazily-committed GPU-local virtual sections (fl=0x75) hold both pure GPU-only buffers
-            // (uncommitted -> L1 VRAM tiles, zero host RAM committed) and CPU-written dynamic/shared
-            // buffers (already committed -> L0 windows, matching bound vs unbound physical placeholder
-            // frames below). Require the entire access to be committed so an uncommitted GPU-only
-            // buffer whose tail shares a committed granule stays in L1 VRAM.
-            if ((range.flags & (MEM_RANGE_SECTION | MEM_RANGE_LAZY)) ==
-                    (MEM_RANGE_SECTION | MEM_RANGE_LAZY) &&
-                !(range.flags & MEM_RANGE_PLACEHOLDER) &&
-                mem_backing_host_ptr((const void*)address, size, false) != nullptr)
+            // Lazily-committed GPU-local virtual sections (fl=0x75) pack huge pure GPU-only pools
+            // (> 3 MiB, uncommitted -> L1 VRAM tiles, zero host RAM committed) alongside smaller
+            // dynamic/shared CPU+GPU buffers (<= 3 MiB or already committed -> 1 MiB L0 windows)
+            // that titles frequently bind before the CPU touches them. Byte-disjoint buffers sharing
+            // a 64 KiB boundary page split cleanly via PT_ENTRY_SPLIT.
+            if (is_lazy_gpu_local(range) &&
+                (size <= MiB(3) || mem_backing_host_ptr((const void*)address, size, false) != nullptr))
                 return true;
             if (miss_reason)
                 *miss_reason = ROUTE_GPU_LOCAL;
@@ -902,7 +1010,7 @@ static bool translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, 
         for (u32 p = first; (ready || windowed) && p <= last; p++) {
             u32 entry = entries[p];
             ready = ready && page_ready_fast(entry, access);
-            windowed = windowed && (entry & PT_ENTRY_VALUE) == PT_ENTRY_WINDOW;
+            windowed = windowed && (entry & PT_ENTRY_VALUE) == PT_ENTRY_WINDOW && !(entry & PT_ENTRY_SPLIT);
         }
     }
     if (ready) {
@@ -929,15 +1037,46 @@ static bool translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, 
     // Routed once per page, and for good: views made of either kind of address stay valid.
     AcquireSRWLockExclusive(&g_pt.lock);
     bool ok = s.buffer || create_segment((u32)index);
+    MemRange smr = {};
+    bool has_smr = ok && mem_query_range((const void*)address, &smr);
+    bool lazy_gloc = has_smr && is_lazy_gpu_local(smr) && address + size <= (u64)smr.base + smr.size;
+    SectionUnits* gloc_sec = lazy_gloc ? find_section(address) : nullptr;
     bool any_window = false, any_tiled = false, any_prefer_window = false;
+    bool any_win_hit = false, any_tiled_hit = false;
     for (u32 p = first; ok && p <= last; p++) {
         u32 entry = page_entry(&g_pt.entries, (u32)index, p);
         u32 value = entry & PT_ENTRY_VALUE;
-        any_window |= value == PT_ENTRY_WINDOW;
+        bool p_win = value == PT_ENTRY_WINDOW;
+        bool p_tiled = entry && !p_win && value != PT_ENTRY_PREFER_WINDOW;
+        any_window |= p_win;
         any_prefer_window |= value == PT_ENTRY_PREFER_WINDOW;
-        any_tiled |= entry && value != PT_ENTRY_WINDOW && value != PT_ENTRY_PREFER_WINDOW;
+        any_tiled |= p_tiled;
+        if (lazy_gloc) {
+            if (gloc_sec && gloc_sec->split_idx) {
+                u64 pva = segment_base + ((u64)p << MEM_PAGE_SHIFT);
+                u64 sp = (pva - gloc_sec->base) >> MEM_PAGE_SHIFT;
+                u32 sidx = gloc_sec->split_idx[sp];
+                if (sidx) {
+                    u32 lo, hi;
+                    page_byte_range(pva, address, size, &lo, &hi);
+                    const SplitPage& spg = gloc_sec->splits[sidx];
+                    any_tiled_hit |= ranges_overlap(spg.tiled, spg.tiled_count, lo, hi);
+                    any_win_hit |= ranges_overlap(spg.win, spg.win_count, lo, hi);
+                } else {
+                    any_tiled_hit |= p_tiled;
+                    any_win_hit |= p_win;
+                }
+            } else {
+                any_tiled_hit |= p_tiled;
+                any_win_hit |= p_win;
+            }
+        }
     }
-    any_tiled = ok && (any_tiled || range_tiled(address, size));
+    if (!lazy_gloc) {
+        any_tiled = ok && (any_tiled || range_tiled(address, size));
+        any_tiled_hit = any_tiled;
+        any_win_hit = any_window;
+    }
     u32 miss_reason = ROUTE_OTHER;
     bool bound_only = false;
     // Memory the CPU uses is windowed where the GPU writes it: GPU writes land in title memory, coherent
@@ -946,36 +1085,57 @@ static bool translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, 
     // memory across the bus, which leave the GPU waiting on memory most of the time; CPU writes go up at
     // the next submission.
     bool window_access = access == GPU_WRITE || reads_window || any_prefer_window;
-    if (!window_access && ok && !any_tiled) {
+    if (!window_access && ok && !any_tiled_hit && has_smr &&
+        (smr.flags & (MEM_RANGE_SECTION | MEM_RANGE_LAZY)) == (MEM_RANGE_SECTION | MEM_RANGE_LAZY) &&
+        !(smr.flags & MEM_RANGE_PLACEHOLDER)) {
         // Lazily-committed virtual sections (MEM_RANGE_SECTION | MEM_RANGE_LAZY, e.g. fl=0x35/0x75)
         // back sub-allocator pools where CPU-written buffers share 64 KiB pages with GPU-writable
         // views. Setting window_access here lets prefers_window_ex() decide: coherent sections always
-        // window, while GPU-local sections window only already-committed ranges and keep uncommitted
-        // GPU-only buffers on L1 VRAM tiles.
-        MemRange smr;
-        if (mem_query_range((const void*)address, &smr) &&
-            (smr.flags & (MEM_RANGE_SECTION | MEM_RANGE_LAZY)) == (MEM_RANGE_SECTION | MEM_RANGE_LAZY) &&
-            !(smr.flags & MEM_RANGE_PLACEHOLDER))
-            window_access = true;
+        // window, while GPU-local sections window committed or <= 3 MiB buffers and keep larger
+        // uncommitted GPU-only pools on L1 VRAM tiles.
+        window_access = true;
     }
     bool prefer =
-        ok && !any_tiled && window_access && prefers_window_ex(address, size, &miss_reason, &bound_only);
-    if (ok && !any_tiled && (any_window || prefer)) {
+        ok && !any_tiled_hit && window_access && prefers_window_ex(address, size, &miss_reason, &bound_only);
+    if (ok && !any_tiled_hit && (any_win_hit || prefer)) {
         GpuAddress w;
         // Pages windowed already bind the rest of the access too: one window keeps every view of them
         // coherent, where page tables would leave earlier views writing title memory behind the tiles.
         // For fl=0x3 bound coherent-alias accesses (`bound_only`), translate strictly via already-bound
         // physical frames so we never call mem_prepare() or bind unbound neighboring frames.
-        bool win_ok = bound_only ? gpu_translate_bound_physical(address, size, true, &w)
-                                 : escape_window ? gpu_window_translate_escaped(address, size,
-                                                                                  prefer || any_window, &w)
-                                                 : gpu_translate_contiguous(address, size,
-                                                                              prefer || any_window, &w);
+        bool win_ok = bound_only      ? gpu_translate_bound_physical(address, size, true, &w)
+                      : escape_window ? gpu_window_translate_escaped(address, size, prefer || any_win_hit, &w)
+                                      : gpu_translate_contiguous(address, size, prefer || any_win_hit, &w);
         if (win_ok) {
+            if (lazy_gloc && !gloc_sec)
+                gloc_sec = add_section(smr);
             for (u32 p = first; p <= last; p++) {
-                page_entries_set(&g_pt.entries, (u32)index, p,
-                                 PT_ENTRY_WINDOW); // was 0, prefer-window, or a window
-                directory_mark(page_address((u32)index, p));
+                u64 pva = page_address((u32)index, p);
+                if (lazy_gloc && gloc_sec && gloc_sec->split_idx) {
+                    u32 cur = page_entry(&g_pt.entries, (u32)index, p);
+                    u32 cv = cur & PT_ENTRY_VALUE;
+                    bool cur_tiled = cur && cv != PT_ENTRY_WINDOW && cv != PT_ENTRY_PREFER_WINDOW;
+                    u64 sp = (pva - gloc_sec->base) >> MEM_PAGE_SHIFT;
+                    u32 lo, hi;
+                    page_byte_range(pva, address, size, &lo, &hi);
+                    if (lo > 0 || hi < MEM_PAGE_SIZE || gloc_sec->split_idx[sp] != 0 || cur_tiled) {
+                        bool no_split = gloc_sec->split_idx[sp] == 0;
+                        SplitPage* spg = ensure_split_page(gloc_sec, sp, cur_tiled && no_split,
+                                                           cv == PT_ENTRY_WINDOW && no_split);
+                        ranges_add(spg->win, &spg->win_count, lo, hi);
+                        if (cur_tiled) {
+                            if (!(cur & PT_ENTRY_SPLIT))
+                                page_entries_set(&g_pt.entries, (u32)index, p, cur | PT_ENTRY_SPLIT);
+                            continue;
+                        }
+                    }
+                    page_entries_set(&g_pt.entries, (u32)index, p, PT_ENTRY_WINDOW | (cur & PT_ENTRY_SPLIT));
+                    directory_mark(pva);
+                } else {
+                    page_entries_set(&g_pt.entries, (u32)index, p,
+                                     PT_ENTRY_WINDOW); // was 0, prefer-window, or a window
+                    directory_mark(pva);
+                }
             }
             ReleaseSRWLockExclusive(&g_pt.lock);
             *out = w;
@@ -983,19 +1143,20 @@ static bool translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, 
         }
         // Not one block of memory (frames mapped out of order, aliases): the page tables serve it.
     }
-    u32 route_reason = any_tiled ? ROUTE_ANY_TILED : (any_window || prefer) ? ROUTE_NONCONTIG : miss_reason;
+    u32 route_reason = any_tiled_hit             ? ROUTE_ANY_TILED
+                       : (any_win_hit || prefer) ? ROUTE_NONCONTIG
+                                                 : miss_reason;
     u64 bad_va = 0;
     bool crossed_range = false;
     // Pre-validate that [address, address + size) stays within a single graphics memory range before
     // mutating any page (so an invalid/oversized access crossing into an adjacent independent GPU range
     // never demotes earlier PT_ENTRY_WINDOW pages into tiles).
     if (ok) {
-        MemRange mr;
-        if (!mem_query_range((const void*)address, &mr) || !(mr.flags & MEM_RANGE_GPU)) {
+        if (!has_smr || !(smr.flags & MEM_RANGE_GPU)) {
             bad_va = segment_base + ((u64)first << MEM_PAGE_SHIFT);
             ok = false;
         } else {
-            u64 range_end = (u64)mr.base + mr.size;
+            u64 range_end = (u64)smr.base + smr.size;
             if (address + size > range_end) {
                 bad_va = range_end;
                 crossed_range = true;
@@ -1003,7 +1164,7 @@ static bool translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, 
             }
         }
     }
-    if (ok && any_window) {
+    if (ok && any_win_hit) {
         if (InterlockedIncrement(&g_pt_demote_gen) == 0)
             InterlockedIncrement(&g_pt_demote_gen);
         static volatile long s_mix_logs = 0;
@@ -1013,25 +1174,54 @@ static bool translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, 
                   "serve it, and earlier views of the windowed part see title memory",
                   access == GPU_WRITE ? "write" : "read", address, size, route_reason);
     }
+    if (ok && lazy_gloc && !gloc_sec)
+        gloc_sec = add_section(smr);
     for (u32 p = first; ok && p <= last; p++) {
+        u64 pva = segment_base + ((u64)p << MEM_PAGE_SHIFT);
         u32 entry = page_entry(&g_pt.entries, (u32)index, p);
-        if (page_ready_fast(entry, access))
+        u32 ev = entry & PT_ENTRY_VALUE;
+        bool split_page = false;
+        if (lazy_gloc && gloc_sec && gloc_sec->split_idx) {
+            u64 sp = (pva - gloc_sec->base) >> MEM_PAGE_SHIFT;
+            u32 lo, hi;
+            page_byte_range(pva, address, size, &lo, &hi);
+            if (lo > 0 || hi < MEM_PAGE_SIZE || gloc_sec->split_idx[sp] != 0 || ev == PT_ENTRY_WINDOW) {
+                bool no_split = gloc_sec->split_idx[sp] == 0;
+                bool was_tiled = entry && ev != PT_ENTRY_WINDOW && ev != PT_ENTRY_PREFER_WINDOW;
+                SplitPage* spg =
+                    ensure_split_page(gloc_sec, sp, was_tiled && no_split, ev == PT_ENTRY_WINDOW && no_split);
+                ranges_add(spg->tiled, &spg->tiled_count, lo, hi);
+                split_page = spg->win_count > 0;
+            }
+        }
+        if (page_ready_fast(entry, access) && !split_page)
             continue;
         if (page_ready(entry, access)) {
             u32 tile = pt_entry_tile(entry);
             u64 key = tile != GPU_NO_TILE ? g_pt.tile_owner[tile] : 0;
             Unit* u = key ? unit_of(key) : nullptr;
-            if (u) {
-                u64 pva = segment_base + ((u64)p << MEM_PAGE_SHIFT);
+            if (u && access == GPU_WRITE) {
                 mark_writable(u, key, subpage_mask_4k(pva, address, size));
                 if (u->write_4k == 0xFFFFu)
-                    set_entry((u32)index, p, (u->tile + 1) | PT_ENTRY_WRITABLE);
+                    set_entry((u32)index, p,
+                              (u->tile + 1) | PT_ENTRY_WRITABLE | (entry & PT_ENTRY_SPLIT) |
+                                  (split_page ? PT_ENTRY_SPLIT : 0));
+            }
+            if (split_page) {
+                u32 cur = page_entry(&g_pt.entries, (u32)index, p);
+                if (!(cur & PT_ENTRY_SPLIT))
+                    page_entries_set(&g_pt.entries, (u32)index, p, cur | PT_ENTRY_SPLIT);
             }
             continue;
         }
         ok = resolve_page((u32)index, p, access == GPU_WRITE, route_reason, address, size);
-        if (!ok)
-            bad_va = segment_base + ((u64)p << MEM_PAGE_SHIFT);
+        if (!ok) {
+            bad_va = pva;
+        } else if (split_page) {
+            u32 cur = page_entry(&g_pt.entries, (u32)index, p);
+            if (!(cur & PT_ENTRY_SPLIT))
+                page_entries_set(&g_pt.entries, (u32)index, p, cur | PT_ENTRY_SPLIT);
+        }
     }
     if (ok) {
         fill_address((u32)index, address, out);
@@ -1071,7 +1261,7 @@ bool gpu_translate_reach(u64 address, u64 reach, GpuAccess access, GpuAddress* o
     bool all_ready = access == GPU_READ || page_ready_fast(entries[first], access);
     for (u32 p = first + 1; all_ready && p <= last; p++) {
         u32 entry = entries[p];
-        if ((entry & PT_ENTRY_VALUE) == PT_ENTRY_WINDOW)
+        if ((entry & PT_ENTRY_VALUE) == PT_ENTRY_WINDOW || (entry & PT_ENTRY_SPLIT))
             break;
         if (!page_ready_fast(entry, access))
             all_ready = false;
@@ -1099,7 +1289,7 @@ bool gpu_translate_reach(u64 address, u64 reach, GpuAccess access, GpuAddress* o
         // reach doesn't make them written by the GPU (only relevant for write views).
         bool cpu_read_tile = access == GPU_WRITE && !unrouted && val != PT_ENTRY_WINDOW &&
                              !(entry & PT_ENTRY_WRITABLE) && prefers_window(va, 1);
-        if (val == PT_ENTRY_WINDOW || cpu_read_tile ||
+        if (val == PT_ENTRY_WINDOW || (entry & PT_ENTRY_SPLIT) || cpu_read_tile ||
             (unrouted && va >= address + MEM_PAGE_SIZE && prefers_window(va, 1))) {
             end = va;
             break;
@@ -1148,8 +1338,9 @@ bool gpu_translate_current(u64 address, u64 size, GpuAddress* out, bool* out_pag
         all_mapped = s.buffer != nullptr;
         for (u32 p = first; s.buffer && p <= last; p++) {
             u32 entry = page_entry(&g_pt.entries, (u32)index, p);
-            if ((entry & PT_ENTRY_WRITABLE) &&
-                (pt_entry_mapped(entry) || (entry & PT_ENTRY_VALUE) == PT_ENTRY_STALE)) {
+            if ((entry & PT_ENTRY_SPLIT) ||
+                ((entry & PT_ENTRY_WRITABLE) &&
+                 (pt_entry_mapped(entry) || (entry & PT_ENTRY_VALUE) == PT_ENTRY_STALE))) {
                 any_writable = true;
                 break;
             }
@@ -1225,7 +1416,7 @@ bool gpu_page_tables_is_window(u64 address, u64 size) {
     u32 first = (u32)((address - segment_base) >> MEM_PAGE_SHIFT);
     u32 last = (u32)((address + size - 1 - segment_base) >> MEM_PAGE_SHIFT);
     for (u32 p = first; p <= last; p++) {
-        if ((entries[p] & PT_ENTRY_VALUE) != PT_ENTRY_WINDOW)
+        if ((entries[p] & PT_ENTRY_VALUE) != PT_ENTRY_WINDOW || (entries[p] & PT_ENTRY_SPLIT))
             return false;
     }
     return true;
@@ -1251,7 +1442,7 @@ bool gpu_page_tables_any_gpu_written(u64 address, u64 size) {
         const volatile u32* entries = g_pt.entries.segments[index];
         for (u32 p = first; p <= last; p++) {
             u32 entry = entries[p];
-            if ((entry & PT_ENTRY_WRITABLE) || (entry & PT_ENTRY_VALUE) == PT_ENTRY_WINDOW)
+            if ((entry & (PT_ENTRY_WRITABLE | PT_ENTRY_SPLIT)) || (entry & PT_ENTRY_VALUE) == PT_ENTRY_WINDOW)
                 return true;
         }
     }
@@ -1351,6 +1542,17 @@ static void stale_page(void* context, u32 index, u32 page) {
     u32 value = entry & PT_ENTRY_VALUE;
     if (!entry || value == PT_ENTRY_STALE)
         return;
+    u64 pva = page_address(index, page);
+    if (SectionUnits* sec = find_section(pva)) {
+        if (sec->split_idx) {
+            u64 sp = (pva - sec->base) >> MEM_PAGE_SHIFT;
+            u32 sidx = sec->split_idx[sp];
+            if (sidx) {
+                sec->splits[sidx] = {};
+                sec->split_idx[sp] = 0;
+            }
+        }
+    }
     if (value == PT_ENTRY_PREFER_WINDOW) {
         page_entries_set(&g_pt.entries, index, page, 0);
         return;
@@ -1492,6 +1694,8 @@ static void on_mapping_changed(const u8* base, u64 size) {
         for (u64 i = 0; i < sec->size >> MEM_PAGE_SHIFT; i++)
             free_unit_tile(&sec->units[i]);
         free(sec->units);
+        free(sec->split_idx);
+        free(sec->splits);
         u32 at = (u32)(sec - g_pt.sections.items);
         memmove(sec, sec + 1, (g_pt.sections.count - at - 1) * sizeof(SectionUnits));
         g_pt.sections.count--;
@@ -2742,7 +2946,9 @@ void gpu_page_tables_prefer_window(u64 address, u64 size) {
 // changed take its value unless title memory changed meanwhile, which only a GPU write through a window can
 // do while the page is taken (the CPU waits for it, devices fail on it), and that write is the newer one.
 // Each dword is replaced atomically, so a write landing during the merge isn't lost either.
-static void merge_copied_back(volatile LONG* host, const u32* before, const u32* copy, u16 mask_4k) {
+static void merge_copied_back(volatile LONG* host, const u32* before, const u32* copy, u16 mask_4k,
+                              const SplitPage* split = nullptr) {
+    bool filter_win = split && split->win_count > 0;
     for (u32 hp = 0; hp < 16; hp++) {
         if (!(mask_4k & (1u << hp)))
             continue;
@@ -2753,10 +2959,12 @@ static void merge_copied_back(volatile LONG* host, const u32* before, const u32*
             if (b64[q] == c64[q])
                 continue;
             u32 i0 = (base_q + q) * 2;
-            if (copy[i0] != before[i0])
+            if (copy[i0] != before[i0] &&
+                (!filter_win || !ranges_overlap(split->win, split->win_count, i0 * 4u, i0 * 4u + 4u)))
                 InterlockedCompareExchange(&host[i0], (LONG)copy[i0], (LONG)before[i0]);
             u32 i1 = i0 + 1;
-            if (copy[i1] != before[i1])
+            if (copy[i1] != before[i1] &&
+                (!filter_win || !ranges_overlap(split->win, split->win_count, i1 * 4u, i1 * 4u + 4u)))
                 InterlockedCompareExchange(&host[i1], (LONG)copy[i1], (LONG)before[i1]);
         }
     }
@@ -2875,8 +3083,18 @@ static void on_taken(const void* addr) {
         give_mask = taken_mask;
         u8* cur_host = host ? host_page(u, key, false) : nullptr;
         if (cur_host) {
+            const SplitPage* split = nullptr;
+            if (!(key & FRAME_KEY)) {
+                if (SectionUnits* sec = find_section(va)) {
+                    if (sec->split_idx) {
+                        u32 sidx = sec->split_idx[(va - sec->base) >> MEM_PAGE_SHIFT];
+                        if (sidx && sec->splits[sidx].win_count > 0)
+                            split = &sec->splits[sidx];
+                    }
+                }
+            }
             merge_copied_back((volatile LONG*)cur_host, s_download_before, (const u32*)g_pt.readback_mapped,
-                              taken_mask);
+                              taken_mask, split);
             if (u32* snapshot = unit_snapshot(u))
                 memcpy(snapshot, g_pt.readback_mapped, GPU_TILE_SIZE);
         } else {
@@ -2905,7 +3123,8 @@ static void protection_stale_page(void*, u32 index, u32 page) {
     u32 value = entry & PT_ENTRY_VALUE;
     if (!(entry & PT_ENTRY_WRITABLE) || value == PT_ENTRY_STALE || value == PT_ENTRY_WINDOW)
         return;
-    page_entries_set(&g_pt.entries, index, page, PT_ENTRY_STALE | PT_ENTRY_WRITABLE);
+    page_entries_set(&g_pt.entries, index, page,
+                     PT_ENTRY_STALE | PT_ENTRY_WRITABLE | (entry & PT_ENTRY_SPLIT));
     g_pt.stale.push({index, page});
 }
 
