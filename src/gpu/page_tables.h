@@ -80,9 +80,9 @@ bool gpu_translate_current(u64 address, u64 size, GpuAddress* out, bool* out_pag
 // (PT_ENTRY_WRITABLE / UNIT_WRITABLE) or a GPU window (on this address or an alias of its frames).
 bool gpu_page_tables_any_gpu_written(u64 address, u64 size);
 
-// Read-only check whether any page of [address, address + size) has a writable or taken page-table tile
-// (without mutating page tables or counting PT_ENTRY_WINDOW).
-bool gpu_page_tables_any_writable_tile(u64 address, u64 size);
+// Whether a tile (including a frame alias) may contain data newer than the host copy.
+// A writable tile stays suspect until a device overwrite or confirmed copyback.
+bool gpu_page_tables_any_gpu_newer_tile(u64 address, u64 size);
 
 // Lock-free check whether every page of [address, address + size) is already routed to PT_ENTRY_WINDOW.
 bool gpu_page_tables_is_window(u64 address, u64 size);

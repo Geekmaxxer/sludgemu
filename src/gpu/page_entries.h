@@ -39,6 +39,22 @@
 #define PT_ENTRY_PARTIAL_WRITE 0x40000000u
 #define PT_ENTRY_WRITABLE      0x80000000u
 
+// A removed device signals UINT64_MAX; that is not proof the readback ran.
+inline bool pt_readback_ready(u64 submission, u64 completed) {
+    return submission && completed != UINT64_MAX && completed >= submission;
+}
+
+// Only sub-pages reachable by GPU writes can differ. An unknown write extent means the whole tile.
+inline bool pt_copyback_complete(bool writers_done, u16 merged, u16 writable, u64 submission, u64 completed) {
+    const u16 required = writable ? writable : 0xFFFFu;
+    return writers_done && (merged & required) == required && pt_readback_ready(submission, completed);
+}
+
+// Giving a page back to the CPU doesn't by itself establish that its contents are current.
+inline bool pt_tile_gpu_newer(bool taken, bool writable, bool host_current) {
+    return taken || (writable && !host_current);
+}
+
 // Whether an entry maps a tile.
 inline bool pt_entry_mapped(u32 entry) {
     u32 value = entry & PT_ENTRY_VALUE;

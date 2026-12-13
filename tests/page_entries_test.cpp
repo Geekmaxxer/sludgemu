@@ -415,7 +415,29 @@ static void test_page_diff() {
     free(runs);
 }
 
+// Returning CPU access is not sufficient to let a texture upload read from the host.
+static void test_copyback_source() {
+    auto needs_tile = [](bool writers_done, bool merged, u64 submission, u64 completed) {
+        const bool current = pt_copyback_complete(writers_done, merged ? 0xFFFFu : 0, 0, submission, completed);
+        return pt_tile_gpu_newer(false, true, current);
+    };
+    CHECK(needs_tile(false, true, 7, 7)); // writer wait timed out before the best-effort copy
+    CHECK(needs_tile(true, false, 7, 7)); // host view disappeared
+    CHECK(needs_tile(true, true, 0, 9));  // no submission
+    CHECK(needs_tile(true, true, 7, 6));
+    CHECK(needs_tile(true, true, 7, UINT64_MAX));
+    CHECK(!needs_tile(true, true, 7, 7));
+    CHECK(!needs_tile(true, true, 7, 9));
+    CHECK(!pt_copyback_complete(true, 0x0003, 0, 7, 7)); // unknown extent
+    CHECK(!pt_copyback_complete(true, 0x0003, 0x8003, 7, 7)); // widened since the take
+    CHECK(pt_copyback_complete(true, 0x0003, 0x0003, 7, 7));
+    CHECK(pt_tile_gpu_newer(true, true, true));   // taken again
+    CHECK(pt_tile_gpu_newer(false, true, false)); // GPU-only
+    CHECK(!pt_tile_gpu_newer(false, false, false));
+}
+
 void test_page_entries() {
+    test_copyback_source();
     test_page_diff();
     test_entry_encoding();
     test_counts_across_segments_and_aliases();
