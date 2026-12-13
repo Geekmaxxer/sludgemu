@@ -19,11 +19,6 @@
 
 struct TextureTiles;
 
-struct SubresourceExtent {
-    u64 start;
-    u64 end;
-};
-
 #define LINEAR_MIN_STRIP_SHIFT MEM_PAGE_SHIFT // 64 KiB (1 physical frame -> single-page watch fast path)
 #define LINEAR_MAX_STRIP_SHIFT 19u            // 512 KiB (up to 32 MiB across 64 strips)
 #define LINEAR_MAX_STRIPS      64u
@@ -46,10 +41,16 @@ struct SyncEntry {
     u8 strip_shift;       // power-of-two strip size shift when strip_count > 0
     u8 full_strip_streak; // consecutive uploads dirtying >= 90% of strips (demotes to whole watch at 4)
     u64 dirty_strips;     // bitmask of dirty strips (~0ull = full texture)
+    u64 dirty_subs;       // bitmask of dirty subresources for loaded non-linear textures (~0ull = all)
     SyncEntry* pool_next; // freelist link when pooled
     u32 no_direct_map_epoch; // g_sync.map_epoch when plan_copy_from_title_memory failed with df=7/8
     u32 no_direct_win_gen;   // gpu_window_generation() at that failure (required for df=8 closed chunk)
-    u8 no_direct_fail;       // 7 (scattered frames) or 8 (closed physical chunk), else 0
+    u32 tiles_view_first_mip; // cached view_first_mip at last clean update_tiles()
+    u32 tiles_mapped_pages;   // cached mapped_count at last clean update_tiles() (0xFFFFFFFFu = uncached)
+    u8 no_direct_fail;        // 7 (scattered frames) or 8 (closed physical chunk), else 0
+    bool tiles_dirty;         // true when reserved tile mappings need re-checking in update_tiles()
+    bool tiles_any_mapped;    // cached return value of last clean update_tiles()
+    bool watch_armed;         // true when whole-entry write watch is armed (non-strip entries only)
 };
 
 struct StripEntryRef {
@@ -801,15 +802,21 @@ static u8 compute_strip_layout(const ConsoleResource* r, u64 span, bool linear, 
 }
 
 static bool mark_entry_dirty_locked(SyncEntry& e, TextureMarkReason reason = TEX_MARK_OTHER,
-                                    u64 strip_mask = ~0ull) {
+                                    u64 strip_mask = ~0ull, u64 sub_mask = ~0ull, bool keep_watch = false) {
     u8 r = (u8)reason < TEX_MARK_REASON_COUNT ? (u8)reason : (u8)TEX_MARK_OTHER;
     g_sync.stats.mark_attempts[r]++;
+    if (!keep_watch && reason != TEX_MARK_DEV)
+        e.watch_armed = false;
+    if (reason == TEX_MARK_MAP || reason == TEX_MARK_MIPS || reason == TEX_MARK_ADD)
+        e.tiles_dirty = true;
     if (e.dirty) {
         e.dirty_strips |= strip_mask;
+        e.dirty_subs |= sub_mask;
         return false;
     }
     e.dirty = true;
     e.dirty_strips = strip_mask;
+    e.dirty_subs = sub_mask;
     update_resource_sync_state_locked(e);
     e.last_mark_reason = r;
     g_sync.stats.marks_new[r]++;
@@ -827,6 +834,7 @@ static void clear_entry_dirty_locked(SyncEntry& e) {
         return;
     e.dirty = false;
     e.dirty_strips = 0;
+    e.dirty_subs = 0;
     update_resource_sync_state_locked(e);
     if (e.linear && g_sync.dirty_linear)
         g_sync.dirty_linear--;
@@ -898,25 +906,19 @@ static bool drain_inboxes_locked(u64* refused_base_out = nullptr, u64* refused_s
         u64 span = item.end - item.start;
         u8 strip_shift = 0;
         u8 strips = compute_strip_layout(item.resource, span, item.linear, &strip_shift);
-        *e = {item.start,
-              item.end,
-              item.resource,
-              false,
-              item.linear,
-              nullptr,
-              nullptr,
-              false,
-              nullptr,
-              false,
-              (u8)TEX_MARK_ADD,
-              strips,
-              strip_shift,
-              0,
-              ~0ull,
-              nullptr,
-              0,
-              0,
-              0};
+        *e = {};
+        e->start = item.start;
+        e->end = item.end;
+        e->resource = item.resource;
+        e->linear = item.linear;
+        e->last_mark_reason = (u8)TEX_MARK_ADD;
+        e->strip_count = strips;
+        e->strip_shift = strip_shift;
+        e->dirty_strips = ~0ull;
+        e->dirty_subs = ~0ull;
+        e->tiles_view_first_mip = 0xFFFFFFFFu;
+        e->tiles_mapped_pages = 0xFFFFFFFFu;
+        e->tiles_dirty = true;
         if (!sync_span_index_insert(&g_sync.span_index, item.start, item.end, e)) {
             free_sync_entry_locked(e);
             LOG_E("d3d12", "out of memory tracking textures; texture at 0x%llx won't get its contents",
@@ -976,10 +978,12 @@ static bool drain_inboxes_locked(u64* refused_base_out = nullptr, u64* refused_s
             if (texture_sync_traced(e.resource->desc))
                 LOG_I("d3d12", "texture trace: %p marked by its write watch%s", (void*)e.resource,
                       refused ? " (refused: GPU copies wrote it)" : "");
-            if (refused)
+            if (refused) {
+                e.watch_armed = false;
                 note_refused_cpu(base, size);
-            else
+            } else {
                 mark_entry_dirty_locked(e, TEX_MARK_WATCH);
+            }
         });
     }
 
@@ -1186,8 +1190,19 @@ void texture_sync_mark(u64 address, u64 size, TextureMarkReason reason) {
                   refused ? " (refused: GPU copies wrote it)" : e.dirty ? " (already marked)" : "");
         if (refused) {
             InterlockedIncrement(&g_sync.refused);
-        } else if (mark_entry_dirty_locked(e, reason)) {
-            newly_marked++;
+        } else {
+            u64 sub_mask = ~0ull;
+            if ((reason == TEX_MARK_DEV || reason == TEX_MARK_MAP) && e.loaded && !e.linear && e.extents) {
+                const D3D12_RESOURCE_DESC1& d = e.resource->desc;
+                u32 subresources =
+                    desktop_mips(e.resource) *
+                    (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : d.DepthOrArraySize);
+                sub_mask = tx_dirty_subresource_mask(e.extents, subresources, e.start, e.end, address, end);
+                if (reason == TEX_MARK_DEV && sub_mask == 0)
+                    return;
+            }
+            if (mark_entry_dirty_locked(e, reason, ~0ull, sub_mask))
+                newly_marked++;
         }
     });
     if (newly_marked >= 16)
@@ -1462,8 +1477,8 @@ struct SubresourceCopy {
 // One texture's subresources and where they go in the upload buffer, from `offset` on; with `mapped`
 // (reserved textures: per subresource, whether any of its tiles has memory), only those that have.
 // False for textures whose desktop format stores texels differently (stand-ins need conversion).
-static bool plan_texture(const ConsoleResource* r, const u32* mapped, SubresourceCopy* copies, u32 capacity,
-                         u32* count, u64* offset) {
+static bool plan_texture(const ConsoleResource* r, const u32* mapped, u64 dirty_subs, SubresourceCopy* copies,
+                         u32 capacity, u32* count, u64* offset) {
     const D3D12_RESOURCE_DESC1& d = r->desc;
     FormatInfo console = format_info(d.Format);
     FormatInfo desktop = format_info(format_desktop_resource(d.Format));
@@ -1480,7 +1495,10 @@ static bool plan_texture(const ConsoleResource* r, const u32* mapped, Subresourc
     *count = 0;
     for (u32 s = 0; s < slices; s++) {
         for (u32 m = 0; m < mips; m++) {
-            if (mapped && !mapped[s * mips + m])
+            u32 sub = s * mips + m;
+            if (mapped && !mapped[sub])
+                continue;
+            if (sub < 64 && !(dirty_subs & (1ull << sub)))
                 continue;
             if (*count == capacity)
                 return false;
@@ -1565,7 +1583,7 @@ static bool unrestricted_copy_pitch() {
     return s_known == 2;
 }
 
-#define MAX_SUBRESOURCES 512
+#define MAX_SUBRESOURCES 1024
 #define MAX_UPLOADS      256
 
 // O(1) generation-stamped pointer set for keep_source() under g_sync.lock.
@@ -2507,7 +2525,12 @@ static bool bitmap_all_set(const u64* bm, u64 lo, u64 hi) {
 
 static bool update_tiles(TextureUploadSources* sources, SyncEntry& e, ID3D12Resource* texture,
                          bool all_mapped, bool any_mapped, const u64* mapped_bm = nullptr,
-                         u64 bm_base_page = 0, u64 bm_pages = 0) {
+                         u64 bm_base_page = 0, u64 bm_pages = 0, u64* newly_mapped_subs = nullptr,
+                         bool* alloc_failed = nullptr) {
+    if (newly_mapped_subs)
+        *newly_mapped_subs = 0;
+    if (alloc_failed)
+        *alloc_failed = false;
     TextureTiles* t = e.tiles;
     bool any = false, changed = false, point_taken = false;
     GpuRetirePoint point; // for the unmappings, taken at the first
@@ -2539,8 +2562,11 @@ static bool update_tiles(TextureUploadSources* sources, SyncEntry& e, ID3D12Reso
                 if (g.unmap_pending && take_back_unmap(texture, g, tiles)) {
                     // mapped to them still: no change
                 } else {
-                    if (g.count > TILE_BATCH || !gpu_tiles_alloc_class(g.count, tiles, GPU_TILE_TEXTURE))
+                    if (g.count > TILE_BATCH || !gpu_tiles_alloc_class(g.count, tiles, GPU_TILE_TEXTURE)) {
+                        if (alloc_failed)
+                            *alloc_failed = true;
                         continue; // without VRAM its texels read zero (the pool logged why)
+                    }
                     add_group(texture, &s_map_batch, gpu_tile_heap(tiles[0]), g, tiles);
                 }
             } else {
@@ -2561,6 +2587,23 @@ static bool update_tiles(TextureUploadSources* sources, SyncEntry& e, ID3D12Reso
             }
             g.mapped = want;
             count_mapped(t, g, want ? 1 : -1);
+            if (want && newly_mapped_subs) {
+                if (g.count == 1 && g.at.Subresource % t->mips < t->standard_mips) {
+                    if (g.at.Subresource < 64)
+                        *newly_mapped_subs |= 1ull << g.at.Subresource;
+                    else
+                        *newly_mapped_subs = ~0ull;
+                } else {
+                    u32 slice_start = g.at.Subresource - g.at.Subresource % t->mips;
+                    for (u32 m = t->standard_mips; m < t->mips; m++) {
+                        u32 sub = slice_start + m;
+                        if (sub < 64)
+                            *newly_mapped_subs |= 1ull << sub;
+                        else
+                            *newly_mapped_subs = ~0ull;
+                    }
+                }
+            }
             changed = true;
         }
         any |= g.mapped;
@@ -2583,6 +2626,7 @@ struct Load {
     bool linear_direct;       // staged straight into staging ring with desktop row pitch (skip scratch/untile)
     u8 dir_fail;              // plan_copy_from_title_memory failure reason for staged linear loads
     u64 dirty_strips;         // preserved dirty strip mask for ring-alloc rollback
+    u64 dirty_subs;           // preserved dirty subresource mask for ring-alloc rollback
 };
 
 // The span of a texture's memory `count` planned subresources read, [start, end) from its start, the
@@ -2922,7 +2966,11 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
         // A GPU copy into it is recorded (texture_sync_host_written): this load must run before the copy, at
         // its submission at the latest, and refills after it are refused, so it doesn't wait for the budget.
         bool urgent = e.resource->host_written;
-        bool full = load_count == MAX_UPLOADS || copy_count + subresources > ARRAY_COUNT(s_copies) ||
+        u32 est_subs =
+            (!e.linear && e.loaded && subresources <= 64 && (!e.resource->reserved || !e.tiles_dirty))
+                ? popcount64(e.dirty_subs)
+                : subresources;
+        bool full = load_count == MAX_UPLOADS || copy_count + est_subs > ARRAY_COUNT(s_copies) ||
                     (!urgent && load_count && (total >= UPLOAD_BUDGET || staged_total >= UPLOAD_BUDGET));
         if (full && !e.linear) {
             if (hit_limit)
@@ -2947,9 +2995,10 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
         u64 bm_pages = e_size ? (((e.end - 1) >> MEM_PAGE_SHIFT) - bm_base + 1) : 0;
         u64 mapped_bm[64];
         const u64* bm_ptr = nullptr;
+        u64 mapped_count = 0;
         bool mapped, any_mapped;
         if (bm_pages && bm_pages <= ARRAY_COUNT(mapped_bm) * 64) {
-            u64 mapped_count = mem_mapped_pages((const void*)e.start, e_size, mapped_bm);
+            mapped_count = mem_mapped_pages((const void*)e.start, e_size, mapped_bm);
             mapped = mapped_count == bm_pages;
             any_mapped = mapped_count != 0;
             bm_ptr = mapped_bm;
@@ -2964,6 +3013,8 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
         if (traced)
             trace_contents(full ? "loading (or deferred)" : "loading", e);
         u64 entry_dirty_strips = e.dirty_strips;
+        u64 entry_dirty_subs = e.loaded ? e.dirty_subs : ~0ull;
+        bool entry_watch_armed = e.watch_armed && !e.strip_count;
         u8 dir_fail = 0;
         ConsoleTextureLayout cached_layout;
         bool cached_layout_valid = false;
@@ -3006,7 +3057,11 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
                         LOG_I("d3d12", "texture trace: %p copied from title memory", (void*)e.resource);
                     maybe_demote_strips_locked(e, &entry_dirty_strips, demoted_out, demoted_count,
                                                demoted_cap);
-                    push_entry_watches(e, entry_dirty_strips, &watch_count, &strip_watch_count);
+                    if (!entry_watch_armed) {
+                        push_entry_watches(e, entry_dirty_strips, &watch_count, &strip_watch_count);
+                        if (!e.strip_count)
+                            e.watch_armed = true;
+                    }
                     clear_entry_dirty_locked(e);
                     e.loaded = true;
                     update_resource_sync_state_locked(e);
@@ -3054,7 +3109,13 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
         }
         if (any_mapped) {
             maybe_demote_strips_locked(e, &entry_dirty_strips, demoted_out, demoted_count, demoted_cap);
-            push_entry_watches(e, entry_dirty_strips, &watch_count, &strip_watch_count);
+            if (!entry_watch_armed) {
+                push_entry_watches(e, entry_dirty_strips, &watch_count, &strip_watch_count);
+                if (!e.strip_count)
+                    e.watch_armed = true;
+            }
+        } else {
+            e.watch_armed = false;
         }
         clear_entry_dirty_locked(e);
         if (!any_mapped && !zero_fill) {
@@ -3062,7 +3123,13 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
             // memory the title unmapped go now.
             if (e.tiles) {
                 u64 t0 = prof ? prof_now_qpc() : 0;
-                update_tiles(sources, e, e.resource->texture, false, false);
+                bool alloc_failed = false;
+                update_tiles(sources, e, e.resource->texture, false, false, nullptr, 0, 0, nullptr,
+                             &alloc_failed);
+                e.tiles_dirty = alloc_failed;
+                e.tiles_view_first_mip = e.resource->view_first_mip;
+                e.tiles_mapped_pages = 0;
+                e.tiles_any_mapped = false;
                 if (prof)
                     scan_tiles += prof_now_qpc() - t0;
             }
@@ -3096,8 +3163,8 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
                 keep_source(sources, texture);
                 if (zero_fill)
                     InterlockedIncrement(&g_sync.zero_filled);
-                loads[load_count++] = {&e, texture, lin_end - lin_start, copy_count, lin_count, true, dir_fail,
-                                       entry_dirty_strips};
+                loads[load_count++] = {&e,   texture,  lin_end - lin_start, copy_count, lin_count,
+                                       true, dir_fail, entry_dirty_strips,  ~0ull};
                 copy_count += lin_count;
                 staged_total = lin_end;
                 continue;
@@ -3115,10 +3182,29 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
         const u32* mapped_subresources = nullptr;
         if (e.resource->reserved) {
             u64 t_tiles = prof ? prof_now_qpc() : 0;
-            if (!e.tiles)
+            u32 cur_vfm = e.resource->view_first_mip;
+            u32 cur_mc = bm_ptr ? (u32)mapped_count : 0xFFFFFFFFu;
+            bool tiles_ok = false;
+            if (!e.tiles) {
                 e.tiles = make_tiles(e, texture);
-            bool tiles_ok =
-                e.tiles && update_tiles(sources, e, texture, mapped, any_mapped, bm_ptr, bm_base, bm_pages);
+                e.tiles_dirty = true;
+            }
+            if (e.tiles) {
+                if (!e.tiles_dirty && e.tiles_view_first_mip == cur_vfm && cur_mc != 0xFFFFFFFFu &&
+                    e.tiles_mapped_pages == cur_mc) {
+                    tiles_ok = e.tiles_any_mapped;
+                } else {
+                    u64 newly_mapped = 0;
+                    bool alloc_failed = false;
+                    tiles_ok = update_tiles(sources, e, texture, mapped, any_mapped, bm_ptr, bm_base,
+                                            bm_pages, &newly_mapped, &alloc_failed);
+                    entry_dirty_subs |= newly_mapped;
+                    e.tiles_dirty = alloc_failed;
+                    e.tiles_view_first_mip = cur_vfm;
+                    e.tiles_mapped_pages = cur_mc;
+                    e.tiles_any_mapped = tiles_ok;
+                }
+            }
             if (prof)
                 scan_tiles += prof_now_qpc() - t_tiles;
             if (!tiles_ok) {
@@ -3130,12 +3216,14 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
         }
         u32 count = 0;
         u64 offset = total;
-        if (!plan_texture(e.resource, mapped_subresources, &s_copies[copy_count],
+        if (!plan_texture(e.resource, mapped_subresources, entry_dirty_subs, &s_copies[copy_count],
                           ARRAY_COUNT(s_copies) - copy_count, &count, &offset)) {
             if (traced)
                 LOG_I("d3d12", "texture trace: %p can't be loaded (no upload plan)", (void*)e.resource);
             continue;
         }
+        if (!count)
+            continue;
         keep_source(sources, texture);
         if (traced)
             LOG_I("d3d12", "texture trace: %p detiled on the GPU (%u subresources)", (void*)e.resource,
@@ -3218,7 +3306,8 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
             g_sync.stats.direct_pt_loads++;
         if (used_win_local)
             g_sync.stats.direct_win_loads++;
-        loads[load_count++] = {&e, texture, 0, copy_count, count, false, dir_fail, entry_dirty_strips};
+        loads[load_count++] = {
+            &e, texture, 0, copy_count, count, false, dir_fail, entry_dirty_strips, entry_dirty_subs};
         staged_total = staged_cursor;
         copy_count += count;
         total = offset;
@@ -3258,7 +3347,7 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
             *hit_limit = true;
         for (u32 l = 0; l < load_count; l++) // with the next submission
             mark_entry_dirty_locked(*loads[l].entry, (TextureMarkReason)loads[l].entry->last_mark_reason,
-                                    loads[l].dirty_strips);
+                                    loads[l].dirty_strips, loads[l].dirty_subs, true);
         load_count = 0;
     }
     u64 r_alloc = prof ? prof_now_qpc() : 0;

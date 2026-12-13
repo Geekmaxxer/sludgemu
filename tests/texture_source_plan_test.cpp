@@ -162,9 +162,62 @@ static void test_groups() {
     }
 }
 
+static void test_dirty_subresource_mask() {
+    const u64 base = 0x100000000ull;
+    const u64 span = 0x100000ull;
+    // Mip 0: [0, 0x80000), Mip 1: [0x80000, 0xA0000), Mip 2: [0xA0000, 0xB0000),
+    // Mips 3..5 packed in shared mip-tail page [0xC0000, 0xD0000) (gap [0xB0000, 0xC0000)).
+    SubresourceExtent exts[6] = {
+        {0x00000, 0x80000}, {0x80000, 0xA0000}, {0xA0000, 0xB0000},
+        {0xC0000, 0xC8000}, {0xC4000, 0xCC000}, {0xC8000, 0xD0000},
+    };
+
+    // Single-mip hits.
+    CHECK(tx_dirty_subresource_mask(exts, 6, base, base + span, base + 0x10000, base + 0x20000) ==
+          (1ull << 0));
+    CHECK(tx_dirty_subresource_mask(exts, 6, base, base + span, base + 0x80000, base + 0x90000) ==
+          (1ull << 1));
+
+    // Shared mip-tail page hits all overlapping tail mips.
+    CHECK(tx_dirty_subresource_mask(exts, 6, base, base + span, base + 0xC0000, base + 0xD0000) ==
+          ((1ull << 3) | (1ull << 4) | (1ull << 5)));
+    CHECK(tx_dirty_subresource_mask(exts, 6, base, base + span, base + 0xC0000, base + 0xC2000) ==
+          (1ull << 3));
+
+    // Cross-mip boundary hit.
+    CHECK(tx_dirty_subresource_mask(exts, 6, base, base + span, base + 0x70000, base + 0x90000) ==
+          ((1ull << 0) | (1ull << 1)));
+
+    // Gap between mip 2 and mip tail: 0 dirty subresources.
+    CHECK(tx_dirty_subresource_mask(exts, 6, base, base + span, base + 0xB0000, base + 0xC0000) == 0);
+    // Non-overlapping outside texture: 0.
+    CHECK(tx_dirty_subresource_mask(exts, 6, base, base + span, base + span, base + span + 0x10000) == 0);
+
+    // Unaligned extent start aligns down to 256 bytes, matching tx_source_extent.
+    SubresourceExtent unaligned[1] = {{0x10080, 0x10100}};
+    CHECK(tx_dirty_subresource_mask(unaligned, 1, base, base + span, base + 0x10000, base + 0x10040) == 1ull);
+
+    // Extent running past tex_end clamps to span without falling back.
+    SubresourceExtent clamped[2] = {{0x0, 0x10000}, {0xF0000, 0x120000}};
+    CHECK(tx_dirty_subresource_mask(clamped, 2, base, base + span, base + 0xF8000, base + 0x110000) ==
+          (1ull << 1));
+
+    // Degenerate extent falls back to full texture (~0ull).
+    SubresourceExtent degen_empty[2] = {{0x0, 0x10000}, {0x20000, 0x20000}};
+    CHECK(tx_dirty_subresource_mask(degen_empty, 2, base, base + span, base, base + 0x10000) == ~0ull);
+    SubresourceExtent degen_past[2] = {{0x0, 0x10000}, {span, span + 0x1000}};
+    CHECK(tx_dirty_subresource_mask(degen_past, 2, base, base + span, base, base + 0x10000) == ~0ull);
+
+    // Invalid / >64 subresources / null extents fall back conservatively to ~0ull.
+    CHECK(tx_dirty_subresource_mask(nullptr, 6, base, base + span, base, base + 0x10000) == ~0ull);
+    CHECK(tx_dirty_subresource_mask(exts, 0, base, base + span, base, base + 0x10000) == ~0ull);
+    CHECK(tx_dirty_subresource_mask(exts, 65, base, base + span, base, base + 0x10000) == ~0ull);
+}
+
 void test_texture_source_plan() {
     test_extents();
     test_kinds();
     test_staged_packing();
     test_groups();
+    test_dirty_subresource_mask();
 }
