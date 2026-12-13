@@ -224,21 +224,28 @@ static void test_backlog_order() {
         u32 push = 5 + round * 9; // grows past 16 and 32 ops while some are held
         for (u32 i = 0; i < push; i++) {
             BacklogOp* op = backlog_push(&b);
-            CHECK(op && op->kind == BACKLOG_EXECUTE && op->count == 0 && !op->fence); // zeroed
-            if (op)
+            CHECK(op && op->kind == BACKLOG_EXECUTE && !op->internal && op->count == 0 &&
+                  op->upload_gen == 0 && !op->fence); // zeroed
+            if (op) {
                 op->number = ++pushed;
+                op->internal = (pushed & 1) != 0;
+                op->upload_gen = pushed * 17;
+            }
             CHECK(backlog_back(&b) == op);
         }
         u32 pop = push - 2;
         for (u32 i = 0; i < pop; i++) {
             BacklogOp* op = backlog_front(&b);
-            CHECK(op && op->number == ++popped);
+            u64 want = ++popped;
+            CHECK(op && op->number == want && op->internal == ((want & 1) != 0) &&
+                  op->upload_gen == want * 17);
             backlog_pop(&b);
         }
     }
     CHECK(b.count == pushed - popped);
     while (BacklogOp* op = backlog_front(&b)) {
-        CHECK(op->number == ++popped);
+        u64 want = ++popped;
+        CHECK(op->number == want && op->internal == ((want & 1) != 0) && op->upload_gen == want * 17);
         backlog_pop(&b);
     }
     CHECK(popped == pushed && b.count == 0);

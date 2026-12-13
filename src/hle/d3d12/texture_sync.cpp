@@ -1055,6 +1055,7 @@ void texture_sync_add(ConsoleResource* r) {
               r->gpu_address);
         return;
     }
+    texture_sync_note_release();
 
     if (texture_sync_traced(r->desc)) {
         LOG_I(
@@ -1088,6 +1089,7 @@ void texture_sync_remove(ConsoleResource* r) {
     u64 start = 0, size = 0;
     u8 removed_strips = 0;
     u8 removed_strip_shift = 0;
+    bool had_tiles = false;
     u64 ref_base = 0, ref_size = 0;
     AcquireSRWLockExclusive(&g_sync.lock);
     bool refused_cpu = drain_inboxes_locked(&ref_base, &ref_size);
@@ -1107,6 +1109,7 @@ void texture_sync_remove(ConsoleResource* r) {
             free(e->addressing);
             free(e->extents);
         }
+        had_tiles = e->tiles != nullptr;
         retire_tiles(r->texture, e->tiles);
         start = e->start;
         size = e->end - start;
@@ -1128,6 +1131,8 @@ void texture_sync_remove(ConsoleResource* r) {
         });
     }
     ReleaseSRWLockExclusive(&g_sync.lock);
+    if (had_tiles)
+        texture_sync_note_release();
     report_refused_cpu(refused_cpu, ref_base, ref_size);
     if (size && !shared) {
         if (removed_strips > 0) {
@@ -1187,6 +1192,8 @@ void texture_sync_mark(u64 address, u64 size, TextureMarkReason reason) {
     if (newly_marked >= 16)
         note_hot_mark_locked(address, size, (u8)reason, newly_marked);
     ReleaseSRWLockExclusive(&g_sync.lock);
+    if (reason == TEX_MARK_DEV || reason == TEX_MARK_MAP || reason == TEX_MARK_CPU)
+        texture_sync_note_release();
     report_refused_cpu(refused_cpu, ref_base, ref_size);
     report_refused();
 }
@@ -1396,6 +1403,17 @@ bool texture_sync_has_dirty() {
     bool ready = any_dirty_ready_locked();
     ReleaseSRWLockShared(&g_sync.lock);
     return ready;
+}
+
+static volatile LONG64 g_upload_release_gen = 1;
+
+u64 texture_sync_release_gen() {
+    return (u64)InterlockedCompareExchange64(&g_upload_release_gen, 0, 0);
+}
+
+void texture_sync_note_release() {
+    if (InterlockedIncrement64(&g_upload_release_gen) == 0)
+        InterlockedIncrement64(&g_upload_release_gen);
 }
 
 bool texture_sync_pending() {

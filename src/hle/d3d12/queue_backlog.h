@@ -36,6 +36,7 @@ struct DeferredDispatch;
 
 struct BacklogOp {
     BacklogKind kind;
+    bool internal; // internal write_fence_value list: coherent memory only (no textures/tiles/page tables)
     u32 count; // EXECUTE: lists; PRESENT: planes
     // EXECUTE, DEFERRED: the work runs once submission `after` of queue slot `after_slot` finished
     // (GPU_NO_QUEUE: no such run); `after_generation` tells whether the slot still holds that queue.
@@ -43,6 +44,7 @@ struct BacklogOp {
     u32 after_generation;
     u64 after;
     u64 number; // EXECUTE, DEFERRED, UPLOAD, PRESENT: the queue submission reserved (gpu_queue_reserve)
+    u64 upload_gen;     // texture_sync_release_gen() captured before full drain at submit (0 = force upload)
     ID3D12Fence* fence; // SIGNAL / WAIT: referenced
     u64 value;
     DeferredDispatch* deferred; // DEFERRED: referenced
