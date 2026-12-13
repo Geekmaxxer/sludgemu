@@ -1465,6 +1465,67 @@ void mem_end_write_watches(const void* base, u64 size) {
     free(taken);
 }
 
+void mem_flush_taken_pages(const void* base, u64 size) {
+    if (!g_track.taken || !size || !g_track.taken_listener)
+        return;
+    u64 start = (u64)base & ~(u64)(HOST_PAGE - 1);
+    u64 end = (u64)base + size;
+    if (end < start)
+        return;
+    SmallList<u64, 16> taken;
+    AcquireSRWLockShared(&g_mem.range_lock);
+    const RangeSlot* s = find_range_locked(base);
+    if (s) {
+        u64 range_end = (u64)s->info.base + s->info.size;
+        if (end > range_end)
+            end = range_end;
+        if (end > start) {
+            u64 aligned_end = ALIGN_UP(end, (u64)HOST_PAGE);
+            if (s->info.flags & MEM_RANGE_PLACEHOLDER) {
+                struct PageKey {
+                    u64 va;
+                    u64 key;
+                };
+                SmallList<PageKey, 16> pks;
+                AcquireSRWLockShared(&g_mem.phys_lock);
+                for (u64 va = start; va < aligned_end;) {
+                    u32 page = (u32)((va - (u64)s->info.base) >> MEM_PAGE_SHIFT);
+                    u64 page_stop = ALIGN_DOWN(va, MEM_PAGE_SIZE) + MEM_PAGE_SIZE;
+                    if (page_stop > aligned_end)
+                        page_stop = aligned_end;
+                    bool pending = s->pending && s->pending[page] != MEM_INVALID_PFN;
+                    u32 id = pending ? MEM_INVALID_PFN : frame_at_locked(s, page);
+                    if (id != MEM_INVALID_PFN) {
+                        for (u64 pva = va; pva < page_stop; pva += HOST_PAGE)
+                            pks.push({pva, CANON_FRAME | ((u64)id << MEM_PAGE_SHIFT) |
+                                               (pva & (MEM_PAGE_SIZE - 1))});
+                    }
+                    va = page_stop;
+                }
+                ReleaseSRWLockShared(&g_mem.phys_lock);
+                if (pks.count) {
+                    AcquireSRWLockShared(&g_track.lock);
+                    for (u32 i = 0; i < pks.count; i++) {
+                        if (page_taken(pks.items[i].key))
+                            taken.push(pks.items[i].va);
+                    }
+                    ReleaseSRWLockShared(&g_track.lock);
+                }
+            } else {
+                AcquireSRWLockShared(&g_track.lock);
+                for (u64 va = start; va < aligned_end; va += HOST_PAGE) {
+                    if (page_taken(va))
+                        taken.push(va);
+                }
+                ReleaseSRWLockShared(&g_track.lock);
+            }
+        }
+    }
+    ReleaseSRWLockShared(&g_mem.range_lock);
+    for (u32 i = 0; i < taken.count && g_track.taken_listener; i++)
+        g_track.taken_listener((const void*)taken.items[i]);
+}
+
 // --- hooks from the rest of the memory system --------------------------------------------------------
 
 // Gives [start, end) of a view just mapped `level` (read-only or no access). (The range's region list

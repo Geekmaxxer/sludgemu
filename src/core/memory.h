@@ -484,6 +484,11 @@ void mem_unwatch_writes(const void* base, u64 size, u32 client = 0);
 // watches on its pages end and are reported.
 void mem_end_write_watches(const void* base, u64 size);
 
+// Gives back any taken host pages in [base, base + size) (calling the taken listener so GPU writes
+// land in title memory first) without ending read-only write watches. For device writes that go
+// through our own linear physical-memory view rather than the title's VA.
+void mem_flush_taken_pages(const void* base, u64 size);
+
 // Device writes: title memory that something other than the CPU writes (DirectStorage requests),
 // finishing when `done` is signaled. Until then mem_device_writes_pending reports the memory; once
 // mem_poll_device_writes finds `done` signaled (and closes it), the spans are reported to the write

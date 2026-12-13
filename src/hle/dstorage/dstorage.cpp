@@ -497,13 +497,14 @@ class ConsoleQueue final : public IUnknown {
         m_desktop->Release();
         free(m_pending);
         free(m_writes);
+        free(m_write_linear);
     }
 
     void enqueue(const PendingCommand& c);
     void process_locked();
     void log_failures();
     void send(const ConsoleRequest* r);
-    void add_write(u64 base, u64 size, bool frames = false);
+    void add_write(u64 base, u64 size, bool frames = false, bool via_linear = false);
     void finish_writes();
     bool auto_submit() const { return !(m_desc.options & QUEUE_OPTION_NO_AUTO_SUBMIT); }
 
@@ -528,6 +529,7 @@ class ConsoleQueue final : public IUnknown {
     u32 m_pending_count = 0;
     u32 m_pending_allocated = 0;
     MemSpan* m_writes = nullptr; // what the requests passed on since the last completion command write
+    bool* m_write_linear = nullptr; // VA span written via linear physical view (only flush taken pages)
     u32 m_write_count = 0;
     u32 m_write_capacity = 0;
     volatile long m_refs = 1;
@@ -581,15 +583,20 @@ void ConsoleQueue::process_locked() {
     WakeAllConditionVariable(&m_drained);
 }
 
-void ConsoleQueue::add_write(u64 base, u64 size, bool frames) {
+void ConsoleQueue::add_write(u64 base, u64 size, bool frames, bool via_linear) {
     if (m_write_count == m_write_capacity) {
         u32 capacity = m_write_capacity ? m_write_capacity * 2 : 256;
         MemSpan* grown = (MemSpan*)realloc(m_writes, capacity * sizeof(MemSpan));
         if (!grown)
             FATAL("out of memory for request destinations");
         m_writes = grown;
+        bool* grown_linear = (bool*)realloc(m_write_linear, capacity * sizeof(bool));
+        if (!grown_linear)
+            FATAL("out of memory for request destinations");
+        m_write_linear = grown_linear;
         m_write_capacity = capacity;
     }
+    m_write_linear[m_write_count] = via_linear;
     m_writes[m_write_count++] = {base, size, frames};
 }
 
@@ -610,7 +617,11 @@ void ConsoleQueue::finish_writes() {
     // Clear watches and taken pages AFTER registering pending device writes so page_tables/texture_sync
     // cannot re-take or re-watch these frames before DirectStorage finishes writing them.
     for (u32 i = 0; i < m_write_count; i++) {
-        if (!m_writes[i].frames)
+        if (m_writes[i].frames)
+            continue;
+        if (m_write_linear[i])
+            mem_flush_taken_pages((const void*)m_writes[i].base, m_writes[i].size);
+        else
             mem_end_write_watches((const void*)m_writes[i].base, m_writes[i].size);
     }
     m_desktop->EnqueueSetEvent(done);
@@ -682,16 +693,21 @@ void ConsoleQueue::send(const ConsoleRequest* r) {
         }
     } else if (destination || scatter.pages) {
         // Page frames, written through our view of physical memory: tracked by frame, which reaches
-        // every address showing one now or later (titles load pages before they map them), and where the
-        // title sees them now.
-        u64 pages = (r->destination_page_offset + (u64)r->destination_size + CONSOLE_PAGE_SIZE - 1) /
-                    CONSOLE_PAGE_SIZE;
-        for (u64 i = 0; i < pages; i++) {
-            add_write(r->destination_pages[i], CONSOLE_PAGE_SIZE, true);
+        // every address showing one now or later (titles load pages before they map them), and at the
+        // exact sub-page byte range where the title sees them now.
+        u64 at = r->destination_page_offset, done = 0;
+        while (done < r->destination_size) {
+            u64 page = at / CONSOLE_PAGE_SIZE, in_page = at % CONSOLE_PAGE_SIZE;
+            u64 len = CONSOLE_PAGE_SIZE - in_page;
+            if (len > r->destination_size - done)
+                len = r->destination_size - done;
+            add_write(r->destination_pages[page], CONSOLE_PAGE_SIZE, true);
             u64 vas[8];
-            u32 n = mem_frame_addresses(r->destination_pages[i], vas, ARRAY_COUNT(vas));
+            u32 n = mem_frame_addresses(r->destination_pages[page], vas, ARRAY_COUNT(vas));
             for (u32 k = 0; k < n && k < ARRAY_COUNT(vas); k++)
-                add_write(vas[k], CONSOLE_PAGE_SIZE);
+                add_write(vas[k] + in_page, len, false, true);
+            at += len;
+            done += len;
         }
     }
 
