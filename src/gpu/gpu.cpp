@@ -1297,6 +1297,16 @@ bool gpu_queue_reached(u32 slot, u32 generation, u64 number) {
     return reached;
 }
 
+bool gpu_queue_executed(u32 slot, u32 generation, u64 number) {
+    if (slot >= GPU_MAX_QUEUES)
+        return true;
+    AcquireSRWLockShared(&g_submit_lock);
+    const GpuQueueSlot& q = g_queues[slot];
+    bool done = !q.queue || q.generation != generation || q.executed >= number;
+    ReleaseSRWLockShared(&g_submit_lock);
+    return done;
+}
+
 void gpu_queue_wait(u32 slot, u64 number) {
     if (slot >= GPU_MAX_QUEUES)
         return;

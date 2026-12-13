@@ -371,9 +371,12 @@ struct ConsoleCommandList {
     u32 submitted_slot;
     u32 submitted_generation; // of the slot
     u64 submitted_number;
-    // A queue holds the desktop lists back (queue_backlog.h): a Reset records into new ones, since
-    // resetting these would lose the held-back recording.
+    // A queue holds the desktop lists back (queue_backlog.h): a Reset records into new ones while the
+    // held-back submission has not yet been handed to the desktop queue.
     bool held_back;
+    u32 held_back_slot;
+    u32 held_back_generation;
+    u64 held_back_number;
     ConsoleCommandAllocator* allocator; // the allocator of the current recording
     ID3D12Device13* device;
     bool recording;

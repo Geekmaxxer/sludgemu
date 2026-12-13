@@ -952,7 +952,20 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
             lists[i]->submitted_slot = self->slot;
             lists[i]->submitted_generation = self->generation;
             lists[i]->submitted_number = submission;
-            lists[i]->held_back |= held_back;
+            if (held_back) {
+                if (!lists[i]->held_back) {
+                    lists[i]->held_back = true;
+                    lists[i]->held_back_slot = self->slot;
+                    lists[i]->held_back_generation = self->generation;
+                    lists[i]->held_back_number = submission;
+                } else if (lists[i]->held_back_slot == self->slot &&
+                           lists[i]->held_back_generation == self->generation) {
+                    if (submission > lists[i]->held_back_number)
+                        lists[i]->held_back_number = submission;
+                } else {
+                    lists[i]->held_back_slot = GPU_NO_QUEUE; // held on multiple queues: conservative retire
+                }
+            }
         }
     }
     ReleaseSRWLockExclusive(&self->lock);

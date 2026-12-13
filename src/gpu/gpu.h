@@ -108,6 +108,9 @@ u32 gpu_queue_generation(u32 slot);
 // Whether the queue that held the slot as `generation` finished submission `number` (or left the slot,
 // which drains its work). Doesn't wait.
 bool gpu_queue_reached(u32 slot, u32 generation, u64 number);
+// Whether the queue that held the slot as `generation` has handed submission `number` to desktop
+// ExecuteCommandLists (or left the slot). Doesn't wait for GPU completion.
+bool gpu_queue_executed(u32 slot, u32 generation, u64 number);
 
 // Blocks until the queue finished submission `number`. Never from a title's submission paths: GPU work
 // may wait for work that thread submits later.
