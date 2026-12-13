@@ -1203,6 +1203,28 @@ static void build_program(Worker& w, ShaderProgram* p, bool urgent) {
     }
 }
 
+// One heartbeat for idle DXIL release: the shrink throttle, the idle worker's wake cadence and
+// the idle age a payload must reach (twice the interval) all derive from it.
+#define DXIL_SHRINK_INTERVAL_MS 15000
+#define DXIL_IDLE_MS            (2 * DXIL_SHRINK_INTERVAL_MS)
+
+static volatile LONG64 g_last_dxil_shrink_ms = 0;
+
+// Bounded retained DXIL: at most every DXIL_SHRINK_INTERVAL_MS, let go of stored payloads idle
+// for DXIL_IDLE_MS (variant creation reloads them from the disk cache under binary_lock).
+static void maybe_shrink_dxil() {
+    // Prev snapshot first, then the clock, then one claim: a sample taken before a concurrent
+    // claim would read as a huge unsigned elapsed time and regress the timestamp. The signed
+    // difference keeps a stale sample on the not-due side, and a lost claim leaves the sweep to
+    // its winner (whose newer timestamp later calls measure from).
+    LONG64 prev = g_last_dxil_shrink_ms;
+    u64 now_ms = GetTickCount64();
+    if ((LONG64)(now_ms - (u64)prev) < DXIL_SHRINK_INTERVAL_MS)
+        return;
+    if (InterlockedCompareExchange64(&g_last_dxil_shrink_ms, (LONG64)now_ms, prev) == prev)
+        shader_programs_shrink_dxil();
+}
+
 // Logs what the workers did since the last report, once the queue drains after enough programs (a
 // report per pipeline titles create mid-game would only be noise).
 static void report_drained(const LARGE_INTEGER& start) {
@@ -1230,14 +1252,7 @@ static void report_drained(const LARGE_INTEGER& start) {
           (f64)(now.QuadPart - start.QuadPart) / (f64)frequency.QuadPart, since, cached, built, g_stats.dxil,
           g_stats.fallbacks, failed, compile_waits, (unsigned long long)(compile_peak >> 20),
           g_stats.interned, g_stats.interned_bytes, (unsigned long long)(ir_released >> 20));
-    // Bounded retained DXIL: at most every 15 s, let go of stored payloads idle for 30 s
-    // (variant creation reloads them from the disk cache under binary_lock).
-    static volatile LONG64 last_shrink_ms = 0;
-    u64 now_ms = GetTickCount64();
-    LONG64 prev_shrink = last_shrink_ms;
-    if (now_ms - (u64)prev_shrink >= 15000 &&
-        InterlockedCompareExchange64(&last_shrink_ms, (LONG64)now_ms, prev_shrink) == prev_shrink)
-        shader_programs_shrink_dxil();
+    maybe_shrink_dxil();
 }
 
 static DWORD WINAPI worker_main(void* param) {
@@ -1266,7 +1281,14 @@ static DWORD WINAPI worker_main(void* param) {
                 AcquireSRWLockExclusive(&g_job_lock);
                 continue;
             }
-            SleepConditionVariableSRW(&g_job_ready, &g_job_lock, g_compiles.count ? 500 : INFINITE, 0);
+            DWORD wait_ms =
+                g_compiles.count ? 500 : (w.index == 0 ? DXIL_SHRINK_INTERVAL_MS : INFINITE);
+            if (!SleepConditionVariableSRW(&g_job_ready, &g_job_lock, wait_ms, 0) &&
+                GetLastError() == ERROR_TIMEOUT && w.index == 0 && queues_empty()) {
+                ReleaseSRWLockExclusive(&g_job_lock);
+                maybe_shrink_dxil();
+                AcquireSRWLockExclusive(&g_job_lock);
+            }
         }
         g_active++;
         // Queuing wakes one thread, and the end of a job brings back only the thread that ran it: one
@@ -1558,13 +1580,24 @@ static void choose_backend(ID3D12Device* device) {
           bypass_ok ? "bypass" : "retail", g_dxil_create ? "; every program validated by dxil.dll" : "");
 }
 
-u64 shader_program_release_dxil(ShaderProgram* p, bool* had_dxil) {
+static u64 release_dxil(ShaderProgram* p, bool* had_dxil, bool idle_only, u64 now_ms) {
     if (had_dxil)
         *had_dxil = false;
     // A program a pipeline creation holds is busy: it keeps its DXIL (the sweep must not wait, holding
     // the program table, for a driver compile).
     if (!TryAcquireSRWLockExclusive(&p->binary_lock))
         return 0;
+    if (idle_only) {
+        // The idle verdict and the release are one moment under binary_lock: a last_use stamped
+        // after `now_ms` reads as just used (signed difference), never as eons idle. A stamp
+        // landing after this check blocks on the shared lock, then reloads from the disk cache:
+        // wasted work at most, never a lost payload.
+        LONG64 last_use_ms = p->last_use_ms;
+        if (last_use_ms && (LONG64)(now_ms - (u64)last_use_ms) < DXIL_IDLE_MS) {
+            ReleaseSRWLockExclusive(&p->binary_lock);
+            return 0;
+        }
+    }
     ShaderBinary& b = p->binary;
     u64 freed = 0;
     if (b.dxil) {
@@ -1585,6 +1618,12 @@ u64 shader_program_release_dxil(ShaderProgram* p, bool* had_dxil) {
     return freed;
 }
 
+// Unconditional release for callers that know the program is done with its DXIL (the shrink sweep
+// below is the idle-only one).
+u64 shader_program_release_dxil(ShaderProgram* p, bool* had_dxil) {
+    return release_dxil(p, had_dxil, false, 0);
+}
+
 void shader_programs_shrink_dxil() {
     u64 freed = 0;
     u32 shrunk = 0;
@@ -1594,11 +1633,10 @@ void shader_programs_shrink_dxil() {
         ShaderProgram* p = g_programs[i];
         if (!p || p->state != PROGRAM_READY || !p->stored)
             continue;
-        // Only programs no pipeline creation has needed lately: hot ones keep their DXIL resident.
-        if (p->last_use_ms && now - (u64)p->last_use_ms < 30000)
-            continue;
+        // Only programs idle for DXIL_IDLE_MS let go (verdict under binary_lock in release_dxil):
+        // hot ones keep their DXIL resident.
         bool had = false;
-        u64 f = shader_program_release_dxil(p, &had);
+        u64 f = release_dxil(p, &had, true, now);
         if (had) {
             freed += f;
             shrunk++;

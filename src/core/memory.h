@@ -43,6 +43,10 @@ enum MemRangeFlags : u32 {
     MEM_RANGE_GPU_READ_ONLY = 1u << 7,
 };
 
+// Lazily-committed ranges commit one granule at a time when touched (the GPU window granule over them
+// matches it, gpu/gpu_window.cpp).
+#define LAZY_COMMIT_GRANULE MiB(1)
+
 // Description of a tracked range. Ranges can be released by another thread at any time, so they
 // are only ever handed out by copy.
 struct MemRange {

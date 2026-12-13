@@ -90,7 +90,8 @@ entry is ours and talks to a desktop D3D12 device from the Agility SDK.
 Unified memory without copies: the GPU reads and writes title memory in place, through "windows":
 desktop buffers placed on heaps opened over the host pages (`OpenExistingHeapFromAddress1`). A
 window covers one contiguous block of title memory and is opened when the GPU first needs it, only
-over the 64 MiB granules in use, since opening a heap pins its pages. Any title GPU address
+over the granules in use (64 MiB, or the 1 MiB commit granule over lazily-committed GPU-local
+sections), since opening a heap pins its pages. Any title GPU address
 translates to a desktop one through the window holding it; windows close when the title remaps or
 frees the memory under them. Buffers are title memory seen through windows. Textures need desktop
 layouts, so they get desktop textures in video memory; their title pages are never pinned.

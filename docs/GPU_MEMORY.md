@@ -25,7 +25,13 @@ mapped out of order). An access is windowed only if all of it is of the first ki
 way once chosen, so every view of it sees the same memory; when the title maps other frames there, it
 is chosen again. Lazily committed virtual sections (dynamic sub-allocator pools) are windowed for
 reads as well as writes: small read-only views and UAVs share their 64 KiB pages, so tiling the
-reads first would trap later writes into copy-backs. A window still requires one contiguous
+reads first would trap later writes into copy-backs. Write-combined GPU-local sections the CPU
+can access are windowed the same way, backed or not: absence of backing does not prove a page
+GPU-only (views share pages, and the CPU may write the section later), so only memory the CPU
+cannot reach (and reserve-only GPU-local sections) goes to tiles from the start. A new window
+over a lazily-committed GPU-local section covers one shared commit granule (1 MiB; 8 MiB for
+coherent lazy sections, 64 MiB otherwise), and opening it verifies the whole extent is committed
+after preparing it, falling back to tiles if that commit failed. A window still requires one contiguous
 backing block for the whole access; an access crossing into another memory range is rejected by
 the page tables rather than windowed in part.
 

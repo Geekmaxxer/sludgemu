@@ -43,9 +43,9 @@ struct RangeSlot {
 #define HOST_PAGE    4096u // the host page size, the grain of protection
 #define MAX_REGIONS  (MAX_CHUNKS * (MEM_CHUNK_PAGES / REGION_PAGES))
 
-// Title commits at least this large are committed lazily, this much at a time.
+// Title commits at least this large are committed lazily, this much at a time (LAZY_COMMIT_GRANULE
+// itself is in memory.h: the GPU window granule shares it).
 #define LAZY_COMMIT_MIN     MiB(16)
-#define LAZY_COMMIT_GRANULE MiB(1)
 
 // Win32 functions from newer API sets, resolved at runtime.
 typedef PVOID(WINAPI* VirtualAlloc2Fn)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);

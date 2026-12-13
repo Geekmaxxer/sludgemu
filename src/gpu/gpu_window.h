@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/memory.h"
 #include "gpu/gpu.h"
 #include "gpu/page_tables.h"
 
@@ -21,6 +22,19 @@ void gpu_window_init();
 // !permanent once consumed (segment/cache/record transfer or escaped retention). Permanent chunk
 // windows are borrowed and need no release.
 //
+// Granule a new window covers around an access (window_extent, gpu_window.cpp): physical memory
+// is seen per page, lazily-committed ranges in their commit granules (the shared
+// LAZY_COMMIT_GRANULE for GPU-local sections, 8 MiB for coherent ones), everything else in
+// 64 MiB blocks. Unit-tested in tests/memory_test.cpp.
+#define WINDOW_GRANULE MiB(64)
+inline u64 gpu_window_granule(bool linear, bool has_range, u32 range_flags) {
+    if (linear)
+        return MEM_PAGE_SIZE;
+    if (has_range && (range_flags & MEM_RANGE_LAZY))
+        return (range_flags & MEM_RANGE_GPU_LOCAL) ? LAZY_COMMIT_GRANULE : MiB(8);
+    return WINDOW_GRANULE;
+}
+
 // Translates title GPU addresses [address, address + size) to a window over title memory. Fails
 // (logged) if the range isn't mapped or isn't inside one block of title memory. Frames mapped there that
 // nothing has written yet get system memory (and may form a block then).

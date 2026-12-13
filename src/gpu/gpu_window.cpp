@@ -244,23 +244,18 @@ static void fill(const Window* w, u64 address, GpuAddress* out) {
 // Translations over large blocks (a title's multi-gigabyte pools) cover only the granules in use, so
 // only memory the GPU touches gets backed and pinned. Translations already in the way are merged in,
 // which keeps them from overlapping; the new one replaces them.
-#define WINDOW_GRANULE MiB(64)
-
 static MemBlock window_extent(const MemBlock& block, u64 address, u64 size) {
     // Physical memory is seen through the chunk's window whatever the extent, so translations there
     // cover what is accessed and back nothing more (memory only the GPU uses stays in video memory).
-    // Lazily-committed virtual ranges use an 8 MiB granule so opening a GPU window doesn't over-commit
-    // and pin up to 64 MiB of untouched pages on 16 GiB hosts.
+    // Lazily-committed virtual ranges use an 8 MiB granule for coherent sections (and
+    // LAZY_COMMIT_GRANULE for GPU-local sections, whose commits happen a granule at a time) so
+    // opening a GPU window doesn't over-commit and pin untouched pages on 16 GiB hosts.
     u32 chunk;
     u64 chunk_offset;
-    u64 granule;
-    if (mem_linear_location(block.host, &chunk, &chunk_offset)) {
-        granule = MEM_PAGE_SIZE;
-    } else {
-        MemRange mr;
-        bool lazy = mem_query_range((const void*)address, &mr) && (mr.flags & MEM_RANGE_LAZY);
-        granule = lazy ? MiB(8) : WINDOW_GRANULE;
-    }
+    bool linear = mem_linear_location(block.host, &chunk, &chunk_offset);
+    MemRange mr;
+    bool has_mr = !linear && mem_query_range((const void*)address, &mr);
+    u64 granule = gpu_window_granule(linear, has_mr, has_mr ? mr.flags : 0);
     u64 block_end = (u64)block.base + block.size;
     u64 lo = ALIGN_DOWN(address, granule);
     u64 hi = ALIGN_UP(address + size, granule);
@@ -497,6 +492,11 @@ static bool translate(u64 address, u64 size, bool quiet, bool open_chunk, bool b
         entry.buffer_offset = chunk_offset;
         entry.desktop_address = cw->desktop_address + chunk_offset;
     } else {
+        // mem_prepare above reports no failure: a lazy commit can fail under commit pressure,
+        // and a heap over the host view must never cover uncommitted pages (the page tables
+        // serve the access with tiles instead).
+        if (mem_backing_host_ptr((const void*)block.base, block.size, false) == nullptr)
+            return false;
         entry.buffer = open_private_window(block);
         if (!entry.buffer)
             return false;

@@ -8,6 +8,7 @@
 
 #include "common/log.h"
 #include "core/memory.h"
+#include "gpu/gpu_window.h"
 #include "test.h"
 
 int g_failures = 0;
@@ -1722,6 +1723,20 @@ static void on_taken(const void* addr) {
     }
 }
 
+// The page tables' taken listener as it meets an uncommitted lazy page (host_page bind=true):
+// commit the granule through the title address first, copy the newer contents in through the
+// host view, then give the page back.
+static void on_taken_prepare(const void* addr) {
+    g_taken_calls = g_taken_calls + 1;
+    mem_prepare(addr, PAGE);
+    MemBlock block;
+    if (mem_backing_block(addr, &block)) {
+        u64 page = ALIGN_DOWN((u64)addr - (u64)block.base, PAGE);
+        memset(block.host + page, g_taken_value, PAGE);
+        mem_give_pages(block.base + page, PAGE);
+    }
+}
+
 static bool page_inaccessible(const void* p) {
     MEMORY_BASIC_INFORMATION mbi;
     return VirtualQuery(p, &mbi, sizeof(mbi)) && (mbi.Protect & 0xFF) == PAGE_NOACCESS;
@@ -2230,6 +2245,22 @@ static void test_device_writes() {
     mem_remove_write_listener(on_write);
 }
 
+// The production window granule decision (gpu_window_granule, gpu/gpu_window.h, the same inline
+// code window_extent runs): per-page in physical memory, commit granules for lazy ranges
+// (shared LAZY_COMMIT_GRANULE for GPU-local sections), 64 MiB otherwise.
+static void test_gpu_window_granule() {
+    const u32 lazy_gl =
+        MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS | MEM_RANGE_GPU_LOCAL | MEM_RANGE_SECTION | MEM_RANGE_LAZY;
+    const u32 lazy_coh = MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS | MEM_RANGE_SECTION | MEM_RANGE_LAZY;
+    const u32 committed = MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS;
+    CHECK(gpu_window_granule(true, true, lazy_gl) == MEM_PAGE_SIZE);
+    CHECK(gpu_window_granule(false, true, lazy_gl) == LAZY_COMMIT_GRANULE);
+    CHECK(gpu_window_granule(false, true, lazy_coh) == MiB(8));
+    CHECK(gpu_window_granule(false, true, committed) == MiB(64));
+    CHECK(gpu_window_granule(false, true, MEM_RANGE_GPU_LOCAL) == MiB(64));
+    CHECK(gpu_window_granule(false, false, 0) == MiB(64));
+}
+
 static void test_committed_bitmap_and_ranges() {
     mem_add_write_listener(on_write);
     MemAddressLimits limits = {};
@@ -2273,6 +2304,26 @@ static void test_committed_bitmap_and_ranges() {
         CHECK(mem_take_pages(sec + MiB(4), PAGE) && page_inaccessible(sec + MiB(4)));
         mem_give_pages(sec + MiB(4), PAGE);
         CHECK(page_writable(sec + MiB(4)));
+        // First touch is a WRITE on a watched uncommitted granule: the watch reports it, the
+        // lazy commit lands the store, and the byte is in title memory afterwards (the upload
+        // path reads exactly this host memory; nothing reads back as a zero tile).
+        g_write_reports = 0;
+        mem_watch_writes(sec + MiB(12), PAGE);
+        CHECK(mem_backing_host_ptr(sec + MiB(12), PAGE, false) == nullptr);
+        ((volatile u8*)sec)[MiB(12) + 3] = 0xA5;
+        CHECK(g_write_reports == 1 && ((volatile u8*)sec)[MiB(12) + 3] == 0xA5);
+        // Taken while uncommitted: the access fault reaches the taken listener before any lazy
+        // commit could bypass it; it commits through the title address, copies its contents in
+        // through the host view and gives back, so the store lands over the copied-back page.
+        mem_set_taken_listener(on_taken_prepare);
+        g_taken_value = 0x66;
+        u32 taken_before = g_taken_calls;
+        CHECK(mem_backing_host_ptr(sec + MiB(8), PAGE, false) == nullptr);
+        CHECK(mem_take_pages(sec + MiB(8), PAGE));
+        ((volatile u8*)sec)[MiB(8) + 9] = 0x77;
+        CHECK(g_taken_calls == taken_before + 1 && sec[MiB(8) + 9] == 0x77 && sec[MiB(8)] == 0x66 &&
+              page_writable(sec + MiB(8)));
+        mem_set_taken_listener(nullptr);
         CHECK(mem_release(sec));
     }
 
@@ -3164,6 +3215,7 @@ int main(int argc, char** argv) {
     test_watch_and_take_batch();
     test_mapped_copy_and_bound_ptr();
     test_committed_bitmap_and_ranges();
+    test_gpu_window_granule();
     test_nonmonotonic_frame_watch();
     test_backing_host_ptr();
     test_frame_aliases_many();
