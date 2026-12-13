@@ -851,6 +851,12 @@ void console_descriptor_write_record(const DescriptorSlot& slot, const ViewKey& 
 void console_descriptor_write_cbv(const DescriptorSlot& slot, u64 cbv_addr, u64 cbv_size,
                                   u64 native_addr, u64 native_records);
 
+// Unified raw/structured buffer view write: writes the native 16-byte buffer descriptor via writable alias,
+// drops any prior record, and updates slot.visible_cpu/shadow/native directly without using ViewRecords.
+void console_descriptor_write_native_buffer(const DescriptorSlot& slot, u64 q0, u64 q1,
+                                            const GpuAddress* pretranslated = nullptr,
+                                            u32 pretranslated_gen = 0);
+
 // Before publishing `count` descriptors copied from `src` to `dest` (console slots already copied): the
 // copies take references to the records their markers name (skipping refcount churn on same-record slots),
 // without copying into dest.cpu.

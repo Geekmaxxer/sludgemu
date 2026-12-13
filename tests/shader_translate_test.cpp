@@ -1520,6 +1520,67 @@ static void test_descriptor_shadow_records() {
         CHECK(record[KIND_DWORD] == (SHADOW_VIEW_UAV | SHADER_SHADOW_READ_ONLY));
     }
     {
+        // Direct native 16-byte raw and structured buffer views (bypassing ViewRecords): shadow_record
+        // restores NATIVE_CBV_FORMAT_BITS in dword 3, preserves title tail bytes, computes bias, and sets
+        // SHADER_SHADOW_READ_ONLY for SRVs (both tiled and window-routed) while leaving UAVs writable.
+        u32 tail[4] = {0x11223344u, 0x55667788u, 0x99AABBCCu, 0xDDEEFF00u};
+        memcpy(slot + 16, tail, 16);
+        // Raw SRV (stride=0, bias=8)
+        u64 raw_srv_q0 = 0x280000108ull;
+        u64 raw_srv[2] = {raw_srv_q0,
+                          0x1000ull |
+                              ((u64)native_buffer_make_tag(raw_srv_q0, 0x1000u, NATIVE_BUF_KIND_SRV) << 32)};
+        memcpy(slot, raw_srv, 16);
+        shadow_record(slot, nullptr, record);
+        CHECK(record[0] == 0x80000108u && record[1] == 0x2u && record[2] == 0x1000u &&
+              record[3] == (u32)NATIVE_CBV_FORMAT_BITS);
+        CHECK(memcmp(record + 4, tail, 16) == 0);
+        CHECK(record[KIND_DWORD] ==
+              (SHADOW_VIEW_UAV | (8u << SHADER_SHADOW_BIAS_SHIFT) | SHADER_SHADOW_READ_ONLY));
+        // Structured SRV with reads_window (stride=24, bias=0)
+        u64 struct_srv_q0 = 0x7C9600040ull | (24ull << 48);
+        u64 struct_srv[2] = {
+            struct_srv_q0,
+            100ull | ((u64)native_buffer_make_tag(struct_srv_q0, 100u, NATIVE_BUF_KIND_SRV_WIN) << 32)};
+        memcpy(slot, struct_srv, 16);
+        shadow_record(slot, nullptr, record);
+        CHECK(record[0] == 0xC9600040u && ((record[1] >> 16) & 0x3FFFu) == 24u && record[2] == 100u &&
+              record[3] == (u32)NATIVE_CBV_FORMAT_BITS);
+        CHECK(memcmp(record + 4, tail, 16) == 0);
+        CHECK(record[KIND_DWORD] == (SHADOW_VIEW_UAV | SHADER_SHADOW_READ_ONLY));
+        // Structured UAV (stride=16, bias=4, writable -> no SHADER_SHADOW_READ_ONLY)
+        u64 struct_uav_q0 = 0x80B3FF04ull | (16ull << 48);
+        u64 struct_uav[2] = {
+            struct_uav_q0,
+            32ull | ((u64)native_buffer_make_tag(struct_uav_q0, 32u, NATIVE_BUF_KIND_UAV) << 32)};
+        memcpy(slot, struct_uav, 16);
+        shadow_record(slot, nullptr, record);
+        CHECK(record[0] == 0x80B3FF04u && ((record[1] >> 16) & 0x3FFFu) == 16u && record[2] == 32u &&
+              record[3] == (u32)NATIVE_CBV_FORMAT_BITS);
+        CHECK(memcmp(record + 4, tail, 16) == 0);
+        CHECK(record[KIND_DWORD] == (SHADOW_VIEW_UAV | (4u << SHADER_SHADOW_BIAS_SHIFT)));
+        // Negative integrity checks: partial overwrites of dwords 0..2 (e.g. title free-list nodes)
+        // leaving word 3 intact must fail native_buffer_kind and pass through as raw data.
+        u64 odd_q0 = 0x100007f1full | (16ull << 48);
+        CHECK(native_buffer_kind(odd_q0, struct_uav[1]) == 0);
+        u64 aligned_mut_q0 = 0x100007f18ull | (16ull << 48);
+        CHECK(native_buffer_kind(aligned_mut_q0, struct_uav[1]) == 0);
+        u64 mut_slot[2] = {aligned_mut_q0, struct_uav[1]};
+        memcpy(slot, mut_slot, 16);
+        shadow_record(slot, nullptr, record);
+        CHECK(record[0] == (u32)aligned_mut_q0 && record[1] == (u32)(aligned_mut_q0 >> 32) &&
+              record[2] == (u32)struct_uav[1] && record[3] == (u32)(struct_uav[1] >> 32));
+        CHECK(record[KIND_DWORD] == SHADOW_VIEW_UAV);
+        // Mutating records (word 2) while leaving word 3 intact must fail validation.
+        u64 mut_recs_q1 = (struct_uav[1] & 0xFFFFFFFF00000000ull) | 64ull;
+        CHECK(native_buffer_kind(struct_uav_q0, mut_recs_q1) == 0);
+        // Non-zero bits 62..63 in q0 must fail validation even with a freshly computed tag.
+        u64 bad_hi_q0 = raw_srv_q0 | (1ull << 62);
+        u64 bad_hi_q1 =
+            0x1000ull | ((u64)native_buffer_make_tag(bad_hi_q0, 0x1000u, NATIVE_BUF_KIND_SRV) << 32);
+        CHECK(native_buffer_kind(bad_hi_q0, bad_hi_q1) == 0);
+    }
+    {
         // Memory never written as a descriptor (title data): its bytes as they are, with the kind of the
         // null raw view the mirror gives the slot.
         memset(slot, 0x5A, sizeof(slot));
