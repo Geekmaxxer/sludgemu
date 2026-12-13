@@ -21,8 +21,9 @@
 // q0 holds base (48-bit, 4-byte aligned) | (stride & 0x3FFF) << 48 (bits 62..63 are 0);
 // q1 holds records | (tag << 32), where tag has prefix 0xC0000000 (impossible in RDNA2 buffer descriptors
 // and distinct from NATIVE_CBV_FORMAT_BITS), a 2-bit non-zero kind in bits 28..29, and a 28-bit integrity
-// hash of (q0, records) in bits 0..27 so partial overwrites of dwords 0..2 (e.g. title free-list nodes)
-// and torn reads are rejected cleanly.
+// hash of (q0, records, kind) in bits 0..27 so partial overwrites of dwords 0..2 (e.g. title free-list
+// nodes), torn reads, and kind-bit flips are rejected cleanly (kind is bound into the check value: flipping
+// the kind bits alone changes the expected check value, so an SRV cannot be turned into a UAV).
 #define NATIVE_BUF_KIND_SRV     1u // raw/structured buffer SRV (GPU_READ)
 #define NATIVE_BUF_KIND_SRV_WIN 2u // raw/structured buffer SRV with reads_window (GPU_READ)
 #define NATIVE_BUF_KIND_UAV     3u // raw/structured buffer UAV (GPU_WRITE)
@@ -32,8 +33,14 @@
 #define NATIVE_BUF_CHECK_MASK   0x0FFFFFFFu
 
 inline u32 native_buffer_make_tag(u64 q0, u32 records, u32 kind) {
+    // The kind is bound into the final check value by XORing a per-kind salt that is distinct
+    // for every kind: with q0 and records fixed, two kinds can never produce the same check
+    // (the base hash is identical, the salts differ), so a kind-bit flip alone always fails
+    // validation instead of silently retagging an SRV slot as a UAV (or SRV_WIN).
+    static const u32 k_kind_salts[4] = {0u, 0x07F3A5C9u, 0x0B94D2E7u, 0x03E6B8D1u};
     u64 h = (q0 ^ ((u64)records * 0x9E3779B97F4A7C15ull)) * 0xBF58476D1CE4E5B9ull;
-    u32 check = (u32)((h ^ (h >> 32)) & NATIVE_BUF_CHECK_MASK);
+    u32 check = (u32)(h ^ (h >> 32));
+    check = (check & NATIVE_BUF_CHECK_MASK) ^ k_kind_salts[kind & NATIVE_BUF_KIND_MASK];
     return NATIVE_BUF_TAG_PREFIX | ((kind & NATIVE_BUF_KIND_MASK) << NATIVE_BUF_KIND_SHIFT) | check;
 }
 
