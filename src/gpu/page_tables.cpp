@@ -451,11 +451,25 @@ static Unit* unit_at(u64 va, const MemRange& range, bool create, u64* key) {
 }
 
 static Unit* tiled_unit_at(u64 va, u64* key);
+static bool pt_watch_inbox_pending();
+
+// Whether a tile unit may hold GPU writes newer than host memory: any taken unit (GPU work may have
+// written it since it was taken from the CPU), or a writable non-CPU/non-host unit that is never taken.
+// A recycled physical frame whose UNIT_TAKEN was cleared by on_taken() or MEM_DEVICE_WROTE_FRAMES has
+// current data in host memory even though UNIT_WRITABLE stays set on the unit.
+static bool unit_gpu_newer(const Unit* u) {
+    if (!u || u->tile == GPU_NO_TILE)
+        return false;
+    if (u->flags & UNIT_TAKEN)
+        return true;
+    return (u->flags & UNIT_WRITABLE) && (u->flags & (UNIT_CPU | UNIT_HOST)) != (UNIT_CPU | UNIT_HOST);
+}
 
 // Whether what backs any page of [address, address + size) has a tile (optionally matching any of
-// `required_flags`): the GPU's copy of it is in video memory, whichever segment or address it was reached
-// through. Read-only: safe under shared g_pt.lock.
-static bool range_tiled(u64 address, u64 size, u32 required_flags = 0) {
+// `required_flags`, or only tiles whose GPU copy may be newer than host memory when `gpu_newer_only` is
+// true): the GPU's copy of it is in video memory, whichever segment or address it was reached through.
+// Read-only: safe under shared g_pt.lock.
+static bool range_tiled(u64 address, u64 size, u32 required_flags = 0, bool gpu_newer_only = false) {
     u64 va = ALIGN_DOWN(address, MEM_PAGE_SIZE);
     u64 end = address + size;
     u64 pfns[256];
@@ -483,9 +497,13 @@ static bool range_tiled(u64 address, u64 size, u32 required_flags = 0) {
                     if (pfns[i] == MEM_INVALID_PFN)
                         continue;
                     u64 id = pfns[i] >> MEM_PAGE_NUMBER_SHIFT;
-                    if (id < g_pt.frame_count && g_pt.frames[id].tile != GPU_NO_TILE &&
-                        (!required_flags || (g_pt.frames[id].flags & required_flags)))
-                        return true;
+                    if (id < g_pt.frame_count) {
+                        const Unit& u = g_pt.frames[id];
+                        if (gpu_newer_only
+                                ? unit_gpu_newer(&u)
+                                : (u.tile != GPU_NO_TILE && (!required_flags || (u.flags & required_flags))))
+                            return true;
+                    }
                 }
                 va += batch << MEM_PAGE_SHIFT;
             }
@@ -498,8 +516,10 @@ static bool range_tiled(u64 address, u64 size, u32 required_flags = 0) {
                 if (last_p > sec_pages)
                     last_p = sec_pages;
                 for (u64 p = first_p; p < last_p; p++) {
-                    if (s->units[p].tile != GPU_NO_TILE &&
-                        (!required_flags || (s->units[p].flags & required_flags)))
+                    const Unit& u = s->units[p];
+                    if (gpu_newer_only
+                            ? unit_gpu_newer(&u)
+                            : (u.tile != GPU_NO_TILE && (!required_flags || (u.flags & required_flags))))
                         return true;
                 }
             }
@@ -1129,12 +1149,15 @@ bool gpu_translate_reach(u64 address, u64 reach, GpuAccess access, GpuAddress* o
     return true;
 }
 
-bool gpu_translate_current(u64 address, u64 size, GpuAddress* out, bool* out_page_table, bool allow_ro_pt) {
+bool gpu_translate_current(u64 address, u64 size, GpuAddress* out, bool* out_page_table, bool allow_ro_pt,
+                           bool* out_needs_flush) {
     if (out_page_table)
         *out_page_table = false;
+    if (out_needs_flush)
+        *out_needs_flush = false;
     size = size ? size : 1;
     u64 index = address >> PT_SEGMENT_SHIFT;
-    bool any_writable = false;
+    bool any_gpu_newer = false;
     bool all_mapped = false;
     bool any_dirty = false;
     if (g_pt.live && index < PT_MAX_SEGMENTS &&
@@ -1147,11 +1170,6 @@ bool gpu_translate_current(u64 address, u64 size, GpuAddress* out, bool* out_pag
         all_mapped = s.buffer != nullptr;
         for (u32 p = first; s.buffer && p <= last; p++) {
             u32 entry = page_entry(&g_pt.entries, (u32)index, p);
-            if ((entry & PT_ENTRY_WRITABLE) &&
-                (pt_entry_mapped(entry) || (entry & PT_ENTRY_VALUE) == PT_ENTRY_STALE)) {
-                any_writable = true;
-                break;
-            }
             if (!page_ready(entry, GPU_READ)) {
                 all_mapped = false;
             } else {
@@ -1160,8 +1178,8 @@ bool gpu_translate_current(u64 address, u64 size, GpuAddress* out, bool* out_pag
                     u64 key = g_pt.tile_owner[tile];
                     const Unit* u = key ? unit_of(key) : nullptr;
                     if (u) {
-                        if (u->flags & (UNIT_WRITABLE | UNIT_TAKEN)) {
-                            any_writable = true;
+                        if (unit_gpu_newer(u)) {
+                            any_gpu_newer = true;
                             break;
                         }
                         if (u->flags & (UNIT_DIRTY | UNIT_FRESH | UNIT_LISTED))
@@ -1170,12 +1188,24 @@ bool gpu_translate_current(u64 address, u64 size, GpuAddress* out, bool* out_pag
                 }
             }
         }
-        if (!any_writable && !all_mapped)
-            any_writable = range_tiled(address, size, UNIT_WRITABLE | UNIT_TAKEN);
+        if (!any_gpu_newer && !all_mapped)
+            any_gpu_newer = range_tiled(address, size, 0, true);
+        if (!any_gpu_newer && allow_ro_pt && all_mapped && !any_dirty && !pt_watch_inbox_pending() &&
+            g_pt.maps.count == 0) {
+            fill_address((u32)index, address, out);
+            if (out_page_table)
+                *out_page_table = true;
+            ReleaseSRWLockShared(&g_pt.lock);
+            return true;
+        }
         ReleaseSRWLockShared(&g_pt.lock);
     }
-    if (any_writable || (allow_ro_pt && all_mapped && !any_dirty))
-        return gpu_translate(address, size, GPU_READ, out, out_page_table);
+    if (any_gpu_newer) {
+        bool ok = gpu_translate(address, size, GPU_READ, out, out_page_table);
+        if (ok && out_needs_flush && (!out_page_table || *out_page_table))
+            *out_needs_flush = true;
+        return ok;
+    }
     // A window would back frames nothing has written (and pin them for the GPU) only to read zeros: the
     // caller reads title memory itself, taking zeros for them (see mem_any_pending). Nor does it open a
     // physical memory chunk's window, which would pin the whole chunk for good.
@@ -1200,11 +1230,15 @@ bool gpu_page_tables_any_writable_tile(u64 address, u64 size) {
     const Segment& s = g_pt.segments[index];
     for (u32 p = first; s.buffer && !any_writable && p <= last; p++) {
         u32 entry = page_entry(&g_pt.entries, (u32)index, p);
-        any_writable = (entry & PT_ENTRY_WRITABLE) &&
-                       (pt_entry_mapped(entry) || (entry & PT_ENTRY_VALUE) == PT_ENTRY_STALE);
+        if (pt_entry_mapped(entry)) {
+            u32 tile = pt_entry_tile(entry);
+            u64 key = tile != GPU_NO_TILE ? g_pt.tile_owner[tile] : 0;
+            if (unit_gpu_newer(key ? unit_of(key) : nullptr))
+                any_writable = true;
+        }
     }
     if (!any_writable)
-        any_writable = range_tiled(address, size, UNIT_WRITABLE | UNIT_TAKEN);
+        any_writable = range_tiled(address, size, 0, true);
     ReleaseSRWLockShared(&g_pt.lock);
     return any_writable;
 }
@@ -1415,6 +1449,10 @@ static struct {
     u32 capacity;
     volatile long pending;
 } g_pt_watch_inbox = {SRWLOCK_INIT};
+
+static bool pt_watch_inbox_pending() {
+    return g_pt_watch_inbox.pending != 0;
+}
 
 static PtWatchEvent* s_pt_watch_drain; // owned exclusively by g_pt.lock
 static u32 s_pt_watch_drain_cap;
@@ -2648,6 +2686,16 @@ void gpu_page_tables_submit(ID3D12CommandQueue* queue) {
 
 void gpu_page_tables_submit_polled(ID3D12CommandQueue* queue) {
     submit_queue(queue, false);
+}
+
+void gpu_page_tables_wait_submitted(ID3D12CommandQueue* queue) {
+    if (!g_pt.live)
+        return;
+    AcquireSRWLockShared(&g_pt.lock);
+    u64 last = g_pt.last_submission;
+    ReleaseSRWLockShared(&g_pt.lock);
+    if (last)
+        gpu_queue_wait_pt(queue, g_pt.fence, last);
 }
 
 void gpu_page_tables_release() {

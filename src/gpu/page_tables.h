@@ -57,6 +57,8 @@ bool gpu_translate_reach(u64 address, u64 reach, GpuAccess access, GpuAddress* o
 void gpu_page_tables_submit(ID3D12CommandQueue* queue);
 // Same as gpu_page_tables_submit, for callers that already called mem_poll_device_writes() before taking a lock.
 void gpu_page_tables_submit_polled(ID3D12CommandQueue* queue);
+// Waits `queue` on the most recent already-submitted page-table work without flushing pending work.
+void gpu_page_tables_wait_submitted(ID3D12CommandQueue* queue);
 
 // The CPU is about to release GPU work waiting on it (a counter store, a fence signal). Titles fill data
 // after submitting the work that reads it, so what the CPU wrote before the release reaches the GPU's
@@ -68,9 +70,11 @@ void gpu_page_tables_release();
 // block of it, nothing in it is pending (mem_any_pending) and, for physical memory, its chunk's window
 // is already open. False otherwise (the caller reads title memory itself). When `allow_ro_pt` is false,
 // read-only (never GPU-written) page-table tiles are skipped in favour of open windows or caller staging.
-// For texture uploads.
+// For texture uploads. When `out_needs_flush` is non-null, it is set true only if the returned
+// page-table translation requires a page-table flush before GPU reads (as opposed to already-clean,
+// already-mapped tiles that only need gpu_page_tables_wait_submitted).
 bool gpu_translate_current(u64 address, u64 size, GpuAddress* out, bool* out_page_table = nullptr,
-                           bool allow_ro_pt = true);
+                           bool allow_ro_pt = true, bool* out_needs_flush = nullptr);
 
 // Whether any page of [address, address + size) could have been written by GPU work via page tables
 // (PT_ENTRY_WRITABLE / UNIT_WRITABLE) or a GPU window (on this address or an alias of its frames).

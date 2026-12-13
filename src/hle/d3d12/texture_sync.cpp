@@ -1660,9 +1660,9 @@ struct DirectLinearLoad {
 // Plans a linear texture of one array slice to be copied by the GPU straight from title memory through its
 // window (batched later so all direct-linear copies in a submission share pre/post barriers).
 static bool plan_copy_from_title_memory(ConsoleResource* r, u64 size, TextureUploadSources* sources,
-                                        bool* used_pt, DirectLinearLoad* out, LinearMipCopy* mips_buf,
-                                        u32 mips_cap, u32* mips_count, u8* fail_reason = nullptr,
-                                        ConsoleTextureLayout* layout_out = nullptr,
+                                        bool* used_pt_flush, bool* used_pt_clean, DirectLinearLoad* out,
+                                        LinearMipCopy* mips_buf, u32 mips_cap, u32* mips_count,
+                                        u8* fail_reason = nullptr, ConsoleTextureLayout* layout_out = nullptr,
                                         bool* layout_valid = nullptr) {
     auto fail = [&](u8 code) -> bool {
         if (fail_reason)
@@ -1693,7 +1693,8 @@ static bool plan_copy_from_title_memory(ConsoleResource* r, u64 size, TextureUpl
     bool unrestricted = unrestricted_copy_pitch();
     GpuAddress window;
     bool is_pt = false;
-    if (!gpu_translate_current(r->gpu_address, size, &window, &is_pt, false))
+    bool pt_needs_flush = false;
+    if (!gpu_translate_current(r->gpu_address, size, &window, &is_pt, false, &pt_needs_flush))
         return fail(4); // not one block of memory for the GPU
     for (u32 m = r->first_mip; m < layout.mip_levels; m++) {
         u64 at = window.offset + p.base_offset + p.mips[m].offset;
@@ -1713,8 +1714,12 @@ static bool plan_copy_from_title_memory(ConsoleResource* r, u64 size, TextureUpl
         return fail(6);
     }
     if (is_pt) {
-        if (used_pt)
-            *used_pt = true;
+        if (pt_needs_flush) {
+            if (used_pt_flush)
+                *used_pt_flush = true;
+        } else if (used_pt_clean) {
+            *used_pt_clean = true;
+        }
         g_sync.stats.direct_pt_loads++;
     } else {
         g_sync.stats.direct_win_loads++;
@@ -2761,9 +2766,10 @@ static void maybe_demote_strips_locked(SyncEntry& e, u64* entry_dirty_strips, De
 }
 
 static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSources* sources, GpuRing* scratch,
-                           GpuRing* staging, bool dedicated_queue, bool* used_pt = nullptr,
-                           bool* hit_limit = nullptr, DemotedStrip* demoted_out = nullptr,
-                           u32* demoted_count = nullptr, u32 demoted_cap = 0);
+                           GpuRing* staging, bool dedicated_queue, bool* used_pt_flush = nullptr,
+                           bool* used_pt_clean = nullptr, bool* hit_limit = nullptr,
+                           DemotedStrip* demoted_out = nullptr, u32* demoted_count = nullptr,
+                           u32 demoted_cap = 0);
 
 bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list,
                          TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging) {
@@ -2781,7 +2787,7 @@ bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list
     issue_unmaps(); // before the uploads, whose mappings may map such a group again
     unmap_removed();
     bool recorded = g_sync.dirty && record_uploads(list, sources, scratch, staging, false, nullptr, nullptr,
-                                                   demoted, &demoted_n, ARRAY_COUNT(demoted));
+                                                   nullptr, demoted, &demoted_n, ARRAY_COUNT(demoted));
     submit_tile_changes();
     drop_unmaps();
     // Numbered before other threads go on: memory of a texture let go of meanwhile (texture_sync_remove
@@ -2831,10 +2837,12 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D1
     issue_unmaps(); // before the uploads, whose mappings may map such a group again
     unmap_removed();
     u64 ts3 = prof ? prof_now_qpc() : 0;
-    bool used_pt = false;
+    bool used_pt_flush = false;
+    bool used_pt_clean = false;
     bool hit_limit = false;
-    bool recorded = g_sync.dirty && record_uploads(list, sources, scratch, staging, true, &used_pt,
-                                                   &hit_limit, demoted, &demoted_n, ARRAY_COUNT(demoted));
+    bool recorded =
+        g_sync.dirty && record_uploads(list, sources, scratch, staging, true, &used_pt_flush, &used_pt_clean,
+                                       &hit_limit, demoted, &demoted_n, ARRAY_COUNT(demoted));
     u64 ts4 = prof ? prof_now_qpc() : 0;
     submit_tile_changes(); // on the same queue: the mappings run before the uploads
     drop_unmaps();
@@ -2845,12 +2853,16 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D1
     // waits for the lock) is retired against a point that includes these uploads. No number is reserved
     // ahead: the queue has other users, whose submissions would be counted before an unfinished one.
     if (recorded || sources->count) {
-        if (recorded && used_pt) {
-            u64 pt0 = prof ? prof_now_qpc() : 0;
-            gpu_page_tables_submit_polled(queue);
-            if (prof)
-                prof_record(PROF_UPLOADS_PT_SUBMIT, prof_qpc_to_us(prof_now_qpc() - pt0), 0, "d3d12",
-                            "UploadsPTSubmit");
+        if (recorded) {
+            if (used_pt_flush) {
+                u64 pt0 = prof ? prof_now_qpc() : 0;
+                gpu_page_tables_submit_polled(queue);
+                if (prof)
+                    prof_record(PROF_UPLOADS_PT_SUBMIT, prof_qpc_to_us(prof_now_qpc() - pt0), 0, "d3d12",
+                                "UploadsPTSubmit");
+            } else if (used_pt_clean) {
+                gpu_page_tables_wait_submitted(queue);
+            }
         }
         ID3D12CommandList* lists[1] = {list};
         *number = gpu_queue_execute(queue, slot, recorded ? 1 : 0, lists);
@@ -2882,8 +2894,8 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D1
 // Records the uploads of marked textures into `list`, mapping reserved textures' tiles on the way.
 // Returns whether anything was recorded. Sync lock held.
 static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSources* sources, GpuRing* scratch,
-                           GpuRing* staging, bool dedicated_queue, bool* used_pt, bool* hit_limit,
-                           DemotedStrip* demoted_out, u32* demoted_count, u32 demoted_cap) {
+                           GpuRing* staging, bool dedicated_queue, bool* used_pt_flush, bool* used_pt_clean,
+                           bool* hit_limit, DemotedStrip* demoted_out, u32* demoted_count, u32 demoted_cap) {
     if (hit_limit)
         *hit_limit = false;
     bool prof = prof_enabled();
@@ -2993,7 +3005,7 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
                     direct_linear_count = 0;
                     direct_linear_mip_count = 0;
                 }
-                if (plan_copy_from_title_memory(e.resource, e_size, sources, used_pt,
+                if (plan_copy_from_title_memory(e.resource, e_size, sources, used_pt_flush, used_pt_clean,
                                                 &direct_linear[direct_linear_count], s_linear_mips,
                                                 ARRAY_COUNT(s_linear_mips), &direct_linear_mip_count,
                                                 &dir_fail, &cached_layout, &cached_layout_valid)) {
@@ -3170,14 +3182,14 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
         }
         tx_sort_extents(s_extents, count);
         u64 staged_cursor = staged_total;
-        bool used_pt_local = false, used_win_local = false;
+        bool used_pt_local = false, used_pt_flush_local = false, used_win_local = false;
         u32 pos = 0;
         TxGroup grp;
         while (tx_next_group(s_extents, count, &pos, &grp)) {
             GpuAddress w = {};
-            bool is_pt = false, tok = false, keep_ok = false;
+            bool is_pt = false, pt_needs_flush = false, tok = false, keep_ok = false;
             if (any_mapped)
-                tok = gpu_translate_current(e.start + grp.off, grp.len, &w, &is_pt);
+                tok = gpu_translate_current(e.start + grp.off, grp.len, &w, &is_pt, true, &pt_needs_flush);
             if (tok && !w.permanent) {
                 // Permanent translations need no held reference. A window's is held in sources
                 // (its own released here), only while the two ring slots taken at batch end stay
@@ -3190,6 +3202,8 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
             case TX_SRC_PT_DIRECT:
                 group_addr = w.desktop_address;
                 used_pt_local = true;
+                if (pt_needs_flush)
+                    used_pt_flush_local = true;
                 break;
             case TX_SRC_WINDOW_DIRECT:
                 group_addr = w.desktop_address;
@@ -3212,8 +3226,12 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
         }
         if (prof)
             scan_trans += prof_now_qpc() - t_tr;
-        if (used_pt_local && used_pt)
-            *used_pt = true;
+        if (used_pt_flush_local) {
+            if (used_pt_flush)
+                *used_pt_flush = true;
+        } else if (used_pt_local && used_pt_clean) {
+            *used_pt_clean = true;
+        }
         if (used_pt_local)
             g_sync.stats.direct_pt_loads++;
         if (used_win_local)
