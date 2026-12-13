@@ -121,14 +121,6 @@ struct SectionUnits {
     Unit* units;
 };
 
-// A MEM_RANGE_SECTION virtual heap known to contain GPU-writable buffers (ALLOW_UNORDERED_ACCESS or
-// GPU_WRITE): titles routinely pack small read-only and UAV sub-allocations on the same 64 KiB page inside
-// these heaps.
-struct WritableSection {
-    u64 base;
-    u64 size;
-};
-
 struct PendingMap {
     u32 segment;
     u32 page;
@@ -213,9 +205,8 @@ static struct {
     PageEntries entries; // of every segment, counting the entries mapping each tile
     Unit* frames; // by frame ID
     u32 frame_count;
-    Array<SectionUnits> sections;             // sorted by base
-    Array<WritableSection> writable_sections; // sorted by base
-    u64* tile_owner;                          // per pool tile: the key of the unit holding it
+    Array<SectionUnits> sections; // sorted by base
+    u64* tile_owner;              // per pool tile: the key of the unit holding it
     // Work for the next submission.
     WatchMap watched; // address of each armed watch -> its unit's key
     Array<u64> work;  // unit keys (UNIT_LISTED)
@@ -352,66 +343,6 @@ static SectionUnits* add_section(const MemRange& range) {
     }
     g_pt.sections.items[at] = entry;
     return &g_pt.sections.items[at];
-}
-
-static const WritableSection* find_writable_section(u64 va) {
-    u32 lo = 0, hi = g_pt.writable_sections.count;
-    while (lo < hi) {
-        u32 mid = lo + (hi - lo) / 2;
-        if (g_pt.writable_sections.items[mid].base <= va)
-            lo = mid + 1;
-        else
-            hi = mid;
-    }
-    if (lo == 0)
-        return nullptr;
-    const WritableSection* w = &g_pt.writable_sections.items[lo - 1];
-    return va < w->base + w->size ? w : nullptr;
-}
-
-static void note_writable_section(const MemRange& range) {
-    if (!(range.flags & MEM_RANGE_SECTION) || (range.flags & MEM_RANGE_PLACEHOLDER) || !range.size)
-        return;
-    u64 base = (u64)range.base;
-    u64 end = base + range.size;
-    const WritableSection* existing = find_writable_section(base);
-    if (existing && existing->base == base && existing->size == range.size)
-        return;
-    // Drop any stale overlapping entries before inserting in sorted order.
-    u32 write_idx = 0;
-    for (u32 i = 0; i < g_pt.writable_sections.count; i++) {
-        const WritableSection& w = g_pt.writable_sections.items[i];
-        if (w.base < end && base < w.base + w.size)
-            continue;
-        g_pt.writable_sections.items[write_idx++] = w;
-    }
-    g_pt.writable_sections.count = write_idx;
-    WritableSection entry = {base, range.size};
-    g_pt.writable_sections.push(entry);
-    u32 at = g_pt.writable_sections.count - 1;
-    while (at > 0 && g_pt.writable_sections.items[at - 1].base > entry.base) {
-        g_pt.writable_sections.items[at] = g_pt.writable_sections.items[at - 1];
-        at--;
-    }
-    g_pt.writable_sections.items[at] = entry;
-}
-
-static void prune_writable_sections(u64 start, u64 size) {
-    if (!g_pt.writable_sections.count || !size)
-        return;
-    u64 end = start + size < start ? ~0ull : start + size;
-    u32 write_idx = 0;
-    for (u32 i = 0; i < g_pt.writable_sections.count; i++) {
-        const WritableSection& w = g_pt.writable_sections.items[i];
-        if (w.base < end && start < w.base + w.size) {
-            MemRange range;
-            if (!mem_query_range((const void*)w.base, &range) || (u64)range.base != w.base ||
-                range.size != w.size)
-                continue;
-        }
-        g_pt.writable_sections.items[write_idx++] = w;
-    }
-    g_pt.writable_sections.count = write_idx;
 }
 
 static Unit* unit_of(u64 key) {
@@ -1014,13 +945,18 @@ static bool translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, 
     // work that wrote it). Where the GPU only reads it, tiles: reads of video memory instead of system
     // memory across the bus, which leave the GPU waiting on memory most of the time; CPU writes go up at
     // the next submission.
-    if (ok && (access == GPU_WRITE || reads_window) && !find_writable_section(address)) {
-        MemRange wmr;
-        if (mem_query_range((const void*)address, &wmr))
-            note_writable_section(wmr);
+    bool window_access = access == GPU_WRITE || reads_window || any_prefer_window;
+    if (!window_access && ok && !any_tiled) {
+        // Lazily-committed virtual sections (MEM_RANGE_SECTION | MEM_RANGE_LAZY, e.g. fl=0x35/0x75)
+        // back dynamic sub-allocator heaps where titles mix small read-only SRVs and UAVs on the same
+        // 64 KiB page (including page 0 before the first UAV is created). Committed non-lazy sections
+        // (fl=0x25) and physical placeholder memory (chunks 0..N) keep VRAM tiles for read-only buffers.
+        MemRange smr;
+        if (mem_query_range((const void*)address, &smr) &&
+            (smr.flags & (MEM_RANGE_SECTION | MEM_RANGE_LAZY)) == (MEM_RANGE_SECTION | MEM_RANGE_LAZY) &&
+            !(smr.flags & MEM_RANGE_PLACEHOLDER))
+            window_access = true;
     }
-    bool window_access = access == GPU_WRITE || reads_window || any_prefer_window ||
-                         (!any_tiled && find_writable_section(address) != nullptr);
     bool prefer =
         ok && !any_tiled && window_access && prefers_window_ex(address, size, &miss_reason, &bound_only);
     if (ok && !any_tiled && (any_window || prefer)) {
@@ -1559,7 +1495,6 @@ static void on_mapping_changed(const u8* base, u64 size) {
         memmove(sec, sec + 1, (g_pt.sections.count - at - 1) * sizeof(SectionUnits));
         g_pt.sections.count--;
     }
-    prune_writable_sections(start, size);
     ReleaseSRWLockExclusive(&g_pt.lock);
 }
 
@@ -2725,6 +2660,11 @@ void gpu_page_tables_prefer_window(u64 address, u64 size) {
     MemRange range;
     if (!mem_query_range((const void*)address, &range) || !(range.flags & MEM_RANGE_GPU))
         return;
+    // Lazily-committed virtual sections already prefer windows in translate(); no segment or page-entry
+    // hint is needed.
+    if ((range.flags & (MEM_RANGE_SECTION | MEM_RANGE_LAZY)) == (MEM_RANGE_SECTION | MEM_RANGE_LAZY) &&
+        !(range.flags & MEM_RANGE_PLACEHOLDER))
+        return;
     u64 end = address + size;
     u64 first_seg = address >> PT_SEGMENT_SHIFT;
     u64 last_seg = (end - 1) >> PT_SEGMENT_SHIFT;
@@ -2732,11 +2672,9 @@ void gpu_page_tables_prefer_window(u64 address, u64 size) {
         return;
     if (last_seg >= PT_MAX_SEGMENTS)
         last_seg = PT_MAX_SEGMENTS - 1;
-    // Lock-free skip when the range is not a virtual section (whose writable status must be noted) and lies
-    // in one already-created segment (with no overlapping preceding segment) with every page hinted or
-    // routed.
-    if (!(range.flags & MEM_RANGE_SECTION) && first_seg == last_seg &&
-        g_pt.segments[first_seg].buffer != nullptr &&
+    // Lock-free skip when the range lies in one already-created segment (with no overlapping preceding
+    // segment) and every page is already hinted or routed.
+    if (first_seg == last_seg && g_pt.segments[first_seg].buffer != nullptr &&
         (first_seg == 0 || g_pt.segments[first_seg - 1].buffer == nullptr)) {
         u64 seg_base = first_seg << PT_SEGMENT_SHIFT;
         u64 hi = end < seg_base + PT_SEGMENT_SIZE ? end : seg_base + PT_SEGMENT_SIZE;
@@ -2756,7 +2694,6 @@ void gpu_page_tables_prefer_window(u64 address, u64 size) {
         }
     }
     AcquireSRWLockExclusive(&g_pt.lock);
-    note_writable_section(range);
     u64 start_seg =
         (first_seg > 0 && g_pt.segments[first_seg - 1].buffer != nullptr) ? first_seg - 1 : first_seg;
     for (u64 seg = start_seg; seg <= last_seg; seg++) {
