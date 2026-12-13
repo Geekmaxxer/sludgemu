@@ -1557,6 +1557,9 @@ static void test_write_watches() {
     volatile u8* pb = b;
 
     mem_watch_writes(a, 2 * PAGE); // over pending pages: protected once they are backed
+    CHECK(mem_write_watch_armed(a, 2 * PAGE));
+    CHECK(!mem_write_watch_armed(a, PAGE));
+    CHECK(!mem_write_watch_armed(a, 2 * PAGE, 1));
     CHECK(pa[100] == 0);           // a read backs the page, which comes up read-only
     CHECK(!page_writable(a));
     CHECK(g_write_reports == 0);
@@ -1569,6 +1572,7 @@ static void test_write_watches() {
     CHECK(pb[PAGE + 7] == 0);
     CHECK(!page_writable(b + PAGE));
     pb[2 * PAGE + 9] = 2; // frame 1 through b
+    CHECK(!mem_write_watch_armed(a, 2 * PAGE));
     CHECK(g_write_reports == 2 && g_write_base == (u64)a && g_write_size == 2 * PAGE);
     CHECK(pa[PAGE + 9] == 2 && page_writable(a + PAGE) && page_writable(b + 2 * PAGE));
     mem_end_write_watches(a, 2 * PAGE); // nothing left to end
@@ -1582,6 +1586,7 @@ static void test_write_watches() {
     CHECK(!page_writable(a));
     g_dropped_reports = 0;
     CHECK(mem_map_physical(a, 1, &frames[2]));
+    CHECK(!mem_write_watch_armed(a, PAGE));
     CHECK(g_write_reports == 0 && g_dropped_reports == 1 && page_writable(b + PAGE)); // dropped; frame 0 free at b
     CHECK(mem_release(a));
     CHECK(mem_release(b));

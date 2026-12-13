@@ -475,6 +475,8 @@ typedef void (*MemWriteListener)(u64 base, u64 size, MemWriteKind kind); // call
 // watches armed by that `client`; MEM_DEVICE_WROTE / MEM_DEVICE_WROTE_FRAMES are always delivered.
 void mem_add_write_listener(MemWriteListener listener, u32 client = MEM_WRITE_ALL_CLIENTS);
 void mem_remove_write_listener(MemWriteListener listener);
+// Snapshot only. A matching watch with pending page protection still needs the normal arm path.
+bool mem_write_watch_armed(const void* base, u64 size, u32 client = 0);
 void mem_watch_writes(const void* base, u64 size, u32 client = 0);
 
 // Ends the watch armed for exactly [base, base + size), unreported (its user is gone).

@@ -18,6 +18,11 @@ enum TxSourceKind : u8 {
     TX_SRC_STAGED,        // copied from title memory into the staging ring first
 };
 
+struct SubresourceExtent {
+    u64 start;
+    u64 end;
+};
+
 struct TxSourceExtent {
     u64 src_off; // aligned start of the extent read, from the texture's start
     u64 len;     // bytes read there, clamped to the texture
@@ -117,4 +122,30 @@ inline bool tx_next_group(const TxExtentRef* exts, u32 count, u32* pos, TxGroup*
     out->end = i;
     *pos = i;
     return true;
+}
+
+// Bitmask of subresources [0, subresources) whose detile extent overlaps [mark_start, mark_end)
+// within [tex_start, tex_end). Returns ~0ull when subresources == 0 or > 64, or when any
+// subresource extent is degenerate (conservative full-texture fallback). Returns 0 when the mark
+// range overlaps no subresource extent.
+inline u64 tx_dirty_subresource_mask(const SubresourceExtent* extents, u32 subresources, u64 tex_start,
+                                     u64 tex_end, u64 mark_start, u64 mark_end) {
+    if (!extents || !subresources || subresources > 64 || tex_end <= tex_start)
+        return ~0ull;
+    if (mark_end <= mark_start || mark_end <= tex_start || mark_start >= tex_end)
+        return 0;
+    u64 span = tex_end - tex_start;
+    u64 lo = mark_start > tex_start ? mark_start - tex_start : 0;
+    u64 hi = mark_end < tex_end ? mark_end - tex_start : span;
+    if (lo >= hi)
+        return 0;
+    u64 mask = 0;
+    for (u32 sub = 0; sub < subresources; sub++) {
+        TxSourceExtent ext = tx_source_extent(extents[sub].start, extents[sub].end, span);
+        if (!ext.valid)
+            return ~0ull;
+        if (ext.src_off < hi && ext.src_off + ext.len > lo)
+            mask |= 1ull << sub;
+    }
+    return mask;
 }

@@ -1149,6 +1149,13 @@ static void watch_or_trap(const void* base, u64 size, bool trap, u32 client) {
         record_track_prof(client, count, live_count, t1 - t0, t2 - t1, t3 - t2, t4 - t3, apply_ticks);
 }
 
+bool mem_write_watch_armed(const void* base, u64 size, u32 client) {
+    AcquireSRWLockShared(&g_track.lock);
+    bool armed = !g_any_protect_in_flight && find_watch((u64)base, size, false, client) != NO_NODE;
+    ReleaseSRWLockShared(&g_track.lock);
+    return armed;
+}
+
 void mem_watch_writes(const void* base, u64 size, u32 client) {
     watch_or_trap(base, size, false, client);
 }
