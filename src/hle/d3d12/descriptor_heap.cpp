@@ -254,6 +254,7 @@ struct WindowCacheEntry {
     ID3D12Resource* buffer;
     u32 gen;
     bool permanent;
+    bool escaped;
 };
 
 struct WindowCache {
@@ -275,6 +276,7 @@ static void window_cache_reset(WindowCache* wc) {
         wc->entries[i].end = 0;
         wc->entries[i].gen = 0;
         wc->entries[i].permanent = false;
+        wc->entries[i].escaped = false;
     }
     wc->count = 0;
     wc->evict = 0;
@@ -1717,9 +1719,10 @@ static bool mirror_native_constant_buffer(ConsoleDescriptorHeap* heap, u32 deskt
     u64 bytes = records * 16;
     GpuAddress w;
     bool have_window = false;
-    ID3D12Resource* escape_buffer = nullptr; // consumed by gpu_window_escape_buffer after the CBV write
+    ID3D12Resource* escape_buffer =
+        nullptr; // consumed by gpu_window_escape_buffer or Release after CBV write
     u64 escape_base = 0, escape_end = 0;
-    WindowCacheEntry* escape_entry = nullptr;
+    bool escape_release_only = false;
     if (address && bytes && gpu_page_tables_is_window(address, bytes)) {
         if (wc) {
             u32 cur_gen = gpu_window_generation();
@@ -1734,26 +1737,27 @@ static bool mirror_native_constant_buffer(ConsoleDescriptorHeap* heap, u32 deskt
                         w.available = e.end - address;
                         w.permanent = e.permanent;
                         have_window = true;
-                        if (!e.permanent) { // capture before the MRU swap moves the entry
+                        if (!e.permanent && !e.escaped) { // first escape: keep wc's own ref alive
+                            e.buffer->AddRef();
                             escape_buffer = e.buffer;
                             escape_base = e.base;
                             escape_end = e.end;
+                            e.escaped = true;
                         }
                         if (k > 0) {
                             WindowCacheEntry tmp = e;
                             e = wc->entries[0];
                             wc->entries[0] = tmp;
                         }
-                        if (escape_buffer)
-                            escape_entry = &wc->entries[0]; // hit entry sits at [0] after the swap
                         break;
                     }
                 }
             }
             if (!have_window) {
                 u64 wbase = 0, wend = 0;
+                bool w_escaped = false;
                 u32 gen_before = gpu_window_generation();
-                if (gpu_window_find_span(address, &w, &wbase, &wend)) {
+                if (gpu_window_find_span(address, &w, &wbase, &wend, &w_escaped)) {
                     u32 slot_idx = wc->count < WINDOW_CACHE_ENTRIES
                                        ? wc->count++
                                        : (wc->evict++ & (WINDOW_CACHE_ENTRIES - 1));
@@ -1768,6 +1772,7 @@ static bool mirror_native_constant_buffer(ConsoleDescriptorHeap* heap, u32 deskt
                     ne.gen =
                         (gen_before == generation && gpu_window_generation() == generation) ? generation : 0;
                     ne.permanent = w.permanent;
+                    ne.escaped = w.permanent || w_escaped;
                     wc->entries[slot_idx] = ne;
                     if (slot_idx > 0) {
                         WindowCacheEntry tmp = wc->entries[slot_idx];
@@ -1775,20 +1780,29 @@ static bool mirror_native_constant_buffer(ConsoleDescriptorHeap* heap, u32 deskt
                         wc->entries[0] = tmp;
                     }
                     have_window = bytes <= w.available;
-                    if (have_window && !w.permanent) {
+                    if (have_window && !w.permanent && !w_escaped) {
+                        w.buffer->AddRef(); // wc retains find_span's ref; escape consumes this ref
                         escape_buffer = w.buffer;
                         escape_base = wbase;
                         escape_end = wend;
-                        escape_entry = &wc->entries[slot_idx > 0 ? 0 : slot_idx];
+                        wc->entries[0].escaped = true;
                     }
                 }
             }
-        } else if (gpu_window_find(address, &w) && bytes <= w.available) {
-            have_window = true;
-            if (!w.permanent) {
-                escape_buffer = w.buffer;
-                escape_base = address;
-                escape_end = address + w.available;
+        } else {
+            bool w_escaped = false;
+            if (gpu_window_find(address, &w, &w_escaped)) {
+                if (bytes <= w.available) {
+                    have_window = true;
+                    if (!w.permanent) {
+                        escape_buffer = w.buffer;
+                        escape_base = address;
+                        escape_end = address + w.available;
+                        escape_release_only = w_escaped;
+                    }
+                } else if (!w.permanent && w.buffer) {
+                    w.buffer->Release();
+                }
             }
         }
     }
@@ -1803,11 +1817,10 @@ static bool mirror_native_constant_buffer(ConsoleDescriptorHeap* heap, u32 deskt
     if (have_window) {
         write_constant_buffer_view_translated(address, bytes, w, dst);
         if (escape_buffer) {
-            // The CBV descriptor just written is VA-only persistent state: escape the window
-            // (consumes the find/cache reference; see gpu_window.h).
-            gpu_window_escape_buffer(escape_buffer, escape_base, escape_end);
-            if (escape_entry)
-                escape_entry->buffer = nullptr;
+            if (escape_release_only)
+                escape_buffer->Release();
+            else
+                gpu_window_escape_buffer(escape_buffer, escape_base, escape_end);
         }
     } else {
         u64 viewed = address;
@@ -2232,13 +2245,25 @@ void console_descriptor_write_cbv(const DescriptorSlot& slot, u64 cbv_addr, u64 
                 gpu_device()->CopyDescriptorsSimple(1, slot.visible_cpu, null_data_descriptor(slot.type),
                                                     slot.type);
             GpuAddress w;
-            if (cbv_size && gpu_page_tables_is_window(cbv_addr, cbv_size) && gpu_window_find(cbv_addr, &w) &&
-                cbv_size <= w.available) {
-                write_constant_buffer_view_translated(cbv_addr, cbv_size, w, slot.visible_cpu);
-                if (!w.permanent)
-                    gpu_window_escape_buffer(w.buffer, cbv_addr, cbv_addr + w.available); // consumes find's ref
-            } else
+            bool w_escaped = false;
+            if (cbv_size && gpu_page_tables_is_window(cbv_addr, cbv_size) &&
+                gpu_window_find(cbv_addr, &w, &w_escaped)) {
+                if (cbv_size <= w.available) {
+                    write_constant_buffer_view_translated(cbv_addr, cbv_size, w, slot.visible_cpu);
+                    if (!w.permanent) {
+                        if (w_escaped)
+                            w.buffer->Release();
+                        else
+                            gpu_window_escape_buffer(w.buffer, cbv_addr, cbv_addr + w.available);
+                    }
+                } else {
+                    if (!w.permanent && w.buffer)
+                        w.buffer->Release();
+                    write_constant_buffer_view(cbv_addr, cbv_size, slot.visible_cpu);
+                }
+            } else {
                 write_constant_buffer_view(cbv_addr, cbv_size, slot.visible_cpu);
+            }
             write_shadow(heap, index, console_snap, nullptr);
             show_record(heap, index, 0);
             if (seen) {

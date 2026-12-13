@@ -544,7 +544,7 @@ static bool translate(u64 address, u64 size, bool quiet, bool open_chunk, bool b
     return true;
 }
 
-bool gpu_window_find(u64 address, GpuAddress* out) {
+bool gpu_window_find(u64 address, GpuAddress* out, bool* escaped_out) {
     u32 snap_slot;
     const WindowSnapshot* snap = snap_enter(&snap_slot);
     const Window* sw = snap ? snapshot_find_window(snap, address) : nullptr;
@@ -554,6 +554,8 @@ bool gpu_window_find(u64 address, GpuAddress* out) {
     }
     if (!sw->own_heap) {
         fill(sw, address, out); // permanent chunk window: never released, no AddRef needed
+        if (escaped_out)
+            *escaped_out = true;
         snap_leave(snap_slot);
         return true;
     }
@@ -564,6 +566,8 @@ bool gpu_window_find(u64 address, GpuAddress* out) {
     if (found) {
         w->buffer->AddRef(); // owned reference for the caller, acquired under the lock (no snapshot race)
         fill(w, address, out);
+        if (escaped_out)
+            *escaped_out = w->escaped;
     }
     ReleaseSRWLockShared(&g_windows.lock);
     return found;
@@ -572,6 +576,14 @@ bool gpu_window_find(u64 address, GpuAddress* out) {
 void gpu_window_escape_buffer(ID3D12Resource* buffer, u64 base, u64 end) {
     if (!buffer)
         return;
+    AcquireSRWLockShared(&g_windows.lock);
+    const Window* cur = find_window(base);
+    bool already_escaped = cur && cur->own_heap && cur->buffer == buffer && cur->escaped;
+    ReleaseSRWLockShared(&g_windows.lock);
+    if (already_escaped) {
+        buffer->Release(); // baseline escaped ref already retained
+        return;
+    }
     AcquireSRWLockExclusive(&g_windows.lock);
     bool found = false;
     for (u32 i = 0; i < g_windows.list.count && !found; i++) {
@@ -608,7 +620,7 @@ void gpu_window_escape_buffer(ID3D12Resource* buffer, u64 base, u64 end) {
     ReleaseSRWLockExclusive(&g_windows.lock);
 }
 
-bool gpu_window_find_span(u64 address, GpuAddress* out, u64* base_out, u64* end_out) {
+bool gpu_window_find_span(u64 address, GpuAddress* out, u64* base_out, u64* end_out, bool* escaped_out) {
     u32 snap_slot;
     const WindowSnapshot* snap = snap_enter(&snap_slot);
     const Window* sw = snap ? snapshot_find_window(snap, address) : nullptr;
@@ -620,6 +632,8 @@ bool gpu_window_find_span(u64 address, GpuAddress* out, u64* base_out, u64* end_
         fill(sw, address, out);
         *base_out = sw->base;
         *end_out = sw->end;
+        if (escaped_out)
+            *escaped_out = true;
         snap_leave(snap_slot);
         return true;
     }
@@ -632,6 +646,8 @@ bool gpu_window_find_span(u64 address, GpuAddress* out, u64* base_out, u64* end_
         fill(w, address, out);
         *base_out = w->base;
         *end_out = w->end;
+        if (escaped_out)
+            *escaped_out = !w->own_heap || w->escaped;
     }
     ReleaseSRWLockShared(&g_windows.lock);
     return w != nullptr;
