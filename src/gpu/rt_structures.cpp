@@ -4,6 +4,7 @@
 
 #include "common/array.h"
 #include "common/log.h"
+#include "core/memory.h"
 #include "gpu/address_directory.h"
 #include "shader/translate.h"
 #include "shaders/rt_indices_cs.h"
@@ -79,6 +80,10 @@ static struct {
     Array<Structure> structures; // by title address, none overlapping
     u64 bytes;
 } g_rt = {SRWLOCK_INIT};
+
+// Lock-free fast-path count of live entries in `g_rt.structures` (updated under `g_rt.lock` exclusive).
+static volatile long g_rt_struct_count = 0;
+static volatile long g_rt_listener_registered = 0;
 
 // The passes preparing build inputs (shaders/rt_instances.hlsl, shaders/rt_indices.hlsl), made at first use.
 struct Pass {
@@ -198,17 +203,49 @@ static void free_range(Block& b, u64 offset, u64 bytes) {
     }
 }
 
+// Releases empty 64 MiB blocks of `heap` beyond RT_EMPTY_BLOCK_SPARES lowest-index spares. Slot indices
+// stay stable (vacated slots have `buffer == nullptr`) so existing block indices remain valid. Lock held.
+static void reclaim_empty_blocks(HeapKind heap) {
+    Array<Block>& blocks = g_rt.blocks[heap];
+    u32 spares_kept = 0;
+    for (u32 bi = 0; bi < blocks.count; bi++) {
+        Block& b = blocks[bi];
+        bool live = b.buffer != nullptr;
+        bool empty = live && rt_block_is_empty(b.free.count, b.free.count ? b.free[0].offset : 0,
+                                               b.free.count ? b.free[0].bytes : 0, BLOCK_BYTES);
+        if (!rt_block_should_reclaim(live, empty, &spares_kept, RT_EMPTY_BLOCK_SPARES))
+            continue;
+        if (heap == HEAP_NODES) {
+            for (u64 page = 0; page < BLOCK_BYTES; page += 1ull << SHADER_DIRECTORY_PAGE_SHIFT)
+                gpu_directory_set(b.title + page, nullptr, 0);
+        }
+        gpu_retire(b.buffer);
+        b.buffer = nullptr;
+        b.address = 0;
+        b.title = 0;
+        b.free.clear();
+        g_rt.bytes -= BLOCK_BYTES;
+    }
+}
+
 // Ranges the GPU is done with go back to their blocks. Lock held.
 static void collect_retired() {
     u32 kept = 0;
+    bool freed[2] = {false, false};
     for (u32 i = 0; i < g_rt.retiring.count; i++) {
         Retiring& r = g_rt.retiring[i];
-        if (gpu_retire_point_reached(r.point))
+        if (gpu_retire_point_reached(r.point)) {
             free_range(g_rt.blocks[r.heap][r.block], r.offset, r.bytes);
-        else
+            freed[r.heap] = true;
+        } else {
             g_rt.retiring[kept++] = r;
+        }
     }
     g_rt.retiring.count = kept;
+    if (freed[HEAP_STRUCTURES])
+        reclaim_empty_blocks(HEAP_STRUCTURES);
+    if (freed[HEAP_NODES])
+        reclaim_empty_blocks(HEAP_NODES);
 }
 
 // `bytes` (aligned) from a block of `heap`, the first range that holds them; a new block if none does. Lock
@@ -219,6 +256,8 @@ static bool block_alloc(HeapKind heap, u64 bytes, u32* block, u64* offset) {
     for (u32 pass = 0; pass < 2; pass++) {
         for (u32 bi = 0; bi < blocks.count; bi++) {
             Block& b = blocks[bi];
+            if (!b.buffer)
+                continue;
             for (u32 i = 0; i < b.free.count; i++) {
                 Range& r = b.free[i];
                 if (r.bytes < bytes)
@@ -236,13 +275,26 @@ static bool block_alloc(HeapKind heap, u64 bytes, u32* block, u64* offset) {
         }
         if (pass)
             break;
+        u32 slot = blocks.count;
+        for (u32 bi = 0; bi < blocks.count; bi++) {
+            if (!blocks[bi].buffer) {
+                slot = bi;
+                break;
+            }
+        }
         u64 title = 0;
-        ID3D12Resource* buffer = heap == HEAP_NODES ? create_node_block(blocks.count, &title)
-                                                    : create_structure_buffer(BLOCK_BYTES);
+        ID3D12Resource* buffer =
+            heap == HEAP_NODES ? create_node_block(slot, &title) : create_structure_buffer(BLOCK_BYTES);
         if (!buffer)
             return false;
-        Block* b = blocks.grow(1);
-        memset(b, 0, sizeof(*b));
+        Block* b = nullptr;
+        if (slot < blocks.count) {
+            b = &blocks[slot];
+            b->free.clear(); // preserve b->free's heap buffer when reusing a vacated slot
+        } else {
+            b = blocks.grow(1);
+            memset(b, 0, sizeof(*b));
+        }
         b->buffer = buffer;
         b->address = buffer->GetGPUVirtualAddress();
         b->title = title;
@@ -267,6 +319,20 @@ static u32 lower_bound(u64 address) {
     return lo;
 }
 
+// Retires structure `i`'s desktop and stand-in node memory and removes it from `g_rt.structures`. Lock held.
+static void finish_drop(u32 i) {
+    const Structure& s = g_rt.structures[i];
+    g_rt.dropped.push({HEAP_STRUCTURES, s.block, s.offset, s.capacity, s.own});
+    if (s.nodes.bytes)
+        g_rt.dropped.push({HEAP_NODES, s.node_block,
+                           s.nodes.desktop - g_rt.blocks[HEAP_NODES][s.node_block].address, s.nodes.bytes,
+                           nullptr});
+    memmove(&g_rt.structures[i], &g_rt.structures[i + 1],
+            (g_rt.structures.count - i - 1) * sizeof(Structure));
+    g_rt.structures.count--;
+    InterlockedExchange(&g_rt_struct_count, (long)g_rt.structures.count);
+}
+
 // Drops structure `i` for a build or copy on `list` into `address`, of a top-level structure if `top`: out of
 // the directory's tables (see rt_structure_target), its memory retired. Lock held.
 static void drop(u32 i, u64 address, bool top, ID3D12GraphicsCommandList2* list, RtDroppedTops* dropped) {
@@ -285,18 +351,59 @@ static void drop(u32 i, u64 address, bool top, ID3D12GraphicsCommandList2* list,
                        RT_MAX_DROPPED_TOPS);
         }
     }
-    g_rt.dropped.push({HEAP_STRUCTURES, s.block, s.offset, s.capacity, s.own});
-    if (s.nodes.bytes)
-        g_rt.dropped.push({HEAP_NODES, s.node_block,
-                           s.nodes.desktop - g_rt.blocks[HEAP_NODES][s.node_block].address, s.nodes.bytes,
-                           nullptr});
-    memmove(&g_rt.structures[i], &g_rt.structures[i + 1],
-            (g_rt.structures.count - i - 1) * sizeof(Structure));
-    g_rt.structures.count--;
+    finish_drop(i);
+}
+
+// Drops bottom-level structures whose title memory was unmapped or remapped. Top-level structures are kept
+// for queue-ordered directory updates (their table entries are changed on command lists).
+static void on_mapping_changed(const u8* base, u64 size) {
+    if (!size || InterlockedCompareExchange(&g_rt_struct_count, 0, 0) == 0)
+        return;
+    u64 lo = (u64)(uintptr_t)base;
+    u64 hi = lo + size;
+    if (hi < lo)
+        hi = ~0ull;
+    // Fast shared-lock probe so non-RT remaps do not contend for exclusive access.
+    AcquireSRWLockShared(&g_rt.lock);
+    u32 i = lower_bound(lo);
+    if (i > 0 && g_rt.structures[i - 1].address + g_rt.structures[i - 1].title_bytes > lo)
+        i--;
+    bool hit = false;
+    while (i < g_rt.structures.count && g_rt.structures[i].address < hi) {
+        if (!g_rt.structures[i].top) {
+            hit = true;
+            break;
+        }
+        i++;
+    }
+    ReleaseSRWLockShared(&g_rt.lock);
+    if (!hit)
+        return;
+
+    AcquireSRWLockExclusive(&g_rt.lock);
+    i = lower_bound(lo);
+    if (i > 0 && g_rt.structures[i - 1].address + g_rt.structures[i - 1].title_bytes > lo)
+        i--;
+    while (i < g_rt.structures.count && g_rt.structures[i].address < hi) {
+        if (g_rt.structures[i].top) {
+            i++;
+            continue;
+        }
+        gpu_directory_set_bottom(g_rt.structures[i].address, 0, 0);
+        finish_drop(i);
+    }
+    ReleaseSRWLockExclusive(&g_rt.lock);
+}
+
+void rt_structures_init() {
+    if (InterlockedCompareExchange(&g_rt_listener_registered, 1, 0) == 0)
+        mem_add_mapping_listener(on_mapping_changed);
 }
 
 bool rt_structure_target(ID3D12GraphicsCommandList2* list, u64 address, u64 title_bytes, u64 capacity,
                          bool top, u64 node_bytes, u64* location, RtNodes* nodes, RtDroppedTops* dropped) {
+    if (!InterlockedCompareExchange(&g_rt_listener_registered, 0, 0))
+        rt_structures_init();
     capacity = (capacity + ALIGNMENT - 1) & ~(u64)(ALIGNMENT - 1);
     if (!capacity)
         capacity = ALIGNMENT;
@@ -358,6 +465,7 @@ bool rt_structure_target(ID3D12GraphicsCommandList2* list, u64 address, u64 titl
         memmove(&g_rt.structures[i + 1], &g_rt.structures[i],
                 (g_rt.structures.count - 1 - i) * sizeof(Structure));
         g_rt.structures[i] = s;
+        InterlockedExchange(&g_rt_struct_count, (long)g_rt.structures.count);
         *location = s.location;
         *nodes = s.nodes;
     } else if (replaced_top && dropped->count < RT_MAX_DROPPED_TOPS) {
@@ -403,6 +511,7 @@ void rt_structures_submitted() {
         gpu_retire_point(&r->point); // work submitted until now may still use it
     }
     g_rt.dropped.clear();
+    collect_retired();
     ReleaseSRWLockExclusive(&g_rt.lock);
 }
 

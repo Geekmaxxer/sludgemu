@@ -14,6 +14,38 @@
 // Desktop structures are suballocated from large buffers of video memory; memory a dropped structure held
 // is reused once the GPU is done with the work submitted until it was dropped.
 
+// Registers the memory-mapping listener that drops bottom-level structures whose title memory is unmapped
+// or remapped. Safe to call more than once.
+void rt_structures_init();
+
+// Number of empty 64 MiB RT blocks kept warm per heap before releasing additional empty blocks.
+#define RT_EMPTY_BLOCK_SPARES 1u
+
+// Whether a block's free list covers the entire block (no live, dropped, or retiring suballocations).
+inline bool rt_block_is_empty(u32 free_count, u64 free0_offset, u64 free0_bytes, u64 block_bytes) {
+    return free_count == 1 && free0_offset == 0 && free0_bytes == block_bytes;
+}
+
+// Decides whether a block at scan index (ascending) should be reclaimed, keeping `max_spares` lowest-index
+// live empty blocks warm. Updates `*spares_kept`.
+inline bool rt_block_should_reclaim(bool live, bool empty, u32* spares_kept, u32 max_spares) {
+    if (!live || !empty)
+        return false;
+    if (*spares_kept < max_spares) {
+        (*spares_kept)++;
+        return false;
+    }
+    return true;
+}
+
+// Lowest vacant slot index (`!live[i]`) in `blocks[0..count)`, or `count` if all slots are live.
+inline u32 rt_first_vacant_block(const bool* live, u32 count) {
+    for (u32 i = 0; i < count; i++)
+        if (!live[i])
+            return i;
+    return count;
+}
+
 // A bottom-level structure's stand-in nodes (SHADER_RT_NODE_BYTES in shader/translate.h): memory of their
 // own, which passes write at `desktop` and title code reads at title GPU address `title`.
 struct RtNodes {

@@ -9,6 +9,7 @@
 #include "common/log.h"
 #include "core/memory.h"
 #include "gpu/gpu_window.h"
+#include "gpu/rt_structures.h"
 #include "test.h"
 
 int g_failures = 0;
@@ -2338,6 +2339,47 @@ static void test_gpu_window_granule() {
     CHECK(gpu_window_granule(false, false, 0) == MiB(64));
 }
 
+static void test_rt_structures_reclaim() {
+    const u64 B = MiB(64);
+    CHECK(rt_block_is_empty(1, 0, B, B));
+    CHECK(!rt_block_is_empty(0, 0, B, B));
+    CHECK(!rt_block_is_empty(2, 0, B, B));
+    CHECK(!rt_block_is_empty(1, 256, B - 256, B));
+    CHECK(!rt_block_is_empty(1, 0, B - 256, B));
+
+    // 0 empty blocks: nothing reclaimed.
+    u32 spares = 0;
+    CHECK(!rt_block_should_reclaim(true, false, &spares, RT_EMPTY_BLOCK_SPARES));
+    CHECK(!rt_block_should_reclaim(false, true, &spares, RT_EMPTY_BLOCK_SPARES));
+    CHECK(spares == 0);
+
+    // 1 live empty block: kept as spare.
+    spares = 0;
+    CHECK(!rt_block_should_reclaim(true, true, &spares, RT_EMPTY_BLOCK_SPARES));
+    CHECK(spares == 1);
+
+    // 3 live empty blocks interspersed with occupied and vacated slots: lowest live empty kept, next 2
+    // reclaimed.
+    spares = 0;
+    CHECK(!rt_block_should_reclaim(true, false, &spares, RT_EMPTY_BLOCK_SPARES));
+    CHECK(!rt_block_should_reclaim(false, false, &spares, RT_EMPTY_BLOCK_SPARES));
+    CHECK(!rt_block_should_reclaim(true, true, &spares, RT_EMPTY_BLOCK_SPARES));
+    CHECK(spares == 1);
+    CHECK(!rt_block_should_reclaim(false, true, &spares, RT_EMPTY_BLOCK_SPARES));
+    CHECK(rt_block_should_reclaim(true, true, &spares, RT_EMPTY_BLOCK_SPARES));
+    CHECK(rt_block_should_reclaim(true, true, &spares, RT_EMPTY_BLOCK_SPARES));
+    CHECK(spares == 1);
+
+    // Vacant slot selection preserves lowest index for compact node-arena slot reuse.
+    const bool all_live[3] = {true, true, true};
+    const bool holes[4] = {true, false, true, false};
+    const bool first_vacant[2] = {false, true};
+    CHECK(rt_first_vacant_block(all_live, 3) == 3);
+    CHECK(rt_first_vacant_block(holes, 4) == 1);
+    CHECK(rt_first_vacant_block(first_vacant, 2) == 0);
+    CHECK(rt_first_vacant_block(nullptr, 0) == 0);
+}
+
 static void test_committed_bitmap_and_ranges() {
     mem_add_write_listener(on_write);
     MemAddressLimits limits = {};
@@ -3294,6 +3336,7 @@ int main(int argc, char** argv) {
     test_mapped_copy_and_bound_ptr();
     test_committed_bitmap_and_ranges();
     test_gpu_window_granule();
+    test_rt_structures_reclaim();
     test_nonmonotonic_frame_watch();
     test_backing_host_ptr();
     test_frame_aliases_many();
