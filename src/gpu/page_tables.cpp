@@ -763,15 +763,15 @@ static bool page_ready_fast(u32 entry, GpuAccess access) {
 
 // Memory both CPU and GPU use is served by windows over title memory (gpu/gpu_window.h) where the GPU
 // writes it (memory it only reads gets tiles, see gpu_translate): the GPU writes the CPU's memory in place,
-// coherent with its caches line by line, as on console. That is
-// the title's coherent graphics allocations (one block of memory each), committed/lazy virtual sections
-// with MEM_RANGE_GPU_LOCAL (which already have a dedicated host view and otherwise trigger heavy
-// CPU/GPU ping-pong readbacks on tiles), and physical memory something has written. GPU memory gets
-// tiles of video memory instead and no system memory: memory the CPU can't access, placeholder or
-// reserve-only MEM_RANGE_GPU_LOCAL memory, and physical memory nothing has written yet (render target
-// memory, buffers the GPU fills). One page of the first kind is enough: the CPU uses that buffer, and
-// tiles under the rest of it would have every CPU access after a GPU write copy the page back (the
-// window binds the other frames too, see gpu_translate). Page tables lock held.
+// coherent with its caches line by line, as on console. That is the title's coherent graphics allocations
+// (one block of memory each), already-committed pages of lazily-committed write-combined GPU-local sections
+// (which back dynamic/shared buffers written by both CPU and GPU), and physical memory something has written.
+// GPU memory gets tiles of video memory instead and no system memory: memory the CPU can't access, non-lazy
+// or uncommitted write-combined graphics memory (MEM_RANGE_GPU_LOCAL: pure GPU-only pools stay in VRAM), and
+// physical memory nothing has written yet (render target memory, buffers the GPU fills). One page of the
+// first kind is enough: the CPU uses that buffer, and tiles under the rest of it would have every CPU access
+// after a GPU write copy the page back (the window binds the other frames too, see gpu_translate). Page
+// tables lock held.
 // Checks whether a GPU-only placeholder access (`fl=0x3`, without MEM_RANGE_CPU_ACCESS) covers
 // contiguous already-bound physical frames in one chunk that have a coherent CPU+GPU (`fl=0x7`) alias,
 // and whose chunk window is either already open or within GPU_ALIAS_CHUNK_WINDOW_CAP. Routing such
@@ -842,15 +842,15 @@ static bool prefers_window_ex(u64 address, u64 size, u32* miss_reason, bool* out
             return false;
         }
         if (range.flags & MEM_RANGE_GPU_LOCAL) {
-            // Virtual sections with GPU_LOCAL (write-combined dynamic/shared pools) already have a
-            // separate host section view (`s->host`). Serving them via page-table tiles causes heavy
-            // CPU/GPU ping-pong readbacks (`on_taken`) when the title reads or rewrites them. Route
-            // committed or lazily-committed sections to GPU windows; keep reserve-only sections with
-            // uncommitted holes (and placeholder ranges) on page tables so OpenExistingHeapFromAddress1
-            // never sees uncommitted pages.
-            if ((range.flags & MEM_RANGE_SECTION) &&
-                ((range.flags & MEM_RANGE_LAZY) ||
-                 mem_backing_host_ptr(range.base, range.size, false) != nullptr))
+            // Lazily-committed GPU-local virtual sections (fl=0x75) hold both pure GPU-only buffers
+            // (uncommitted -> L1 VRAM tiles, zero host RAM committed) and CPU-written dynamic/shared
+            // buffers (already committed -> L0 windows, matching bound vs unbound physical placeholder
+            // frames below). Require the entire access to be committed so an uncommitted GPU-only
+            // buffer whose tail shares a committed granule stays in L1 VRAM.
+            if ((range.flags & (MEM_RANGE_SECTION | MEM_RANGE_LAZY)) ==
+                    (MEM_RANGE_SECTION | MEM_RANGE_LAZY) &&
+                !(range.flags & MEM_RANGE_PLACEHOLDER) &&
+                mem_backing_host_ptr((const void*)address, size, false) != nullptr)
                 return true;
             if (miss_reason)
                 *miss_reason = ROUTE_GPU_LOCAL;
@@ -948,9 +948,10 @@ static bool translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, 
     bool window_access = access == GPU_WRITE || reads_window || any_prefer_window;
     if (!window_access && ok && !any_tiled) {
         // Lazily-committed virtual sections (MEM_RANGE_SECTION | MEM_RANGE_LAZY, e.g. fl=0x35/0x75)
-        // back dynamic sub-allocator heaps where titles mix small read-only SRVs and UAVs on the same
-        // 64 KiB page (including page 0 before the first UAV is created). Committed non-lazy sections
-        // (fl=0x25) and physical placeholder memory (chunks 0..N) keep VRAM tiles for read-only buffers.
+        // back sub-allocator pools where CPU-written buffers share 64 KiB pages with GPU-writable
+        // views. Setting window_access here lets prefers_window_ex() decide: coherent sections always
+        // window, while GPU-local sections window only already-committed ranges and keep uncommitted
+        // GPU-only buffers on L1 VRAM tiles.
         MemRange smr;
         if (mem_query_range((const void*)address, &smr) &&
             (smr.flags & (MEM_RANGE_SECTION | MEM_RANGE_LAZY)) == (MEM_RANGE_SECTION | MEM_RANGE_LAZY) &&
@@ -2673,10 +2674,11 @@ void gpu_page_tables_prefer_window(u64 address, u64 size) {
     if (!g_pt.live || !size || address + size < address)
         return;
     MemRange range;
-    if (!mem_query_range((const void*)address, &range) || !(range.flags & MEM_RANGE_GPU))
+    if (!mem_query_range((const void*)address, &range) || !(range.flags & MEM_RANGE_GPU) ||
+        (range.flags & MEM_RANGE_GPU_LOCAL))
         return;
-    // Lazily-committed virtual sections already prefer windows in translate(); no segment or page-entry
-    // hint is needed.
+    // Lazily-committed virtual sections already prefer windows in translate(); no segment or
+    // page-entry hint is needed.
     if ((range.flags & (MEM_RANGE_SECTION | MEM_RANGE_LAZY)) == (MEM_RANGE_SECTION | MEM_RANGE_LAZY) &&
         !(range.flags & MEM_RANGE_PLACEHOLDER))
         return;
