@@ -60,6 +60,18 @@ bool ring_space_take(RingSpace* s, u64 bytes, u64 alignment, u64* offset) {
     return true;
 }
 
+bool ring_space_reuse(RingSpace* s, u64 bytes, u64 alignment, u64* offset) {
+    if (bytes > s->size)
+        return false;
+    // New batch at 0: the previous batch's uses die with its list (queue order), so just clear
+    // the use list by hand. Peak/takes/size carry over (ring_space_move would reseed peak from
+    // the last batch's in-use alone, losing the interval peak to an immediate shrink).
+    s->head = 0;
+    s->first = 0;
+    s->count = 0;
+    return ring_space_take(s, bytes, alignment, offset);
+}
+
 void ring_space_submitted(RingSpace* s, u64 number) {
     // The unsubmitted regions are the newest ones.
     for (u32 i = s->count; i > 0; i--) {

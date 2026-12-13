@@ -184,6 +184,23 @@ static void test_ring_space() {
     s.head = 300;
     CHECK(ring_space_in_use(&s) == 200);
     CHECK(ring_space_grown_size(&s, 50, 0) == 450);
+    // Reuse: repeated batches at offset 0 with no completion tracking between them; one use at
+    // a time (no per-batch fence accumulation), interval peak preserved across batches.
+    ring_space_reset(&s, 1024);
+    u64 off = ~0ull;
+    CHECK(ring_space_reuse(&s, 100, 16, &off) && off == 0 && s.count == 1 && s.peak == 100);
+    ring_space_submitted(&s, 1);
+    CHECK(ring_space_reuse(&s, 200, 16, &off) && off == 0 && s.count == 1 && s.peak == 200);
+    ring_space_submitted(&s, 2);
+    CHECK(ring_space_reuse(&s, 50, 256, &off) && off == 0 && s.count == 1 && s.peak == 200);
+    ring_space_submitted(&s, 3);
+    CHECK(ring_space_reuse(&s, 30, 16, &off) && off == 0 && s.count == 1 && s.peak == 200); // interval peak retained
+    ring_space_submitted(&s, 4);
+    u64 head_before = s.head;
+    CHECK(!ring_space_reuse(&s, 2048, 16, &off)); // beyond the space: caller grows, state untouched
+    CHECK(s.head == head_before && s.count == 1 && s.peak == 200);
+    ring_space_move(&s, 4096); // growth: peak starts from the last batch in use (30), as in gpu_ring grow
+    CHECK(s.peak == 30 && ring_space_reuse(&s, 300, 16, &off) && off == 0 && s.peak == 300);
 }
 
 // A ring a burst grew gives the memory back at the next look once the work after needs far less, whether

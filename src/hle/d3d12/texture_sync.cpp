@@ -3242,7 +3242,16 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
     }
     u64 r1 = prof ? prof_now_qpc() : 0;
     u64 base = 0, staged_base = 0;
-    if (load_count && ((total && !gpu_ring_alloc(scratch, total, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, &base)) ||
+    // Dedicated-queue scratch only: each submission is one serialized ExecuteCommandLists on the
+    // tile queue (texture_sync_submit) and this batch's contents die at its end, so the next
+    // batch reuses offset 0 sized by the largest single batch. Own-queue uploads (dedicated_queue
+    // false) and host staging keep ring allocation with completion-based reuse.
+    bool scratch_ok = true;
+    if (total)
+        scratch_ok = dedicated_queue
+                         ? gpu_ring_alloc_serial_scratch(scratch, total, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, &base)
+                         : gpu_ring_alloc(scratch, total, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, &base);
+    if (load_count && (!scratch_ok ||
                        (staged_total &&
                         !gpu_ring_alloc(staging, staged_total, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, &staged_base)))) {
         if (hit_limit)

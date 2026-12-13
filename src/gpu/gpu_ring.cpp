@@ -172,6 +172,24 @@ bool gpu_ring_alloc(GpuRing* r, u64 bytes, u64 alignment, u64* offset) {
     return ring_space_take(&r->space, bytes, alignment, offset);
 }
 
+bool gpu_ring_alloc_serial_scratch(GpuRing* r, u64 bytes, u64 alignment, u64* offset) {
+    if (!r->buffer || bytes > r->space.size) {
+        // One batch exceeds the buffer (or there is none): grow to it, doubling the current
+        // size (speculative growth respects the ring's soft cap, the required size never does)
+        // so a rising peak takes few steps; the old buffer retires through create (its previous
+        // batch's list and recorded references keep it alive until consumed).
+        u64 size = r->buffer ? r->space.size * 2 : RING_MIN_SIZE;
+        if (r->soft_cap && size > r->soft_cap)
+            size = r->soft_cap;
+        u64 least = ALIGN_UP(bytes, MiB(1));
+        if (least > size)
+            size = least;
+        if (!create(r, size))
+            return false;
+    }
+    return ring_space_reuse(&r->space, bytes, alignment, offset);
+}
+
 void gpu_ring_submitted(GpuRing* r, u64 number) {
     ring_space_submitted(&r->space, number);
 }

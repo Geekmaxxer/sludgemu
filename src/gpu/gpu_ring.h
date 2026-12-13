@@ -31,6 +31,13 @@ struct GpuRing {
 // a reference until their work is submitted). Fails, logged, without memory.
 bool gpu_ring_alloc(GpuRing* ring, u64 bytes, u64 alignment, u64* offset);
 
+// Allocates a whole serialized batch at offset 0 of the ring buffer, growing it (retiring the old
+// buffer through the usual references) only when one batch exceeds it: for GPU-only scratch whose
+// contents die at the end of each batch on a single queue (the tile queue's detile scratch, one
+// ExecuteCommandLists per batch), where queue order alone ends each batch's lifetime. The caller
+// must guarantee that serialization; host-staging and own-queue rings keep gpu_ring_alloc.
+bool gpu_ring_alloc_serial_scratch(GpuRing* ring, u64 bytes, u64 alignment, u64* offset);
+
 // The regions handed out since the last call are used by submission `number` of the ring's queue.
 void gpu_ring_submitted(GpuRing* ring, u64 number);
 

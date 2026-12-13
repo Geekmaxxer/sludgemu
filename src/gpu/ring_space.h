@@ -40,6 +40,12 @@ void ring_space_reclaim(RingSpace* s, u64 done);
 // don't fit; the ring then has to grow (nothing waits for regions to come back).
 bool ring_space_take(RingSpace* s, u64 bytes, u64 alignment, u64* offset);
 
+// Hands out the next batch at offset 0, starting the space over while preserving peak/takes/size:
+// for a buffer whose contents die at the end of each serialized batch on one queue (the detile
+// scratch on the tile queue), so reuse needs no completion tracking per region. False (state
+// untouched) when `bytes` exceed the space (the caller grows the buffer first).
+bool ring_space_reuse(RingSpace* s, u64 bytes, u64 alignment, u64* offset);
+
 // The regions handed out since the last call are used by submission `number`.
 void ring_space_submitted(RingSpace* s, u64 number);
 
