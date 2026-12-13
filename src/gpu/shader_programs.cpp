@@ -1203,6 +1203,18 @@ static void build_program(Worker& w, ShaderProgram* p, bool urgent) {
     }
 }
 
+static volatile LONG64 g_last_dxil_shrink_ms = 0;
+
+// Bounded retained DXIL: at most every 15 s, let go of stored payloads idle for 30 s
+// (variant creation reloads them from the disk cache under binary_lock).
+static void maybe_shrink_dxil() {
+    u64 now_ms = GetTickCount64();
+    LONG64 prev = g_last_dxil_shrink_ms;
+    if (now_ms - (u64)prev >= 15000 &&
+        InterlockedCompareExchange64(&g_last_dxil_shrink_ms, (LONG64)now_ms, prev) == prev)
+        shader_programs_shrink_dxil();
+}
+
 // Logs what the workers did since the last report, once the queue drains after enough programs (a
 // report per pipeline titles create mid-game would only be noise).
 static void report_drained(const LARGE_INTEGER& start) {
@@ -1230,14 +1242,7 @@ static void report_drained(const LARGE_INTEGER& start) {
           (f64)(now.QuadPart - start.QuadPart) / (f64)frequency.QuadPart, since, cached, built, g_stats.dxil,
           g_stats.fallbacks, failed, compile_waits, (unsigned long long)(compile_peak >> 20),
           g_stats.interned, g_stats.interned_bytes, (unsigned long long)(ir_released >> 20));
-    // Bounded retained DXIL: at most every 15 s, let go of stored payloads idle for 30 s
-    // (variant creation reloads them from the disk cache under binary_lock).
-    static volatile LONG64 last_shrink_ms = 0;
-    u64 now_ms = GetTickCount64();
-    LONG64 prev_shrink = last_shrink_ms;
-    if (now_ms - (u64)prev_shrink >= 15000 &&
-        InterlockedCompareExchange64(&last_shrink_ms, (LONG64)now_ms, prev_shrink) == prev_shrink)
-        shader_programs_shrink_dxil();
+    maybe_shrink_dxil();
 }
 
 static DWORD WINAPI worker_main(void* param) {
@@ -1266,7 +1271,13 @@ static DWORD WINAPI worker_main(void* param) {
                 AcquireSRWLockExclusive(&g_job_lock);
                 continue;
             }
-            SleepConditionVariableSRW(&g_job_ready, &g_job_lock, g_compiles.count ? 500 : INFINITE, 0);
+            DWORD wait_ms = g_compiles.count ? 500 : (w.index == 0 ? 15000 : INFINITE);
+            if (!SleepConditionVariableSRW(&g_job_ready, &g_job_lock, wait_ms, 0) &&
+                GetLastError() == ERROR_TIMEOUT && w.index == 0 && !g_compiles.count) {
+                ReleaseSRWLockExclusive(&g_job_lock);
+                maybe_shrink_dxil();
+                AcquireSRWLockExclusive(&g_job_lock);
+            }
         }
         g_active++;
         // Queuing wakes one thread, and the end of a job brings back only the thread that ran it: one
