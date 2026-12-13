@@ -306,7 +306,7 @@ static bool fill_raw_buffer_view(u64 base, u64 offset, u64 bytes, BufferView* v)
 }
 
 static BufferView buffer_view(u64 buffer_address, u64 first_element, u32 num_elements, DXGI_FORMAT format,
-                              u32 structure_stride, bool raw, GpuAccess access) {
+                              u32 structure_stride, bool raw, GpuAccess access, bool reads_window = false) {
     u64 sub_t0 = prof_enabled() ? prof_now_qpc() : 0;
     BufferView v = {};
     v.raw = raw || structure_stride != 0;
@@ -330,7 +330,8 @@ static BufferView buffer_view(u64 buffer_address, u64 first_element, u32 num_ele
     // the rest isn't translated, so that a longer range (an unbounded one) still gets the part it can show.
     const u64 raw_reach = 4ull << D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP;
     GpuAddress a;
-    if (!gpu_translate(base, v.raw && bytes > raw_reach ? raw_reach : bytes, access, &a)) {
+    if (!gpu_translate(base, v.raw && bytes > raw_reach ? raw_reach : bytes, access, &a, nullptr, false,
+                       reads_window)) {
         if (sub_t0)
             prof_add_view_sub(1, prof_now_qpc() - sub_t0);
         return v;
@@ -823,15 +824,14 @@ static void finish_buffer_write(const DescriptorSlot& slot, const BufferViewPlan
 
 // A shader resource view the title made of buffer memory at `address`.
 static void write_title_buffer_srv(const DescriptorSlot& slot, u64 address,
-                                   const D3D12_SHADER_RESOURCE_VIEW_DESC& d) {
+                                   const D3D12_SHADER_RESOURCE_VIEW_DESC& d, bool reads_window = false) {
     bool raw = (d.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0;
     u32 stride = d.Buffer.StructureByteStride;
     BufferViewPlan plan = title_buffer_plan(SHADOW_VIEW_SRV, d.Format, stride, raw);
-    BufferView v =
-        plan.unreadable
-            ? unreadable_buffer_view(d.Format)
-            : buffer_view(address, d.Buffer.FirstElement, d.Buffer.NumElements, d.Format,
-                          desktop_structure_stride(d.Format, stride, raw), raw, GPU_READ);
+    BufferView v = plan.unreadable ? unreadable_buffer_view(d.Format)
+                                   : buffer_view(address, d.Buffer.FirstElement, d.Buffer.NumElements,
+                                                 d.Format, desktop_structure_stride(d.Format, stride, raw),
+                                                 raw, GPU_READ, reads_window);
     ViewKey key;
     ID3D12Resource* desktop = buffer_view_key(v, plan.kind, &key);
     u32 bits[4];
@@ -1044,7 +1044,8 @@ void WINAPI device_create_shader_resource_view(ConsoleDevice* self, void* resour
         return;
     if (is_buffer(resource)) {
         const ConsoleResource* r = (const ConsoleResource*)resource;
-        write_title_buffer_srv(slot, r->gpu_address, desc ? *desc : whole_buffer_srv(r));
+        bool reads_window = (r->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
+        write_title_buffer_srv(slot, r->gpu_address, desc ? *desc : whole_buffer_srv(r), reads_window);
         return;
     }
     ConsoleResource* r = (ConsoleResource*)resource;
@@ -1355,7 +1356,8 @@ void WINAPI device_create_placed_raw_srv_x(ConsoleDevice* self, const D3D12_RESO
     srv_cube_as_array(&d);
     if (resource_desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
         d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
-        write_title_buffer_srv(slot, desc->location, desc->view);
+        bool reads_window = (resource_desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
+        write_title_buffer_srv(slot, desc->location, desc->view, reads_window);
         return;
     }
     ID3D12Resource* desktop = nullptr;

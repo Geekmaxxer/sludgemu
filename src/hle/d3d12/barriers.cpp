@@ -37,6 +37,9 @@ static const u32 k_buffer_access = D3D12_BARRIER_ACCESS_VERTEX_BUFFER | D3D12_BA
                                    D3D12_BARRIER_ACCESS_COPY_SOURCE |
                                    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ |
                                    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE;
+static const u32 k_buffer_write_access = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS |
+                                         D3D12_BARRIER_ACCESS_STREAM_OUTPUT | D3D12_BARRIER_ACCESS_COPY_DEST |
+                                         D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE;
 
 // The desktop part of a console state; the console's present state is desktop's common state.
 static u32 desktop_state(u32 state) {
@@ -569,8 +572,14 @@ static void check_depth_read_queue(const ConsoleCommandList* self, D3D12_BARRIER
 
 static bool add_transition(BarrierBatch* b, const D3D12_RESOURCE_TRANSITION_BARRIER& t) {
     ConsoleResource* r = (ConsoleResource*)t.pResource;
+    bool reads_window = false;
+    if (r && r->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        u32 ab = (u32)narrowed_access(t.StateBefore, k_buffer_access);
+        u32 aa = (u32)narrowed_access(t.StateAfter, k_buffer_access);
+        reads_window = ((ab | aa) & k_buffer_write_access) != 0;
+    }
     u64 offset;
-    ID3D12Resource* desktop = r ? console_resource_desktop(r, &offset, GPU_READ) : nullptr;
+    ID3D12Resource* desktop = r ? console_resource_desktop(r, &offset, GPU_READ, reads_window) : nullptr;
     if (!desktop) {
         LOG_W_ONCE("d3d12", "ResourceBarrier: transition of a resource without desktop backing skipped");
         return false;
@@ -734,6 +743,7 @@ void console_record_barrier_groups(ConsoleCommandList* self, u32 count, const D3
                 // the next in order.
                 if (b.SyncBefore == D3D12_BARRIER_SYNC_NONE)
                     continue;
+                bool reads_window = (((u32)b.AccessBefore | (u32)b.AccessAfter) & k_buffer_write_access) != 0;
                 if (b.SyncAfter == D3D12_BARRIER_SYNC_NONE) {
                     b.SyncAfter = D3D12_BARRIER_SYNC_ALL;
                     b.AccessAfter = D3D12_BARRIER_ACCESS_COMMON;
@@ -744,9 +754,9 @@ void console_record_barrier_groups(ConsoleCommandList* self, u32 count, const D3
                 b.SyncBefore = console_barrier_sync(b.SyncBefore, b.AccessBefore);
                 b.SyncAfter = console_barrier_sync(b.SyncAfter, b.AccessAfter);
                 u64 offset;
-                b.pResource = b.pResource
-                                  ? console_resource_desktop((ConsoleResource*)b.pResource, &offset, GPU_READ)
-                                  : nullptr;
+                b.pResource = b.pResource ? console_resource_desktop((ConsoleResource*)b.pResource, &offset,
+                                                                     GPU_READ, reads_window)
+                                          : nullptr;
                 if (!b.pResource) {
                     LOG_W_ONCE("d3d12", "Barrier: buffer without desktop backing skipped");
                     continue;

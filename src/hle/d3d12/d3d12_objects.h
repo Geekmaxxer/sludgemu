@@ -664,7 +664,8 @@ bool console_texture_view_listed(const ConsoleResource* resource, DXGI_FORMAT vi
 // The desktop resource backing `resource` (created on first use) and the offset of the title
 // resource's first byte in it; `access` says whether the GPU work at hand may write a buffer. nullptr
 // if it can't be created.
-ID3D12Resource* console_resource_desktop(ConsoleResource* resource, u64* offset, GpuAccess access);
+ID3D12Resource* console_resource_desktop(ConsoleResource* resource, u64* offset, GpuAccess access,
+                                         bool reads_window = false);
 
 // Logs the memory desktop textures take, by what they back, next to the adapter's memory budget and
 // the title's memory. console_memory_check logs it when what they take (with reserved textures' tiles)

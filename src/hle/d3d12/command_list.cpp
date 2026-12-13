@@ -137,7 +137,8 @@ ID3D12Resource* list_buffer_range(ConsoleCommandList* self, void* console_resour
     u64 rem = r->desc.Width - at;
     u64 bytes = (!size || size > rem) ? rem : size;
     GpuAddress a;
-    if (!gpu_translate(r->gpu_address + at, bytes, access, &a))
+    bool reads_window = (r->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
+    if (!gpu_translate(r->gpu_address + at, bytes, access, &a, nullptr, false, reads_window))
         return nullptr;
     *out_offset = a.offset;
     if (!a.permanent && a.buffer) {

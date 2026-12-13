@@ -748,7 +748,7 @@ static void fill_address(u32 index, u64 address, GpuAddress* out) {
 // Whether the page tables serve page `entry` for `access` as they are.
 static bool page_ready(u32 entry, GpuAccess access) {
     u32 value = entry & PT_ENTRY_VALUE;
-    if (!entry || value == PT_ENTRY_STALE || value == PT_ENTRY_WINDOW)
+    if (!entry || value == PT_ENTRY_STALE || value == PT_ENTRY_WINDOW || value == PT_ENTRY_PREFER_WINDOW)
         return false;
     return access == GPU_READ || (entry & PT_ENTRY_WRITABLE);
 }
@@ -875,8 +875,8 @@ static bool translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, 
                       bool reads_window, bool escape_window);
 
 bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, bool* out_page_table,
-                   bool escape_window) {
-    return translate(address, size, access, out, out_page_table, false, escape_window);
+                   bool escape_window, bool reads_window) {
+    return translate(address, size, access, out, out_page_table, reads_window, escape_window);
 }
 
 // `reads_window`: memory the CPU uses is windowed for reads too (see gpu_page_tables_route).
@@ -929,11 +929,13 @@ static bool translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, 
     // Routed once per page, and for good: views made of either kind of address stay valid.
     AcquireSRWLockExclusive(&g_pt.lock);
     bool ok = s.buffer || create_segment((u32)index);
-    bool any_window = false, any_tiled = false;
+    bool any_window = false, any_tiled = false, any_prefer_window = false;
     for (u32 p = first; ok && p <= last; p++) {
         u32 entry = page_entry(&g_pt.entries, (u32)index, p);
-        any_window |= (entry & PT_ENTRY_VALUE) == PT_ENTRY_WINDOW;
-        any_tiled |= entry && (entry & PT_ENTRY_VALUE) != PT_ENTRY_WINDOW;
+        u32 value = entry & PT_ENTRY_VALUE;
+        any_window |= value == PT_ENTRY_WINDOW;
+        any_prefer_window |= value == PT_ENTRY_PREFER_WINDOW;
+        any_tiled |= entry && value != PT_ENTRY_WINDOW && value != PT_ENTRY_PREFER_WINDOW;
     }
     any_tiled = ok && (any_tiled || range_tiled(address, size));
     u32 miss_reason = ROUTE_OTHER;
@@ -943,7 +945,7 @@ static bool translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, 
     // work that wrote it). Where the GPU only reads it, tiles: reads of video memory instead of system
     // memory across the bus, which leave the GPU waiting on memory most of the time; CPU writes go up at
     // the next submission.
-    bool window_access = access == GPU_WRITE || reads_window;
+    bool window_access = access == GPU_WRITE || reads_window || any_prefer_window;
     bool prefer =
         ok && !any_tiled && window_access && prefers_window_ex(address, size, &miss_reason, &bound_only);
     if (ok && !any_tiled && (any_window || prefer)) {
@@ -959,7 +961,8 @@ static bool translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, 
                                                                               prefer || any_window, &w);
         if (win_ok) {
             for (u32 p = first; p <= last; p++) {
-                page_entries_set(&g_pt.entries, (u32)index, p, PT_ENTRY_WINDOW); // was 0 or a window
+                page_entries_set(&g_pt.entries, (u32)index, p,
+                                 PT_ENTRY_WINDOW); // was 0, prefer-window, or a window
                 directory_mark(page_address((u32)index, p));
             }
             ReleaseSRWLockExclusive(&g_pt.lock);
@@ -1078,12 +1081,14 @@ bool gpu_translate_reach(u64 address, u64 reach, GpuAccess access, GpuAddress* o
     for (u64 va = ALIGN_DOWN(address, MEM_PAGE_SIZE) + MEM_PAGE_SIZE; va < end; va += MEM_PAGE_SIZE) {
         u32 page = (u32)((va - (index << PT_SEGMENT_SHIFT)) >> MEM_PAGE_SHIFT);
         u32 entry = entries[page];
+        u32 val = entry & PT_ENTRY_VALUE;
+        bool unrouted = !entry || val == PT_ENTRY_PREFER_WINDOW;
         // Pages tiled for reading that windows would serve for writes are the CPU's too: the guessed
         // reach doesn't make them written by the GPU (only relevant for write views).
-        bool cpu_read_tile = access == GPU_WRITE && entry && (entry & PT_ENTRY_VALUE) != PT_ENTRY_WINDOW &&
+        bool cpu_read_tile = access == GPU_WRITE && !unrouted && val != PT_ENTRY_WINDOW &&
                              !(entry & PT_ENTRY_WRITABLE) && prefers_window(va, 1);
-        if ((entry & PT_ENTRY_VALUE) == PT_ENTRY_WINDOW || cpu_read_tile ||
-            (!entry && va >= address + MEM_PAGE_SIZE && prefers_window(va, 1))) {
+        if (val == PT_ENTRY_WINDOW || cpu_read_tile ||
+            (unrouted && va >= address + MEM_PAGE_SIZE && prefers_window(va, 1))) {
             end = va;
             break;
         }
@@ -1334,6 +1339,10 @@ static void stale_page(void* context, u32 index, u32 page) {
     u32 value = entry & PT_ENTRY_VALUE;
     if (!entry || value == PT_ENTRY_STALE)
         return;
+    if (value == PT_ENTRY_PREFER_WINDOW) {
+        page_entries_set(&g_pt.entries, index, page, 0);
+        return;
+    }
     if (value == PT_ENTRY_WINDOW) {
         // Windows follow mappings themselves; the next access routes it again.
         page_entries_set(&g_pt.entries, index, page, 0);
@@ -2632,6 +2641,66 @@ bool gpu_page_tables_route(u64 address) {
     if (ok && !out.permanent && out.buffer)
         out.buffer->Release();
     return ok;
+}
+
+void gpu_page_tables_prefer_window(u64 address, u64 size) {
+    if (!g_pt.live || !size || address + size < address)
+        return;
+    MemRange range;
+    if (!mem_query_range((const void*)address, &range) || !(range.flags & MEM_RANGE_GPU))
+        return;
+    u64 end = address + size;
+    u64 first_seg = address >> PT_SEGMENT_SHIFT;
+    u64 last_seg = (end - 1) >> PT_SEGMENT_SHIFT;
+    if (first_seg >= PT_MAX_SEGMENTS)
+        return;
+    if (last_seg >= PT_MAX_SEGMENTS)
+        last_seg = PT_MAX_SEGMENTS - 1;
+    // Lock-free skip when the range lies in one already-created segment (with no overlapping preceding
+    // segment) and every page is already hinted or routed.
+    if (first_seg == last_seg && g_pt.segments[first_seg].buffer != nullptr &&
+        (first_seg == 0 || g_pt.segments[first_seg - 1].buffer == nullptr)) {
+        u64 seg_base = first_seg << PT_SEGMENT_SHIFT;
+        u64 hi = end < seg_base + PT_SEGMENT_SIZE ? end : seg_base + PT_SEGMENT_SIZE;
+        if (hi > address) {
+            const volatile u32* entries = g_pt.entries.segments[first_seg];
+            u32 first = (u32)((address - seg_base) >> MEM_PAGE_SHIFT);
+            u32 last = (u32)((hi - 1 - seg_base) >> MEM_PAGE_SHIFT);
+            bool any_zero = false;
+            for (u32 p = first; p <= last; p++) {
+                if (entries[p] == 0) {
+                    any_zero = true;
+                    break;
+                }
+            }
+            if (!any_zero)
+                return;
+        }
+    }
+    AcquireSRWLockExclusive(&g_pt.lock);
+    u64 start_seg =
+        (first_seg > 0 && g_pt.segments[first_seg - 1].buffer != nullptr) ? first_seg - 1 : first_seg;
+    for (u64 seg = start_seg; seg <= last_seg; seg++) {
+        u64 seg_base = seg << PT_SEGMENT_SHIFT;
+        u64 seg_end = seg_base + PT_SEGMENT_SIZE;
+        u64 lo = address > seg_base ? address : seg_base;
+        u64 hi = end < seg_end ? end : seg_end;
+        if (lo >= hi)
+            continue;
+        if (seg < first_seg) {
+            if (!g_pt.segments[seg].buffer)
+                continue;
+        } else if (!g_pt.segments[seg].buffer && !create_segment((u32)seg)) {
+            continue;
+        }
+        u32 first = (u32)((lo - seg_base) >> MEM_PAGE_SHIFT);
+        u32 last = (u32)((hi - 1 - seg_base) >> MEM_PAGE_SHIFT);
+        for (u32 p = first; p <= last; p++) {
+            if (page_entry(&g_pt.entries, (u32)seg, p) == 0)
+                page_entries_set(&g_pt.entries, (u32)seg, p, PT_ENTRY_PREFER_WINDOW);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_pt.lock);
 }
 
 // --- taken pages -------------------------------------------------------------------------------------
