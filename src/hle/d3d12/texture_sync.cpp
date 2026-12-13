@@ -15,6 +15,7 @@
 #include "gpu/tile_pool.h"
 #include "hle/d3d12/placed_targets.h"
 #include "hle/d3d12/sync_span_index.h"
+#include "hle/d3d12/texture_source_plan.h"
 
 struct TextureTiles;
 
@@ -1451,6 +1452,11 @@ struct SubresourceCopy {
     u32 src_pitch;
     u32 row_bytes;
     u32 block_rows;
+    // Per-subresource source selection for detiled loads (texture_source_plan.h); unused when linear_direct:
+    u64 src_addr;   // direct source GPU address of the extent at src_off; 0: staged
+    u64 staged_off; // offset in the staging ring of src_off's bytes, or ~0ull when direct
+    u64 src_off;    // its group's aligned start, from the texture's start (detile base counts from here)
+    u64 src_len;    // its group's length on the lead copy only; 0 on the rest
 };
 
 // One texture's subresources and where they go in the upload buffer, from `offset` on; with `mapped`
@@ -1499,6 +1505,10 @@ static bool plan_texture(const ConsoleResource* r, const u32* mapped, Subresourc
             *offset = ALIGN_UP(*offset, (u64)D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
             c.offset = *offset;
             *offset += c.slice_pitch * depth;
+            c.src_addr = 0;
+            c.staged_off = ~0ull;
+            c.src_off = 0;
+            c.src_len = 0;
         }
     }
     return true;
@@ -2564,18 +2574,13 @@ static bool update_tiles(TextureUploadSources* sources, SyncEntry& e, ID3D12Reso
 
 // A texture to detile in this submission: its subresources' places in the scratch ring.
 // Memory the GPU can't see as one block (frames that don't follow each other) is copied as it is into
-// the staging ring first, and detiled from there: only the span the loaded subresources read.
-#define NOT_STAGED ~0ull
-
+// the staging ring first, and detiled from there: only the spans the loaded subresources read.
 struct Load {
     SyncEntry* entry;
     ID3D12Resource* texture;
-    u64 source;               // desktop GPU address of the texture's memory from `span_start` on
-    u64 staged;               // offset of its copy in this submission's staging region, or NOT_STAGED
-    u64 span_start, span_end; // the memory read, from the texture's start (all of it when not staged)
+    u64 lin_bytes;            // linear_direct only: bytes staged for this load (detiled copies carry their own)
     u32 first, count;         // in s_copies
     bool linear_direct;       // staged straight into staging ring with desktop row pitch (skip scratch/untile)
-    bool all_mapped;          // every page of [e.start, e.end) is mapped (allows direct memcpy row loop)
     u8 dir_fail;              // plan_copy_from_title_memory failure reason for staged linear loads
     u64 dirty_strips;         // preserved dirty strip mask for ring-alloc rollback
 };
@@ -2612,6 +2617,7 @@ static void staged_span(const SyncEntry& e, const SubresourceCopy* copies, u32 c
 }
 
 static SubresourceCopy s_copies[MAX_UPLOADS * 16];        // under g_sync.lock
+static TxExtentRef s_extents[MAX_UPLOADS * 16];           // planned copies' extents, under g_sync.lock
 static LinearMipCopy s_linear_mips[MAX_UPLOADS * 16];     // under g_sync.lock
 static Load s_loads[MAX_UPLOADS];                         // under g_sync.lock
 static DirectLinearLoad s_direct_linear[MAX_UPLOADS];     // under g_sync.lock
@@ -3090,8 +3096,8 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
                 keep_source(sources, texture);
                 if (zero_fill)
                     InterlockedIncrement(&g_sync.zero_filled);
-                loads[load_count++] = {&e,         texture,   0,    lin_start, 0,        lin_end - lin_start,
-                                       copy_count, lin_count, true, mapped,    dir_fail, entry_dirty_strips};
+                loads[load_count++] = {&e, texture, lin_end - lin_start, copy_count, lin_count, true, dir_fail,
+                                       entry_dirty_strips};
                 copy_count += lin_count;
                 staged_total = lin_end;
                 continue;
@@ -3131,42 +3137,89 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
             continue;
         }
         keep_source(sources, texture);
-        GpuAddress window = {};
         if (traced)
             LOG_I("d3d12", "texture trace: %p detiled on the GPU (%u subresources)", (void*)e.resource,
                   count);
         if (zero_fill)
             InterlockedIncrement(&g_sync.zero_filled);
-        // The GPU's copy where the page tables hold one (GPU work may have written it), else title memory
-        // (staged: unmapped memory reads zeros there).
-        bool is_pt = false;
+        // Exact extents first, grouped by overlap before any translation: a group is read from one
+        // source (page tables, window, or staged), never split. A degenerate extent makes the whole
+        // load a single group over the original staged_span, through the same source decision.
         u64 t_tr = prof ? prof_now_qpc() : 0;
-        bool has_window = any_mapped && gpu_translate_current(e.start, e.end - e.start, &window, &is_pt);
-        if (prof)
-            scan_trans += prof_now_qpc() - t_tr;
-        if (has_window) {
-            if (is_pt) {
-                if (used_pt)
-                    *used_pt = true;
-                g_sync.stats.direct_pt_loads++;
+        bool degenerate = false;
+        u32 load_mips = desktop_mips(e.resource);
+        for (u32 k = 0; k < count; k++) {
+            u32 sub = s_copies[copy_count + k].slice * load_mips + s_copies[copy_count + k].mip;
+            u64 ext_start, ext_end;
+            if (e.extents) {
+                ext_start = e.extents[sub].start;
+                ext_end = e.extents[sub].end;
             } else {
-                g_sync.stats.direct_win_loads++;
+                console_subresource_extent(e.addressing[sub], &ext_start, &ext_end);
             }
-            keep_source(sources, window.buffer);
-            if (!window.permanent && window.buffer)
-                window.buffer->Release(); // keep_source holds its own reference
-            loads[load_count++] = {&e,         texture, window.desktop_address,
-                                   NOT_STAGED, 0,       e.end - e.start,
-                                   copy_count, count,   false,
-                                   mapped,     0,       entry_dirty_strips};
-        } else {
+            TxSourceExtent span = tx_source_extent(ext_start, ext_end, e.end - e.start);
+            if (!span.valid)
+                degenerate = true;
+            s_extents[k] = {span.src_off, span.src_off + span.len, k};
+        }
+        if (degenerate) {
             u64 span_start, span_end;
             staged_span(e, &s_copies[copy_count], count, &span_start, &span_end);
-            u64 st_off = ALIGN_UP(staged_total, (u64)D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
-            loads[load_count++] = {&e,         texture, 0,     st_off, span_start, span_end,
-                                   copy_count, count,   false, mapped, dir_fail,   entry_dirty_strips};
-            staged_total = ALIGN_UP(st_off + (span_end - span_start), (u64)D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+            for (u32 k = 0; k < count; k++)
+                s_extents[k] = {span_start, span_end, k};
         }
+        tx_sort_extents(s_extents, count);
+        u64 staged_cursor = staged_total;
+        bool used_pt_local = false, used_win_local = false;
+        u32 pos = 0;
+        TxGroup grp;
+        while (tx_next_group(s_extents, count, &pos, &grp)) {
+            GpuAddress w = {};
+            bool is_pt = false, tok = false, keep_ok = false;
+            if (any_mapped)
+                tok = gpu_translate_current(e.start + grp.off, grp.len, &w, &is_pt);
+            if (tok && !w.permanent) {
+                // Permanent translations need no held reference. A window's is held in sources
+                // (its own released here), only while the two ring slots taken at batch end stay
+                // reserved; an unheld window stages the same title-memory bytes instead.
+                keep_ok = sources->count + 2 < TEXTURE_UPLOAD_SOURCES - 1 && keep_source(sources, w.buffer);
+                w.buffer->Release();
+            }
+            u64 group_addr = 0, group_staged = ~0ull;
+            switch (tx_source_kind(tok, is_pt, w.permanent, keep_ok)) {
+            case TX_SRC_PT_DIRECT:
+                group_addr = w.desktop_address;
+                used_pt_local = true;
+                break;
+            case TX_SRC_WINDOW_DIRECT:
+                group_addr = w.desktop_address;
+                used_win_local = true;
+                break;
+            default:
+                staged_cursor = tx_staged_reserve(staged_cursor, grp.len,
+                                                  (u64)D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, &group_staged);
+                break;
+            }
+            for (u32 m = grp.begin; m < grp.end; m++) {
+                // Every member references the same group base: staged_off is the group's for all
+                // of them, and the detile base counts from grp.off, so no per-member delta exists.
+                SubresourceCopy& c = s_copies[copy_count + s_extents[m].copy];
+                c.src_off = grp.off;
+                c.src_addr = group_addr;
+                c.staged_off = group_staged;
+                c.src_len = s_extents[m].copy == grp.lead_copy ? grp.len : 0;
+            }
+        }
+        if (prof)
+            scan_trans += prof_now_qpc() - t_tr;
+        if (used_pt_local && used_pt)
+            *used_pt = true;
+        if (used_pt_local)
+            g_sync.stats.direct_pt_loads++;
+        if (used_win_local)
+            g_sync.stats.direct_win_loads++;
+        loads[load_count++] = {&e, texture, 0, copy_count, count, false, dir_fail, entry_dirty_strips};
+        staged_total = staged_cursor;
         copy_count += count;
         total = offset;
     }
@@ -3232,13 +3285,26 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
         g_sync.stats.subresources += ld.count;
         if (ld.entry->resource->reserved)
             g_sync.stats.reserved_loads++;
-        u64 span_bytes = ld.span_end - ld.span_start;
-        if (ld.staged != NOT_STAGED)
-            g_sync.stats.staged_bytes += span_bytes;
-        else
-            g_sync.stats.direct_bytes += span_bytes;
+        u64 ld_staged_bytes = 0;
+        if (ld.linear_direct) {
+            ld_staged_bytes = ld.lin_bytes;
+            g_sync.stats.staged_bytes += ld_staged_bytes;
+        } else {
+            // Group leads carry the group length: each staged or direct run is counted once.
+            for (u32 k = 0; k < ld.count; k++) {
+                const SubresourceCopy& c = s_copies[ld.first + k];
+                if (!c.src_len)
+                    continue;
+                if (c.src_addr) {
+                    g_sync.stats.direct_bytes += c.src_len;
+                } else {
+                    ld_staged_bytes += c.src_len;
+                    g_sync.stats.staged_bytes += c.src_len;
+                }
+            }
+        }
         g_sync.stats.uploads_by_reason[ld.entry->last_mark_reason]++;
-        note_hot_up_locked(*ld.entry, ld.staged != NOT_STAGED ? span_bytes : 0, ld.dir_fail);
+        note_hot_up_locked(*ld.entry, ld_staged_bytes, ld.dir_fail);
     }
     if (total)
         keep_source(sources, scratch->buffer);
@@ -3246,8 +3312,6 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
         keep_source(sources, staging->buffer);
         for (u32 l = 0; l < load_count; l++) {
             Load& ld = loads[l];
-            if (ld.staged == NOT_STAGED)
-                continue;
             if (ld.linear_direct) {
                 for (u32 k = 0; k < ld.count; k++) {
                     const SubresourceCopy& c = s_copies[ld.first + k];
@@ -3263,10 +3327,14 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
                     }
                 }
             } else {
-                mem_copy_mapped(staging->mapped + staged_base + ld.staged,
-                                (const void*)(ld.entry->start + ld.span_start), ld.span_end - ld.span_start,
-                                !ld.entry->resource->reserved);
-                ld.source = staging->address + staged_base + ld.staged;
+                // Group leads carry the run length: each staged group is copied once, at its head.
+                for (u32 k = 0; k < ld.count; k++) {
+                    const SubresourceCopy& c = s_copies[ld.first + k];
+                    if (c.src_len && c.staged_off != ~0ull)
+                        mem_copy_mapped(staging->mapped + staged_base + c.staged_off,
+                                        (const void*)(ld.entry->start + c.src_off), c.src_len,
+                                        !ld.entry->resource->reserved);
+                }
             }
         }
     }
@@ -3287,8 +3355,10 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
                 for (u32 k = 0; k < ld.count; k++) {
                     const SubresourceCopy& c = s_copies[ld.first + k];
                     ConsoleSubresourceAddressing a = ld.entry->addressing[c.slice * mips + c.mip];
-                    a.base -= ld.span_start; // the source starts there (staged_span starts at or before the base)
-                    gpu_untile_dispatch(list, ld.source, a, scratch->address + base + c.offset, (u32)c.row_pitch,
+                    // Per-copy source: its group starts at src_off in the source its copies share.
+                    u64 src_addr = c.src_addr ? c.src_addr : staging->address + staged_base + c.staged_off;
+                    a.base -= c.src_off; // the source starts there (at or before the base)
+                    gpu_untile_dispatch(list, src_addr, a, scratch->address + base + c.offset, (u32)c.row_pitch,
                                         (u32)c.slice_pitch, &bound_source);
                 }
             }
