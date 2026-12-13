@@ -277,14 +277,16 @@ struct BacklogRunCtx {
 };
 
 // Whether a held-back op may depend on texture uploads that didn't already run before it was queued.
+static bool backlog_uploads_pending(void*) {
+    return texture_sync_pending();
+}
+
 static bool backlog_op_needs_uploads(const ConsoleCommandQueue* self, const BacklogOp& op) {
-    if (self->type == D3D12_COMMAND_LIST_TYPE_COPY || op.internal)
-        return false;
-    if (!((op.kind == BACKLOG_EXECUTE && op.count > 0) || op.kind == BACKLOG_DEFERRED))
-        return false;
-    if (mem_device_writes_outstanding())
-        return true;
-    return op.upload_gen == 0 || texture_sync_release_gen() != op.upload_gen;
+    // The shared decision (queue_backlog.h): generation hint first, texture_sync_pending as
+    // the ground truth behind it for watch/placed marks whose release edge bumped nothing.
+    return backlog_op_uploads_needed(op, self->type == D3D12_COMMAND_LIST_TYPE_COPY,
+                                     mem_device_writes_outstanding(), texture_sync_release_gen(),
+                                     backlog_uploads_pending, nullptr);
 }
 
 // Hands one held-back op to the desktop queue. Queue lock held.

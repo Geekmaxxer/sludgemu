@@ -1192,8 +1192,9 @@ void texture_sync_mark(u64 address, u64 size, TextureMarkReason reason) {
     if (newly_marked >= 16)
         note_hot_mark_locked(address, size, (u8)reason, newly_marked);
     ReleaseSRWLockExclusive(&g_sync.lock);
-    if (reason == TEX_MARK_DEV || reason == TEX_MARK_MAP || reason == TEX_MARK_CPU)
-        texture_sync_note_release();
+    // Every mark reason can publish new contents to held-back work (watch/placed/mips marks reach
+    // here through the inboxes drained above as well as direct calls): bump for all of them.
+    texture_sync_note_release();
     report_refused_cpu(refused_cpu, ref_base, ref_size);
     report_refused();
 }
@@ -1211,7 +1212,8 @@ void texture_sync_mark_resource(ConsoleResource* r, TextureMarkReason reason, bo
     }
     // Defer to leaf-locked inbox so recording workers never block behind texture_sync_submit on g_sync.lock.
     // Every tracked resource stays alive until resource_destroy -> texture_sync_remove drains all inboxes.
-    g_mark_res_inbox.push({r, reason, only_if_gpu_written});
+    if (g_mark_res_inbox.push({r, reason, only_if_gpu_written}))
+        texture_sync_note_release(); // held-back work may depend on this mark (placed/mips/other)
 }
 
 void texture_sync_host_written(ConsoleResource* r) {
@@ -1232,8 +1234,10 @@ void texture_sync_host_written(ConsoleResource* r) {
             if (e.dirty)
                 g_sync.dirty_urgent++;
             // Never filled: the load zero-fills it (record_uploads), before the copy's submission runs it.
-            if (!e.loaded && !r->reserved)
+            if (!e.loaded && !r->reserved) {
                 mark_entry_dirty_locked(e);
+                texture_sync_note_release();
+            }
             if (texture_sync_traced(r->desc))
                 LOG_I("d3d12", "texture trace: %p written by GPU copies%s", (void*)r,
                       e.loaded ? "" : " (never filled from memory)");
@@ -1345,6 +1349,7 @@ static void on_written(u64 base, u64 size, MemWriteKind kind) {
     // Defer MEM_WATCH_ENDED to leaf-locked inbox so VEH page-fault handlers never block on g_sync.lock.
     if (!g_watch_inbox.push({base, size}))
         FATAL("out of memory queuing texture watch events");
+    texture_sync_note_release(); // atomic only: safe in the VEH fault path, publishes the watch mark
 }
 
 static void on_strip_written(u64 base, u64 size, MemWriteKind kind) {
@@ -1352,6 +1357,7 @@ static void on_strip_written(u64 base, u64 size, MemWriteKind kind) {
         return;
     if (!g_strip_watch_inbox.push({base, size}))
         FATAL("out of memory queuing strip texture watch events");
+    texture_sync_note_release();
 }
 
 void texture_sync_init() {
@@ -2845,8 +2851,12 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D1
     }
     SyncReportSnapshot snap;
     bool do_report = snapshot_sync_stats_locked(&snap);
+    // Still-dirty entries (blocked on device writes, or demoted strips) keep all_drained false:
+    // that only withholds the done-generation shortcut in the caller, so later calls re-scan and
+    // upload what has since become ready. This submit is a single pass and never loops on it.
     if (all_drained)
-        *all_drained = (!hit_limit && g_sync.removed_count == 0 && (!g_sync.pending_count || !unmaps_due()));
+        *all_drained = (!hit_limit && g_sync.dirty == 0 && g_sync.removed_count == 0 &&
+                        (!g_sync.pending_count || !unmaps_due()));
     ReleaseSRWLockExclusive(&g_sync.lock);
     if (demoted_n)
         unwatch_demoted_strips(demoted, demoted_n);
