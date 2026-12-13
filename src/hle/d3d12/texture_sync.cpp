@@ -1512,12 +1512,20 @@ static ConsoleTextureDesc layout_desc(const D3D12_RESOURCE_DESC1& d) {
     return t;
 }
 
-static void texture_barrier(ID3D12GraphicsCommandList8* list, ID3D12Resource* texture, bool before_copy) {
+static void texture_barrier(ID3D12GraphicsCommandList8* list, ID3D12Resource* texture, bool before_copy,
+                            bool dedicated_queue = false) {
     D3D12_TEXTURE_BARRIER b = {};
-    b.SyncBefore = before_copy ? D3D12_BARRIER_SYNC_ALL : D3D12_BARRIER_SYNC_COPY;
-    b.SyncAfter = before_copy ? D3D12_BARRIER_SYNC_COPY : D3D12_BARRIER_SYNC_ALL;
-    b.AccessBefore = before_copy ? D3D12_BARRIER_ACCESS_COMMON : D3D12_BARRIER_ACCESS_COPY_DEST;
-    b.AccessAfter = before_copy ? D3D12_BARRIER_ACCESS_COPY_DEST : D3D12_BARRIER_ACCESS_COMMON;
+    if (dedicated_queue) {
+        b.SyncBefore = D3D12_BARRIER_SYNC_COPY;
+        b.SyncAfter = before_copy ? D3D12_BARRIER_SYNC_COPY : D3D12_BARRIER_SYNC_NONE;
+        b.AccessBefore = D3D12_BARRIER_ACCESS_COPY_DEST;
+        b.AccessAfter = before_copy ? D3D12_BARRIER_ACCESS_COPY_DEST : D3D12_BARRIER_ACCESS_NO_ACCESS;
+    } else {
+        b.SyncBefore = before_copy ? D3D12_BARRIER_SYNC_ALL : D3D12_BARRIER_SYNC_COPY;
+        b.SyncAfter = before_copy ? D3D12_BARRIER_SYNC_COPY : D3D12_BARRIER_SYNC_ALL;
+        b.AccessBefore = before_copy ? D3D12_BARRIER_ACCESS_COMMON : D3D12_BARRIER_ACCESS_COPY_DEST;
+        b.AccessAfter = before_copy ? D3D12_BARRIER_ACCESS_COPY_DEST : D3D12_BARRIER_ACCESS_COMMON;
+    }
     b.LayoutBefore = D3D12_BARRIER_LAYOUT_COMMON;
     b.LayoutAfter = D3D12_BARRIER_LAYOUT_COMMON;
     b.pResource = texture;
@@ -1874,7 +1882,8 @@ static bool plan_staged_linear(const SyncEntry& e, u64 dirty_strips, Subresource
 static D3D12_TEXTURE_BARRIER s_lin_barriers[MAX_UPLOADS]; // under g_sync.lock
 
 static void emit_direct_linear_copies(ID3D12GraphicsCommandList8* list, const DirectLinearLoad* loads,
-                                      u32 count, const LinearMipCopy* mips) {
+                                      u32 count, const LinearMipCopy* mips, bool dedicated_queue,
+                                      bool more_loads) {
     if (!count)
         return;
     bool has_dup_tex = false;
@@ -1888,13 +1897,16 @@ static void emit_direct_linear_copies(ID3D12GraphicsCommandList8* list, const Di
         }
     }
     if (!has_dup_tex) {
+        D3D12_BARRIER_SYNC pre_sync = dedicated_queue ? D3D12_BARRIER_SYNC_COPY : D3D12_BARRIER_SYNC_ALL;
+        D3D12_BARRIER_ACCESS pre_access =
+            dedicated_queue ? D3D12_BARRIER_ACCESS_COPY_DEST : D3D12_BARRIER_ACCESS_COMMON;
         D3D12_TEXTURE_BARRIER* barriers = s_lin_barriers;
         for (u32 i = 0; i < count; i++) {
             D3D12_TEXTURE_BARRIER& b = barriers[i];
             b = {};
-            b.SyncBefore = D3D12_BARRIER_SYNC_ALL;
+            b.SyncBefore = pre_sync;
             b.SyncAfter = D3D12_BARRIER_SYNC_COPY;
-            b.AccessBefore = D3D12_BARRIER_ACCESS_COMMON;
+            b.AccessBefore = pre_access;
             b.AccessAfter = D3D12_BARRIER_ACCESS_COPY_DEST;
             b.LayoutBefore = D3D12_BARRIER_LAYOUT_COMMON;
             b.LayoutAfter = D3D12_BARRIER_LAYOUT_COMMON;
@@ -1918,18 +1930,24 @@ static void emit_direct_linear_copies(ID3D12GraphicsCommandList8* list, const Di
             }
         }
 
+        D3D12_BARRIER_SYNC post_sync = !dedicated_queue
+                                           ? D3D12_BARRIER_SYNC_ALL
+                                           : (more_loads ? D3D12_BARRIER_SYNC_COPY : D3D12_BARRIER_SYNC_NONE);
+        D3D12_BARRIER_ACCESS post_access =
+            !dedicated_queue ? D3D12_BARRIER_ACCESS_COMMON
+                             : (more_loads ? D3D12_BARRIER_ACCESS_COPY_DEST : D3D12_BARRIER_ACCESS_NO_ACCESS);
         for (u32 i = 0; i < count; i++) {
             D3D12_TEXTURE_BARRIER& b = barriers[i];
             b.SyncBefore = D3D12_BARRIER_SYNC_COPY;
-            b.SyncAfter = D3D12_BARRIER_SYNC_ALL;
+            b.SyncAfter = post_sync;
             b.AccessBefore = D3D12_BARRIER_ACCESS_COPY_DEST;
-            b.AccessAfter = D3D12_BARRIER_ACCESS_COMMON;
+            b.AccessAfter = post_access;
         }
         list->Barrier(1, &grp);
     } else {
         for (u32 i = 0; i < count; i++) {
             const DirectLinearLoad& ld = loads[i];
-            texture_barrier(list, ld.texture, true);
+            texture_barrier(list, ld.texture, true, dedicated_queue);
             for (u32 k = 0; k < ld.count; k++) {
                 const LinearMipCopy& mc = mips[ld.first + k];
                 D3D12_TEXTURE_COPY_LOCATION dst = {ld.texture, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
@@ -1939,7 +1957,7 @@ static void emit_direct_linear_copies(ID3D12GraphicsCommandList8* list, const Di
                 src.PlacedFootprint.Footprint = {ld.format, mc.width, mc.height, 1, mc.row_pitch};
                 list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
             }
-            texture_barrier(list, ld.texture, false);
+            texture_barrier(list, ld.texture, false, dedicated_queue);
         }
     }
 }
@@ -2731,9 +2749,9 @@ static void maybe_demote_strips_locked(SyncEntry& e, u64* entry_dirty_strips, De
 }
 
 static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSources* sources, GpuRing* scratch,
-                           GpuRing* staging, bool* used_pt = nullptr, bool* hit_limit = nullptr,
-                           DemotedStrip* demoted_out = nullptr, u32* demoted_count = nullptr,
-                           u32 demoted_cap = 0);
+                           GpuRing* staging, bool dedicated_queue, bool* used_pt = nullptr,
+                           bool* hit_limit = nullptr, DemotedStrip* demoted_out = nullptr,
+                           u32* demoted_count = nullptr, u32 demoted_cap = 0);
 
 bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list,
                          TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging) {
@@ -2750,8 +2768,8 @@ bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list
     bool refused_cpu = drain_inboxes_locked(&ref_base, &ref_size);
     issue_unmaps(); // before the uploads, whose mappings may map such a group again
     unmap_removed();
-    bool recorded = g_sync.dirty && record_uploads(list, sources, scratch, staging, nullptr, nullptr, demoted,
-                                                   &demoted_n, ARRAY_COUNT(demoted));
+    bool recorded = g_sync.dirty && record_uploads(list, sources, scratch, staging, false, nullptr, nullptr,
+                                                   demoted, &demoted_n, ARRAY_COUNT(demoted));
     submit_tile_changes();
     drop_unmaps();
     // Numbered before other threads go on: memory of a texture let go of meanwhile (texture_sync_remove
@@ -2803,8 +2821,8 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D1
     u64 ts3 = prof ? prof_now_qpc() : 0;
     bool used_pt = false;
     bool hit_limit = false;
-    bool recorded = g_sync.dirty && record_uploads(list, sources, scratch, staging, &used_pt, &hit_limit,
-                                                   demoted, &demoted_n, ARRAY_COUNT(demoted));
+    bool recorded = g_sync.dirty && record_uploads(list, sources, scratch, staging, true, &used_pt,
+                                                   &hit_limit, demoted, &demoted_n, ARRAY_COUNT(demoted));
     u64 ts4 = prof ? prof_now_qpc() : 0;
     submit_tile_changes(); // on the same queue: the mappings run before the uploads
     drop_unmaps();
@@ -2848,8 +2866,8 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D1
 // Records the uploads of marked textures into `list`, mapping reserved textures' tiles on the way.
 // Returns whether anything was recorded. Sync lock held.
 static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSources* sources, GpuRing* scratch,
-                           GpuRing* staging, bool* used_pt, bool* hit_limit, DemotedStrip* demoted_out,
-                           u32* demoted_count, u32 demoted_cap) {
+                           GpuRing* staging, bool dedicated_queue, bool* used_pt, bool* hit_limit,
+                           DemotedStrip* demoted_out, u32* demoted_count, u32 demoted_cap) {
     if (hit_limit)
         *hit_limit = false;
     bool prof = prof_enabled();
@@ -2954,7 +2972,8 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
             if (!skip_direct) {
                 if (direct_linear_count == MAX_UPLOADS ||
                     direct_linear_mip_count + subresources > ARRAY_COUNT(s_linear_mips)) {
-                    emit_direct_linear_copies(list, direct_linear, direct_linear_count, s_linear_mips);
+                    emit_direct_linear_copies(list, direct_linear, direct_linear_count, s_linear_mips,
+                                              dedicated_queue, true);
                     direct_linear_count = 0;
                     direct_linear_mip_count = 0;
                 }
@@ -3153,7 +3172,8 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
             scan_watch += prof_now_qpc() - t_w;
     }
     if (direct_linear_count) {
-        emit_direct_linear_copies(list, direct_linear, direct_linear_count, s_linear_mips);
+        emit_direct_linear_copies(list, direct_linear, direct_linear_count, s_linear_mips, dedicated_queue,
+                                  load_count != 0);
         direct_linear_count = 0;
         direct_linear_mip_count = 0;
     }
@@ -3282,13 +3302,16 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
                                         scratch->buffer,
                                         0,
                                         UINT64_MAX};
+        D3D12_BARRIER_SYNC pre_sync = dedicated_queue ? D3D12_BARRIER_SYNC_COPY : D3D12_BARRIER_SYNC_ALL;
+        D3D12_BARRIER_ACCESS pre_access =
+            dedicated_queue ? D3D12_BARRIER_ACCESS_COPY_DEST : D3D12_BARRIER_ACCESS_COMMON;
         D3D12_TEXTURE_BARRIER* tex_barriers = s_tex_barriers;
         for (u32 l = 0; l < load_count; l++) {
             D3D12_TEXTURE_BARRIER& b = tex_barriers[l];
             b = {};
-            b.SyncBefore = D3D12_BARRIER_SYNC_ALL;
+            b.SyncBefore = pre_sync;
             b.SyncAfter = D3D12_BARRIER_SYNC_COPY;
-            b.AccessBefore = D3D12_BARRIER_ACCESS_COMMON;
+            b.AccessBefore = pre_access;
             b.AccessAfter = D3D12_BARRIER_ACCESS_COPY_DEST;
             b.LayoutBefore = D3D12_BARRIER_LAYOUT_COMMON;
             b.LayoutAfter = D3D12_BARRIER_LAYOUT_COMMON;
@@ -3334,12 +3357,15 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
                                          scratch->buffer,
                                          0,
                                          UINT64_MAX};
+        D3D12_BARRIER_SYNC post_sync = dedicated_queue ? D3D12_BARRIER_SYNC_NONE : D3D12_BARRIER_SYNC_ALL;
+        D3D12_BARRIER_ACCESS post_access =
+            dedicated_queue ? D3D12_BARRIER_ACCESS_NO_ACCESS : D3D12_BARRIER_ACCESS_COMMON;
         for (u32 l = 0; l < load_count; l++) {
             D3D12_TEXTURE_BARRIER& b = tex_barriers[l];
             b.SyncBefore = D3D12_BARRIER_SYNC_COPY;
-            b.SyncAfter = D3D12_BARRIER_SYNC_ALL;
+            b.SyncAfter = post_sync;
             b.AccessBefore = D3D12_BARRIER_ACCESS_COPY_DEST;
-            b.AccessAfter = D3D12_BARRIER_ACCESS_COMMON;
+            b.AccessAfter = post_access;
         }
         D3D12_BARRIER_GROUP post_groups[2] = {};
         u32 post_n = 0;
@@ -3366,7 +3392,7 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
             u32 mips = desktop_mips(ld.entry->resource);
             ID3D12Resource* src_buf = ld.linear_direct ? staging->buffer : scratch->buffer;
             u64 src_base = ld.linear_direct ? staged_base : base;
-            texture_barrier(list, ld.texture, true);
+            texture_barrier(list, ld.texture, true, dedicated_queue);
             for (u32 k = 0; k < ld.count; k++) {
                 const SubresourceCopy& c = s_copies[ld.first + k];
                 D3D12_TEXTURE_COPY_LOCATION dst = {ld.texture, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
@@ -3377,7 +3403,7 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
                                                  (UINT)c.row_pitch};
                 list->CopyTextureRegion(&dst, 0, c.dst_y, 0, &src, nullptr);
             }
-            texture_barrier(list, ld.texture, false);
+            texture_barrier(list, ld.texture, false, dedicated_queue);
         }
         if (total > 0) {
             scratch_barrier(list, scratch->buffer, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE,
