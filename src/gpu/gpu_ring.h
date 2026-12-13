@@ -7,6 +7,9 @@
 // way into textures): regions are handed out in order and reused once the submission that used them
 // finished. Not thread safe: one owner (the queue, under its own lock).
 
+// How often gpu_ring_trim looks at a ring: long enough that the bursts of one loading phase count as one.
+#define GPU_RING_LOOK_PERIOD_MS 4000
+
 struct GpuRing {
     bool upload; // an upload heap buffer the CPU writes through `mapped`; else a default heap buffer for
                  // unordered access (set before the first gpu_ring_alloc)

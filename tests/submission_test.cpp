@@ -127,6 +127,12 @@ static void test_ring_space() {
     CHECK(s.count == RING_SPACE_MAX_USES);
     ring_space_reclaim(&s, ~0ull);
     CHECK(s.count == 1 && s.uses[s.first].submission == 0);
+    // Drained means nothing in flight: an unsubmitted (sub 0) region still counts as in use
+    // and holds the ring; only after it is submitted and reclaimed is the ring drained.
+    CHECK(ring_space_in_use(&s) > 0);
+    ring_space_submitted(&s, 9);
+    ring_space_reclaim(&s, 9);
+    CHECK(ring_space_in_use(&s) == 0);
 
     // Growth is sized by what is in use, not by the ring's size: at least in_use + bytes, grown
     // to 2*in_use + bytes, the growth term capped by soft_cap but never below the floor.
@@ -147,6 +153,37 @@ static void test_ring_space() {
     CHECK(ring_space_grown_size(&s, 100, 0) == 2100);    // 2*1000 + 100, above the old 2*1024
     CHECK(ring_space_grown_size(&s, 100, 4096) == 2100); // cap above the growth term changes nothing
     CHECK(ring_space_grown_size(&s, 5000, 4096) == 6000); // cap below in_use + bytes: floor wins
+    // Wrapped: replacement sized from payload in flight, not the span. Same state under the old
+    // span rule would give 650 (2*300+50); payload is 200, so 450.
+    ring_space_reset(&s, 1000);
+    s.uses[0] = {800, 900, 1};
+    s.uses[1] = {0, 100, 2};
+    s.first = 0;
+    s.count = 2;
+    s.head = 100;
+    CHECK(ring_space_in_use(&s) == 300);
+    CHECK(ring_space_grown_size(&s, 50, 0) == 450);
+    CHECK(ring_space_grown_size(&s, 50, 300) == 300); // soft cap bounds the growth term...
+    CHECK(ring_space_grown_size(&s, 50, 180) == 250); // ...never below payload + bytes (old span floor: 350)
+    // Full (head == oldest start): payload sizing applies too; the span is the whole ring.
+    // Old span rule would give 2100 (2*1000+100); payload is 950, so 2000.
+    ring_space_reset(&s, 1000);
+    s.uses[0] = {900, 950, 1};
+    s.uses[1] = {0, 900, 2};
+    s.first = 0;
+    s.count = 2;
+    s.head = 900;
+    CHECK(ring_space_in_use(&s) == 1000);
+    CHECK(ring_space_grown_size(&s, 100, 0) == 2000);
+    // Non-wrapped sizing unchanged even with a gap between regions (span-based, not payload).
+    ring_space_reset(&s, 1000);
+    s.uses[0] = {100, 150, 1};
+    s.uses[1] = {200, 300, 2};
+    s.first = 0;
+    s.count = 2;
+    s.head = 300;
+    CHECK(ring_space_in_use(&s) == 200);
+    CHECK(ring_space_grown_size(&s, 50, 0) == 450);
 }
 
 // A ring a burst grew gives the memory back at the next look once the work after needs far less, whether
@@ -174,6 +211,19 @@ static void test_ring_shrink() {
     // The look started a new period, carrying what is in use; taking nothing more makes it idle.
     CHECK(s.takes == 0 && s.peak == MiB(4));
     CHECK(ring_space_look(&s, MiB(1)) == RING_SPACE_IDLE);
+
+    // Outstanding unsubmitted regions hold the ring against both idle release and shrink, even
+    // with takes reset to 0 by a look: on an oversized ring a tiny pending region would
+    // otherwise shrink-replace the buffer under the recording session. Once submitted, the
+    // documented retire semantics apply again (submitted work ids out under the retired buffer).
+    ring_space_reset(&s, MiB(256));
+    CHECK(ring_space_take(&s, 100, 16, &at));
+    CHECK(ring_space_look(&s, MiB(1)) == 0);
+    CHECK(ring_space_look(&s, MiB(1)) == 0); // takes == 0 now, sub0 still outstanding
+    ring_space_submitted(&s, 7);
+    CHECK(ring_space_look(&s, MiB(1)) == RING_SPACE_IDLE);
+    ring_space_reclaim(&s, 7);
+    CHECK(ring_space_in_use(&s) == 0);
 
     // Never below the least size asked for.
     ring_space_reset(&s, MiB(256));

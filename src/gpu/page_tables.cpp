@@ -2615,6 +2615,9 @@ static u64 flush(bool poll = true) {
         snapshots = g_pt.snapshots;
         g_pt.reported = g_pt.counters;
         g_pt.report_ms = now_ms;
+        // Staging trim on this report cadence too: flush_locked trims it only when page work
+        // is pending, so an upload-quiet stretch still bounds its retention here.
+        gpu_ring_trim(&g_pt.staging);
         memcpy(hot_up, g_pt.hot_up, sizeof(hot_up));
         memcpy(hot_dl, g_pt.hot_dl, sizeof(hot_dl));
         memset(g_pt.hot_up, 0, sizeof(g_pt.hot_up));

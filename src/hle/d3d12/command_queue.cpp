@@ -153,6 +153,11 @@ static struct {
     volatile LONG64 done_gen; // highest req_gen whose pending uploads were completely drained & submitted
 } g_uploads = {SRWLOCK_INIT};
 
+// Next due time (GetTickCount64) for an opportunistic idle trim of the uploads rings on the
+// no-pending submit path: one shared atomic claim per look period, so no-pending submissions
+// pay a plain aligned read most of the time and never touch ring members outside g_uploads.lock.
+static volatile LONG64 g_uploads_trim_ms = 0;
+
 // Uploads what texture_sync holds on the tile queue. False if there is no tile queue (the caller uploads on
 // its own queue then). When `ran` is non-null, `*ran` is true if uploads were drained (or nothing was
 // pending). When `all_drained_out` is non-null, `*all_drained_out` is true only if all pending uploads were
@@ -169,6 +174,21 @@ static bool run_uploads_on_tile_queue(bool try_only = false, bool* ran = nullptr
     if (!queue || slot == GPU_NO_QUEUE)
         return false;
     if (!texture_sync_pending()) {
+        // Opportunistic idle trim on this existing submit cadence (the trims after uploads only
+        // run when uploads ran): due-gated by the shared throttle above (and each ring's own
+        // look_at inside trim) and a non-blocking lock try, so a no-upload submission never
+        // waits behind upload recording and pays nothing while no look is due.
+        u64 now_ms = GetTickCount64();
+        LONG64 due_ms = g_uploads_trim_ms;
+        if ((LONG64)(now_ms - (u64)due_ms) >= 0 &&
+            InterlockedCompareExchange64(&g_uploads_trim_ms,
+                                         (LONG64)(now_ms + GPU_RING_LOOK_PERIOD_MS), due_ms) == due_ms) {
+            if (TryAcquireSRWLockExclusive(&g_uploads.lock)) {
+                gpu_ring_trim(&g_uploads.scratch);
+                gpu_ring_trim(&g_uploads.staging);
+                ReleaseSRWLockExclusive(&g_uploads.lock);
+            }
+        }
         if (ran)
             *ran = true;
         if (all_drained_out)

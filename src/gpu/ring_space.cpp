@@ -79,6 +79,18 @@ u64 ring_space_in_use(const RingSpace* s) {
 
 u64 ring_space_grown_size(const RingSpace* s, u64 bytes, u64 soft_cap) {
     u64 in_use = ring_space_in_use(s);
+    // Wrapped (head at or behind the oldest use, the full ring included): the span also counts
+    // alignment padding between in-flight regions, which the replacement buffer does not need.
+    // Size it from payload actually in flight instead; the doubling below absorbs future
+    // alignment slack. Non-wrapped sizing is unchanged. Slow path only (one failed take).
+    if (s->count && s->uses[s->first].start >= s->head) {
+        u64 payload = 0;
+        for (u32 i = 0; s->count > i; i++) {
+            const RingSpace::Use& u = s->uses[(s->first + i) % RING_SPACE_MAX_USES];
+            payload += u.end - u.start;
+        }
+        in_use = payload;
+    }
     u64 need = bytes > ~0ull - in_use ? ~0ull : in_use + bytes;
     u64 grown = in_use > (~0ull - bytes) / 2 ? ~0ull : 2 * in_use + bytes;
     if (soft_cap && grown > soft_cap)
@@ -93,5 +105,13 @@ u64 ring_space_look(RingSpace* s, u64 least) {
     bool shrink = s->peak * 4 <= s->size && want < s->size;
     s->peak = ring_space_in_use(s);
     s->takes = 0;
+    // Unsubmitted regions hold the ring against both idle release and shrink-replacement:
+    // they are always the newest uses (handed out since the last submit), and a recording
+    // session that allocated but has not yet submitted (or failed to record/submit) must not
+    // have its buffer replaced under it. The hold lasts until the next successful submit
+    // stamps them, or the owner shuts the ring down after a recording failure. Submitted-
+    // but-unreclaimed regions do not hold it (they live in the retired buffer, ring_space.h).
+    if (s->count && s->uses[(s->first + s->count - 1) % RING_SPACE_MAX_USES].submission == 0)
+        return 0;
     return idle ? RING_SPACE_IDLE : shrink ? want : 0;
 }

@@ -54,7 +54,9 @@ u64 ring_space_in_use(const RingSpace* s);
 // Basing growth on what is in use, not on the ring's current size, keeps a take that fails on
 // fragmentation (or right after trim retained twice the peak) from allocating twice an
 // already-inflated size while the old buffer is still alive, retired. When in use ≈ size (the
-// queue far behind) this is the same doubling as growing by size. Saturates at ~0.
+// queue far behind) this is the same doubling as growing by size. Saturates at ~0. When wrapped
+// (head at or behind the oldest use, the full ring included) the payload actually in flight
+// sizes the growth instead of the span, which also counts alignment padding between regions.
 u64 ring_space_grown_size(const RingSpace* s, u64 bytes, u64 soft_cap);
 
 // A ring grows instead of waiting for the GPU, so a burst of work leaves it far larger than the work
@@ -62,7 +64,9 @@ u64 ring_space_grown_size(const RingSpace* s, u64 bytes, u64 soft_cap);
 // looks now and then, after ring_space_reclaim: this returns the size to recreate the ring at when the
 // most it held at once since the last look left three quarters of it unused (twice that peak, at least
 // `least`), RING_SPACE_IDLE when nothing was taken from it since the last look (it can go altogether),
-// else 0. Regions still in use don't stop either: they live in the buffer the owner retires. Each look
+// else 0. Submitted regions still in use don't stop either: they live in the buffer the owner
+// retires. Unsubmitted regions (submission 0, always the newest) stop both: the look returns 0
+// until they are submitted, or the owner shuts the ring down after a recording failure. Each look
 // starts a new period whose peak is what is in use now.
 #define RING_SPACE_IDLE ~0ull
 u64 ring_space_look(RingSpace* s, u64 least);

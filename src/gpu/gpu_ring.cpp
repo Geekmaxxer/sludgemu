@@ -7,8 +7,6 @@
 #define RING_MIN_SIZE MiB(16)
 // A ring this large means the GPU is far behind the submissions using it (or blocked on later work).
 #define RING_LARGE_SIZE MiB(256)
-// How often gpu_ring_trim looks at a ring: long enough that the bursts of one loading phase count as one.
-#define RING_LOOK_PERIOD_MS 4000
 
 // Bytes of ring buffers (memory reports), [0] VRAM (default / GPU_UPLOAD heaps), [1] system memory
 // (upload heaps): the rings' current buffers, and every buffer until it is destroyed (retired ones live
@@ -184,14 +182,23 @@ void gpu_ring_trim(GpuRing* r) {
     u64 now = GetTickCount64();
     if (now < r->look_at)
         return;
-    r->look_at = now + RING_LOOK_PERIOD_MS;
+    r->look_at = now + GPU_RING_LOOK_PERIOD_MS;
     ring_space_reclaim(&r->space, gpu_queue_completed(r->slot));
     u64 size = ring_space_look(&r->space, RING_MIN_SIZE);
     if (size == RING_SPACE_IDLE) {
         LOG_I("gpu", "an idle GPU ring of %llu MiB goes", r->space.size >> 20);
         gpu_ring_release(r);
-    } else if (size && create(r, size)) { // a failed create keeps the ring as it is
-        LOG_I("gpu", "a GPU ring shrinks to %llu MiB", size >> 20);
+    } else if (size) {
+        // Drained (nothing in flight, unsubmitted regions included) and the shrink target is
+        // the minimum size the next allocation recreates at anyway: release instead of
+        // creating a replacement that would live alongside the retired old buffer. A larger
+        // shrink target is a floor the next burst needs, so it keeps the create path.
+        if (ring_space_in_use(&r->space) == 0 && size <= RING_MIN_SIZE) {
+            LOG_I("gpu", "a drained GPU ring of %llu MiB goes", r->space.size >> 20);
+            gpu_ring_release(r);
+        } else if (create(r, size)) { // a failed create keeps the ring as it is
+            LOG_I("gpu", "a GPU ring shrinks to %llu MiB", size >> 20);
+        }
     }
 }
 
