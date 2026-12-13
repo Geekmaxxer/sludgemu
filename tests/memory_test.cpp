@@ -1807,6 +1807,78 @@ static bool page_readonly(const void* p) {
            (mbi.Protect & 0xFF) == PAGE_READONLY;
 }
 
+static void on_taken_4k(const void* addr) {
+    g_taken_calls = g_taken_calls + 1;
+    g_taken_addr = addr;
+    u64 hp = ALIGN_DOWN((u64)addr, 4096ull);
+    mem_give_pages((const void*)hp, 4096);
+}
+
+// Taken-only flushing for linear-view device writes: gives back only taken 4 KiB host pages in the
+// requested byte slice while preserving armed read-only write watches.
+static void test_flush_taken_pages() {
+    mem_set_taken_listener(on_taken_4k);
+    mem_add_write_listener(on_write);
+    MemAddressLimits limits = {};
+    u8* a = (u8*)mem_reserve_placeholder(PAGE, limits, 0, PAGE_READWRITE, 0);
+    u64 frame = 0;
+    CHECK(a && mem_physical_alloc(1, &frame));
+    if (a) {
+        CHECK(mem_map_physical(a, 1, &frame));
+        mem_prepare(a, PAGE);
+        g_taken_calls = 0;
+        g_write_reports = 0;
+        mem_watch_writes(a, PAGE);
+        CHECK(mem_take_pages(a + 0x2000, 4096));
+        CHECK(mem_take_pages(a + 0x8000, 4096));
+        CHECK(page_inaccessible(a + 0x2000) && page_inaccessible(a + 0x8000) && page_readonly(a));
+
+        // Flushing an untaken slice does nothing and preserves watches.
+        mem_flush_taken_pages(a + 0x4000, 4096);
+        CHECK(g_taken_calls == 0 && g_write_reports == 0);
+        CHECK(page_inaccessible(a + 0x2000) && page_inaccessible(a + 0x8000));
+
+        // Flushing [0x2000, 0x3000) gives back only +0x2000 as read-only and keeps +0x8000 taken.
+        mem_flush_taken_pages(a + 0x2000, 4096);
+        CHECK(g_taken_calls == 1 && (u64)g_taken_addr == (u64)(a + 0x2000));
+        CHECK(g_write_reports == 0);
+        CHECK(page_readonly(a + 0x2000) && page_inaccessible(a + 0x8000));
+
+        // Unaligned sub-4 KiB slice inside +0x8000 flushes +0x8000 while keeping the watch armed.
+        mem_flush_taken_pages(a + 0x8200, 0x400);
+        CHECK(g_taken_calls == 2 && (u64)g_taken_addr == (u64)(a + 0x8000));
+        CHECK(g_write_reports == 0);
+        CHECK(page_readonly(a + 0x8000));
+
+        // The preserved write watch still fires on a subsequent CPU write.
+        ((volatile u8*)a)[0x2000] = 0x42;
+        CHECK(g_write_reports == 1);
+        CHECK(mem_release(a));
+    }
+    mem_physical_free(1, &frame);
+
+    // Non-placeholder section range.
+    u8* sec = (u8*)mem_alloc_virtual(nullptr, MiB(4), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, limits,
+                                     MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS, 0);
+    CHECK(sec != nullptr);
+    if (sec) {
+        sec[0x3000] = 1;
+        g_taken_calls = 0;
+        g_write_reports = 0;
+        mem_watch_writes(sec, PAGE);
+        CHECK(mem_take_pages(sec + 0x3000, 4096));
+        CHECK(page_inaccessible(sec + 0x3000));
+        mem_flush_taken_pages(sec + 0x3100, 0x200);
+        CHECK(g_taken_calls == 1 && (u64)g_taken_addr == (u64)(sec + 0x3000));
+        CHECK(g_write_reports == 0 && page_readonly(sec + 0x3000));
+        ((volatile u8*)sec)[0x3000] = 0x77;
+        CHECK(g_write_reports == 1);
+        CHECK(mem_release(sec));
+    }
+    mem_remove_write_listener(on_write);
+    mem_set_taken_listener(nullptr);
+}
+
 // Batched watch + take: merges protection passes across contiguous pages, skips redundant RO transitions on
 // taken pages, reports already-taken pages as false, and handles mixed placeholder + section + out-of-range ops.
 static void test_watch_and_take_batch() {
@@ -3161,6 +3233,7 @@ int main(int argc, char** argv) {
     test_watch_counts();
     test_store_traps();
     test_taken_pages();
+    test_flush_taken_pages();
     test_watch_and_take_batch();
     test_mapped_copy_and_bound_ptr();
     test_committed_bitmap_and_ranges();
