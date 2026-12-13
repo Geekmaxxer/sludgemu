@@ -249,10 +249,14 @@ struct PadScriptEvent {
     u64 start_ms;
     u64 hold_ms;
     u32 button_mask;
+    float left_x;
+    float left_y;
+    float right_x;
+    float right_y;
     bool left_trigger;
     bool right_trigger;
     bool logged;
-    char name[8];
+    char name[12];
 };
 
 #define PAD_SCRIPT_MAX 64
@@ -332,15 +336,31 @@ static bool parse_button_token(const char* name, PadScriptEvent* ev) {
         ev->left_trigger = true;
     } else if (_stricmp(name, "RT") == 0) {
         ev->right_trigger = true;
+    } else if (_stricmp(name, "LS_UP") == 0) {
+        ev->left_y = 1.0f;
+    } else if (_stricmp(name, "LS_DOWN") == 0) {
+        ev->left_y = -1.0f;
+    } else if (_stricmp(name, "LS_LEFT") == 0) {
+        ev->left_x = -1.0f;
+    } else if (_stricmp(name, "LS_RIGHT") == 0) {
+        ev->left_x = 1.0f;
+    } else if (_stricmp(name, "RS_UP") == 0) {
+        ev->right_y = 1.0f;
+    } else if (_stricmp(name, "RS_DOWN") == 0) {
+        ev->right_y = -1.0f;
+    } else if (_stricmp(name, "RS_LEFT") == 0) {
+        ev->right_x = -1.0f;
+    } else if (_stricmp(name, "RS_RIGHT") == 0) {
+        ev->right_x = 1.0f;
     } else {
         return false;
     }
-    snprintf(ev->name, sizeof(ev->name), "%.7s", name);
+    snprintf(ev->name, sizeof(ev->name), "%.11s", name);
     return true;
 }
 
 static void parse_pad_script() {
-    char buf[1024] = {};
+    char buf[2048] = {};
     DWORD len = GetEnvironmentVariableA("SLUDGE_PAD_SCRIPT", buf, sizeof(buf));
     if (!len || len >= sizeof(buf))
         return;
@@ -453,6 +473,10 @@ static GiGamepadState sample_live_gamepad_state() {
                     s.left_trigger = 1.0f;
                 if (ev.right_trigger)
                     s.right_trigger = 1.0f;
+                s.left_thumbstick_x += ev.left_x;
+                s.left_thumbstick_y += ev.left_y;
+                s.right_thumbstick_x += ev.right_x;
+                s.right_thumbstick_y += ev.right_y;
                 if (!ev.logged) {
                     ev.logged = true;
                     LOG_I("input", "pad script: pressing %s at %llu ms (hold %llu ms)", ev.name, elapsed,
@@ -460,6 +484,11 @@ static GiGamepadState sample_live_gamepad_state() {
                 }
             }
         }
+        auto clamp_axis = [](float v) { return v < -1.0f ? -1.0f : (v > 1.0f ? 1.0f : v); };
+        s.left_thumbstick_x = clamp_axis(s.left_thumbstick_x);
+        s.left_thumbstick_y = clamp_axis(s.left_thumbstick_y);
+        s.right_thumbstick_x = clamp_axis(s.right_thumbstick_x);
+        s.right_thumbstick_y = clamp_axis(s.right_thumbstick_y);
     }
 
     // Titles keep the gamepad they were first given: when no host pad was connected at startup that is
