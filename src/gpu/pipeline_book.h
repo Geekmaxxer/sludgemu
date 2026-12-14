@@ -174,7 +174,7 @@ u32 book_recipe_warm_order(const PipelineBook* book, const WarmSet* done, u32* o
 // (gpu/pipeline_store.h) holds it; records of made ones from earlier runs are skipped when read.
 enum WarmOutcome : u32 {
     WARM_OUTCOME_MADE = 1, // no longer written
-    WARM_OUTCOME_BAD = 2,  // failed, crashed or hung its helper: never tried again for this driver
+    WARM_OUTCOME_BAD = 2,  // crashed or hung its helper's compiler: never made for this driver
 };
 
 #define WARM_LOG_HEADER_BYTES 16

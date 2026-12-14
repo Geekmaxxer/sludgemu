@@ -19,9 +19,10 @@
 // program isn't built after three minutes without any finishing (it goes on building for the title).
 // Compute pipelines dispatched before come first and are never cut short, nor is translating their programs.
 // Graphics pipelines, then the compute pipelines no run has dispatched, get three minutes from there on
-// (their programs too), the rest waiting for the next run. A helper that fails,
-// crashes or hangs (silent for three minutes) on a pipeline puts it on the bad list: never tried again
-// for this driver. Nothing here stops the title from starting: failures are logged and the title starts.
+// (their programs too), the rest waiting for the next run. A helper that crashes, hangs (silent for three
+// minutes) or exceeds its commit limit on a pipeline puts it on the bad list: never tried again for this
+// driver. One the driver refuses with an error is left to the title's process, which makes it when it is
+// used. Nothing here stops the title from starting: failures are logged and the title starts.
 //
 // Progress shows in a small window of ours ("<title> - translating shaders 12/80", then "<title> -
 // preparing shaders 123/890"), from a second into the warm-up on (quick ones show nothing); closing it

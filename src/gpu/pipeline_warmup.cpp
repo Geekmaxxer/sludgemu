@@ -217,7 +217,19 @@ static void on_done(void* context, u32 index, WarmStatus status, u32 ms) {
                   "pipeline warm-up: a program of %016llx %016llx is missing from the shader cache; "
                   "skipped",
                   (unsigned long long)program, (unsigned long long)pixel);
+    } else if (status == WARM_FAILED || status == WARM_BAD_SIGNATURE) {
+        // The driver returned an error, which is safe to meet in the title's process: it makes the pipeline
+        // when it is used, with the root signature its programs need now (a book entry may name the
+        // signature of an earlier generation of a program, before it took an inline sampler). Marked bad,
+        // the title would skip the pipeline for good over what may have been a passing refusal.
+        c.bad++;
+        LOG_W("gpu",
+              "pipeline warm-up: %s pipeline of programs %016llx %016llx not made (%s); the title's process "
+              "makes it when it is used",
+              w->graphics ? "graphics" : "compute", (unsigned long long)program, (unsigned long long)pixel,
+              status_name(status));
     } else {
+        // Crashes, hangs and runaway compiles are what the helpers keep away from the title's process.
         c.bad++;
         warm_log_append(id, WARM_OUTCOME_BAD);
         LOG_W("gpu",

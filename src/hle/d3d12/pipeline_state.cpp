@@ -1575,20 +1575,25 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
                                iso_status == WARM_BAD_SIGNATURE)) {
                 if (admitted)
                     pipeline_compile_end(reserve);
+                // A refusal (an error from the driver) is left for the next run to try again: only what
+                // crashes, hangs or runs away with memory is never tried again.
+                bool bad = iso_status != WARM_FAILED && iso_status != WARM_BAD_SIGNATURE;
                 LOG_W("d3d12",
                       "isolated compile of compute pipeline %016llx (program %016llx, %u KiB DXIL) %s after "
-                      "%u ms; marking bad for this driver",
+                      "%u ms; %s",
                       (unsigned long long)key, (unsigned long long)pso->programs[0]->key,
                       (unsigned)(pso->programs[0]->binary.dxil_size >> 10), isolated_status_text(iso_status),
-                      iso_ms);
+                      iso_ms, bad ? "marking bad for this driver" : "skipped for this run");
                 {
                     const ShaderBinary* db = shader_program_binary_lock(pso->programs[0]);
                     if (db && db->dxil)
                         dump_failed_pso_blob(key, "cs", pso->programs[0]->key, db->dxil, db->dxil_size);
                     shader_program_binary_unlock(pso->programs[0]); // held even when db is nullptr
                 }
-                u64 what[2] = {shader_cache_generation(), gpu_driver_fingerprint()};
-                warm_log_mark_bad(shader_cache_folder(), book_hash(what, sizeof(what)), key);
+                if (bad) {
+                    u64 what[2] = {shader_cache_generation(), gpu_driver_fingerprint()};
+                    warm_log_mark_bad(shader_cache_folder(), book_hash(what, sizeof(what)), key);
+                }
                 return nullptr;
             } else if (ran && iso_status == WARM_LATER) {
                 if (admitted)
