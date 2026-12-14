@@ -4,6 +4,7 @@
 // events for deterministic testing.
 
 #include "hle/input/gameinput.h"
+#include "hle/input/pad_script.h"
 
 #include <stddef.h>
 #include <stdio.h>
@@ -29,20 +30,7 @@ static const u32 GI_STATUS_NO_STATUS = 0x00000000u;
 static const u32 GI_STATUS_CONNECTED = 0x00000001u;
 static const u32 GI_STATUS_INPUT_ENABLED = 0x00000002u;
 
-static const u32 GI_BTN_MENU = 0x0001u;
-static const u32 GI_BTN_VIEW = 0x0002u;
-static const u32 GI_BTN_A = 0x0004u;
-static const u32 GI_BTN_B = 0x0008u;
-static const u32 GI_BTN_X = 0x0010u;
-static const u32 GI_BTN_Y = 0x0020u;
-static const u32 GI_BTN_DPAD_UP = 0x0040u;
-static const u32 GI_BTN_DPAD_DOWN = 0x0080u;
-static const u32 GI_BTN_DPAD_LEFT = 0x0100u;
-static const u32 GI_BTN_DPAD_RIGHT = 0x0200u;
-static const u32 GI_BTN_LB = 0x0400u;
-static const u32 GI_BTN_RB = 0x0800u;
-static const u32 GI_BTN_LS = 0x1000u;
-static const u32 GI_BTN_RS = 0x2000u;
+// GI_BTN_* button masks are defined in gameinput.h, shared with the pad-script parser.
 
 static const u32 GI_UI_MENU = 0x0001u;
 static const u32 GI_UI_VIEW = 0x0002u;
@@ -245,23 +233,10 @@ static GiDeviceInfo g_virtual_device_info;
 
 // --- Scripted pad events (SLUDGE_PAD_SCRIPT) -----------------------------------------------------
 
-struct PadScriptEvent {
-    u64 start_ms;
-    u64 hold_ms;
-    u32 button_mask;
-    float left_x;
-    float left_y;
-    float right_x;
-    float right_y;
-    bool left_trigger;
-    bool right_trigger;
-    bool logged;
-    char name[12];
-};
+// PadScriptEvent is defined in pad_script.h.
 
-#define PAD_SCRIPT_MAX 64
-#define RING_CAPACITY 64
-#define TOKEN_SLOTS 32
+#define RING_CAPACITY             64
+#define TOKEN_SLOTS               32
 
 struct ReadingSnapshot {
     u64 seq;
@@ -282,8 +257,7 @@ static HostGameInput* g_host_gi = nullptr;
 static u64 g_start_tick_ms = 0;
 static u64 g_qpc_freq = 0;
 
-static PadScriptEvent g_script_events[PAD_SCRIPT_MAX];
-static u32 g_script_count = 0;
+static PadScript g_pad_script;
 
 static ReadingSnapshot g_ring[RING_CAPACITY];
 static u32 g_ring_count = 0;
@@ -303,100 +277,44 @@ static u64 now_us() {
     return (u64)ctr.QuadPart * 1000000ull / freq;
 }
 
-static bool parse_button_token(const char* name, PadScriptEvent* ev) {
-    if (_stricmp(name, "A") == 0) {
-        ev->button_mask = GI_BTN_A;
-    } else if (_stricmp(name, "B") == 0) {
-        ev->button_mask = GI_BTN_B;
-    } else if (_stricmp(name, "X") == 0) {
-        ev->button_mask = GI_BTN_X;
-    } else if (_stricmp(name, "Y") == 0) {
-        ev->button_mask = GI_BTN_Y;
-    } else if (_stricmp(name, "MENU") == 0 || _stricmp(name, "START") == 0) {
-        ev->button_mask = GI_BTN_MENU;
-    } else if (_stricmp(name, "VIEW") == 0 || _stricmp(name, "BACK") == 0) {
-        ev->button_mask = GI_BTN_VIEW;
-    } else if (_stricmp(name, "UP") == 0) {
-        ev->button_mask = GI_BTN_DPAD_UP;
-    } else if (_stricmp(name, "DOWN") == 0) {
-        ev->button_mask = GI_BTN_DPAD_DOWN;
-    } else if (_stricmp(name, "LEFT") == 0) {
-        ev->button_mask = GI_BTN_DPAD_LEFT;
-    } else if (_stricmp(name, "RIGHT") == 0) {
-        ev->button_mask = GI_BTN_DPAD_RIGHT;
-    } else if (_stricmp(name, "LB") == 0) {
-        ev->button_mask = GI_BTN_LB;
-    } else if (_stricmp(name, "RB") == 0) {
-        ev->button_mask = GI_BTN_RB;
-    } else if (_stricmp(name, "LS") == 0) {
-        ev->button_mask = GI_BTN_LS;
-    } else if (_stricmp(name, "RS") == 0) {
-        ev->button_mask = GI_BTN_RS;
-    } else if (_stricmp(name, "LT") == 0) {
-        ev->left_trigger = true;
-    } else if (_stricmp(name, "RT") == 0) {
-        ev->right_trigger = true;
-    } else if (_stricmp(name, "LS_UP") == 0) {
-        ev->left_y = 1.0f;
-    } else if (_stricmp(name, "LS_DOWN") == 0) {
-        ev->left_y = -1.0f;
-    } else if (_stricmp(name, "LS_LEFT") == 0) {
-        ev->left_x = -1.0f;
-    } else if (_stricmp(name, "LS_RIGHT") == 0) {
-        ev->left_x = 1.0f;
-    } else if (_stricmp(name, "RS_UP") == 0) {
-        ev->right_y = 1.0f;
-    } else if (_stricmp(name, "RS_DOWN") == 0) {
-        ev->right_y = -1.0f;
-    } else if (_stricmp(name, "RS_LEFT") == 0) {
-        ev->right_x = -1.0f;
-    } else if (_stricmp(name, "RS_RIGHT") == 0) {
-        ev->right_x = 1.0f;
-    } else {
-        return false;
-    }
-    snprintf(ev->name, sizeof(ev->name), "%.11s", name);
-    return true;
-}
-
 static void parse_pad_script() {
-    char buf[2048] = {};
-    DWORD len = GetEnvironmentVariableA("SLUDGE_PAD_SCRIPT", buf, sizeof(buf));
-    if (!len || len >= sizeof(buf))
+    DWORD need = GetEnvironmentVariableA("SLUDGE_PAD_SCRIPT", nullptr, 0);
+    if (!need)
         return;
-    const char* p = buf;
-    while (*p && g_script_count < PAD_SCRIPT_MAX) {
-        while (*p == ' ' || *p == ',')
-            p++;
-        if (!*p)
-            break;
-        char* end1 = nullptr;
-        u64 start_ms = strtoull(p, &end1, 10);
-        if (!end1 || *end1 != ':')
-            break;
-        const char* btn_start = end1 + 1;
-        const char* colon2 = strchr(btn_start, ':');
-        if (!colon2)
-            break;
-        char btn[16] = {};
-        usize blen = (usize)(colon2 - btn_start);
-        if (blen >= sizeof(btn))
-            blen = sizeof(btn) - 1;
-        memcpy(btn, btn_start, blen);
-        btn[blen] = 0;
-        char* end2 = nullptr;
-        u64 hold_ms = strtoull(colon2 + 1, &end2, 10);
-        PadScriptEvent ev = {};
-        ev.start_ms = start_ms;
-        ev.hold_ms = hold_ms ? hold_ms : 200;
-        if (parse_button_token(btn, &ev))
-            g_script_events[g_script_count++] = ev;
-        p = end2 ? end2 : colon2 + 1;
-        while (*p && *p != ',')
-            p++;
+    char* raw = (char*)malloc((usize)need);
+    if (!raw) {
+        LOG_W("input", "pad script allocation failed (%lu bytes)", (unsigned long)need);
+        return;
     }
-    if (g_script_count)
-        LOG_I("input", "pad script loaded: %u scripted button events", g_script_count);
+    DWORD len = GetEnvironmentVariableA("SLUDGE_PAD_SCRIPT", raw, need);
+    if (!len || len >= need) {
+        LOG_W("input", "pad script changed while reading; skipped");
+        free(raw);
+        return;
+    }
+    PadScriptParseStats stats = parse_pad_script_source(raw, len, &g_pad_script);
+    if (stats.file_status == PAD_SCRIPT_FILE_OPEN_FAILED)
+        LOG_W("input", "pad script file could not be opened: %s", raw + 1);
+    else if (stats.file_status == PAD_SCRIPT_FILE_READ_FAILED)
+        LOG_W("input", "pad script file read failed: %s", raw + 1);
+    else if (stats.file_status == PAD_SCRIPT_FILE_TOO_LARGE)
+        LOG_W("input", "pad script file exceeds %u KiB: %s", (unsigned)(PAD_SCRIPT_FILE_MAX_BYTES >> 10),
+              raw + 1);
+    else if (stats.file_status == PAD_SCRIPT_FILE_ALLOC_FAILED)
+        LOG_W("input", "pad script file allocation failed: %s", raw + 1);
+    else if (stats.file_empty)
+        LOG_W("input", "pad script file empty: %s", raw + 1);
+    free(raw);
+    if (stats.rejected)
+        LOG_W("input", "pad script: %u malformed token(s) skipped (first at offset %llu)", stats.rejected,
+              (unsigned long long)stats.first_rejected_offset);
+    if (stats.capped)
+        LOG_W("input", "pad script truncated at %u events (max %u)", g_pad_script.count,
+              PAD_SCRIPT_MAX_EVENTS);
+    if (stats.alloc_failed)
+        LOG_W("input", "pad script: allocation failed; truncated at %u events", g_pad_script.count);
+    if (g_pad_script.count)
+        LOG_I("input", "pad script loaded: %u scripted button events", g_pad_script.count);
 }
 
 static bool key_down(int vk) {
@@ -463,11 +381,13 @@ static GiGamepadState sample_live_gamepad_state() {
             s.right_trigger = 1.0f;
     }
 
-    if (g_script_count) {
+    if (g_pad_script.count) {
         u64 elapsed = GetTickCount64() - g_start_tick_ms;
-        for (u32 i = 0; i < g_script_count; i++) {
-            PadScriptEvent& ev = g_script_events[i];
-            if (elapsed >= ev.start_ms && elapsed < ev.start_ms + ev.hold_ms) {
+        for (u32 i = 0; i < g_pad_script.count; i++) {
+            PadScriptEvent& ev = g_pad_script.events[i];
+            if (ev.start_ms > elapsed)
+                break;
+            if (pad_script_event_active(ev, elapsed)) {
                 s.buttons |= ev.button_mask;
                 if (ev.left_trigger)
                     s.left_trigger = 1.0f;

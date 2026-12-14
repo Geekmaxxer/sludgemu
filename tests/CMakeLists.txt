@@ -36,6 +36,7 @@ add_executable(sludgemu_tests
     indirect_check_test.cpp
     view_records_test.cpp
     placed_targets_test.cpp
+    pad_script_test.cpp
     sync_span_index_test.cpp
     depth_twins_test.cpp
     srgb_uav_test.cpp
@@ -84,6 +85,7 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/console_object.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/root_deserializer.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/pixel_link.cpp
+    ${PROJECT_SOURCE_DIR}/src/hle/input/pad_script.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/audio/xapu.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/audio/xdsp.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/audio/xma.cpp

@@ -97,6 +97,7 @@ DLSS needs NVIDIA's signed Streamline runtime next to `sludgemu.exe`; the build 
 - `SLUDGE_RENDERDOC_FRAME=<n>[,<n>...]` — Capture specific frames under RenderDoc or PIX (`F12` captures the next frame; PIX writes `sludgemu_frame<n>.wpix` next to `sludgemu.exe`)
 - `SLUDGE_TRACE_TEXTURES=<W>x<H>` / `SLUDGE_TRACE_TEXTURES_DUMP=<dir>` — Trace/dump textures of a given size
 - `SLUDGE_TRACE_SKIP=N` / `SLUDGE_TRACE_DUMP=BYTES` — Modifiers for `--trace-exec`
+- `SLUDGE_PAD_SCRIPT=<script>|@<path>` — Replay scripted virtual-gamepad input for deterministic testing (inline text, or a file when prefixed with `@`). Tokens are `<start_ms>:<BUTTON>:<hold_ms>` separated by commas and/or whitespace, with `#` comments to end of line; an empty/`0` hold means 200 ms. Buttons: `A B X Y MENU START VIEW BACK UP DOWN LEFT RIGHT LB RB LS RS LT RT LS_UP LS_DOWN LS_LEFT LS_RIGHT RS_UP RS_DOWN RS_LEFT RS_RIGHT`. Limits: 4096 events, 256 KiB file
 
 </details>
 
