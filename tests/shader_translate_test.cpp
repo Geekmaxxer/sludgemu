@@ -2068,7 +2068,8 @@ static void put_words(Asm& a, const u32* w, u32 count) {
 }
 
 // v_readlane_b32 in a wave64 pixel shader (no exact lanes): a low lane is the desktop lane; an upper one
-// only a reduction's result (shader_graphics_test draws one), a lane chosen at run time neither.
+// only a reduction's result (shader_graphics_test draws one), a lane chosen at run time neither, unless it
+// was found in a mask: then it is read by a reduction (see ti_read_uniform_lane).
 static void test_wave64_lane_reads() {
     ShaderInfo info = pixel_info();
     {
@@ -2094,6 +2095,20 @@ static void test_wave64_lane_reads() {
         a.end();
         CHECK(!translate(a, info));
         CHECK(error_has("v_readlane_b32 of a lane chosen at run time in a wave64 program at 0x0"));
+    }
+    {
+        static const u32 k_program[] = {
+            0x7d8a0480,             // v_cmp_ne_u32 vcc, 0, v2
+            0xbe84146a,             // s_ff1_i32_b64 s4, vcc
+            0xd7600004, 0x00000902, // v_readlane_b32 s4, v2, s4
+            0x7e060204,             // v_mov_b32 v3, s4
+            0xbf810000,             // s_endpgm
+        };
+        Asm a = {};
+        put_words(a, k_program, ARRAY_COUNT(k_program));
+        CHECK(translate(a, info));
+        CHECK(hlsl_has("WaveActiveBitOr(WaveGetLaneIndex() == (s4 & (WaveGetLaneCount() - 1u)) ? v2 : 0u)"));
+        CHECK(!hlsl_has("WaveReadLaneAt"));
     }
 }
 

@@ -1375,14 +1375,16 @@ static u32 compile_priority(void* context, u64* rank) {
     return w->urgent || w->variant->wanted ? COMPILE_WANTED : COMPILE_AHEAD;
 }
 
-static bool is_small_urgent_graphics(const ConsolePipelineState* pso, bool urgent) {
-    if (pso->compute || !urgent)
-        return false;
-    u64 dxil_bytes = 0;
+static u64 programs_dxil_bytes(const ConsolePipelineState* pso) {
+    u64 bytes = 0;
     for (u32 i = 0; i < 2; i++)
         if (pso->programs[i])
-            dxil_bytes += pso->programs[i]->binary.dxil_size;
-    return dxil_bytes <= 64u * 1024u;
+            bytes += pso->programs[i]->binary.dxil_size;
+    return bytes;
+}
+
+static bool is_small_urgent_graphics(const ConsolePipelineState* pso, bool urgent) {
+    return !pso->compute && urgent && programs_dxil_bytes(pso) <= 64u * 1024u;
 }
 
 static volatile long g_store_slow_streak = 0;
@@ -1519,6 +1521,7 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
                                             bool urgent) {
     CompileWant want = {v, urgent};
     u64 key = store_key(pso, v->outputs, serialized);
+    u64 reserve = pipeline_compile_reserve(pso->compute, programs_dxil_bytes(pso));
     for (u32 attempt = 0;; attempt++) {
         // A pipeline the store keeps is made from its blob in milliseconds, without the compiler's memory:
         // it doesn't queue behind compiles for admission. Small actively-drawn graphics pipelines (e.g.
@@ -1533,7 +1536,7 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
         if (admitted) {
             u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
             ProfActivityGuard act("PipelineAdmission", key);
-            pipeline_compile_begin(compile_priority, &want);
+            pipeline_compile_begin(reserve, compile_priority, &want);
             if (t0)
                 prof_record(PROF_PSO_ADMISSION, prof_qpc_to_us(prof_now_qpc() - t0), key, "wait",
                             "PipelineAdmission");
@@ -1571,7 +1574,7 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
                                iso_status == WARM_LOST || iso_status == WARM_FAILED ||
                                iso_status == WARM_BAD_SIGNATURE)) {
                 if (admitted)
-                    pipeline_compile_end();
+                    pipeline_compile_end(reserve);
                 LOG_W("d3d12",
                       "isolated compile of compute pipeline %016llx (program %016llx, %u KiB DXIL) %s after "
                       "%u ms; marking bad for this driver",
@@ -1589,7 +1592,7 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
                 return nullptr;
             } else if (ran && iso_status == WARM_LATER) {
                 if (admitted)
-                    pipeline_compile_end();
+                    pipeline_compile_end(reserve);
                 LOG_W("d3d12",
                       "isolated compile of compute pipeline %016llx (program %016llx, %u KiB DXIL) %s; "
                       "skipping for now",
@@ -1598,7 +1601,7 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
                 return nullptr;
             } else if (pso->programs[0]->binary.dxil_size >= ISOLATED_COMPUTE_HARD_MAX) {
                 if (admitted)
-                    pipeline_compile_end();
+                    pipeline_compile_end(reserve);
                 LOG_W("d3d12",
                       "refusing in-process compile of %u KiB compute pipeline %016llx (program %016llx): "
                       "isolated helper %s",
@@ -1670,7 +1673,7 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
         else if (desktop && serialized)
             note_graphics_pipeline(pso, v->outputs, serialized, driver_ms);
         if (admitted)
-            pipeline_compile_end();
+            pipeline_compile_end(reserve);
         if (desktop || hr != E_OUTOFMEMORY || FAILED(g_device->GetDeviceRemovedReason()))
             return desktop;
         bool final = attempt == PIPELINE_COMPILE_OOM_RETRIES;
@@ -1779,6 +1782,19 @@ static void run_cold_job_claimed(ColdCompileJob* job) {
     free(job);
 }
 
+// Runs the job unless another one for its variant took it on already (see console_pipeline_front).
+static void run_cold_job(void* context) {
+    ColdCompileJob* job = (ColdCompileJob*)context;
+    if (!InterlockedExchange(&job->variant->build_claimed, 1)) {
+        run_cold_job_claimed(job);
+        return;
+    }
+    if (job->count_ahead)
+        compute_ahead_done(job->pso);
+    console_release(job->pso);
+    free(job);
+}
+
 static void thread_opt_out_eco_qos() {
     THREAD_POWER_THROTTLING_STATE throttle = {THREAD_POWER_THROTTLING_CURRENT_VERSION,
                                               THREAD_POWER_THROTTLING_EXECUTION_SPEED, 0};
@@ -1829,14 +1845,7 @@ static DWORD WINAPI cold_worker_main(void*) {
         if (more)
             WakeConditionVariable(&g_cold.ready);
 
-        if (!InterlockedExchange(&job->variant->build_claimed, 1)) {
-            run_cold_job_claimed(job);
-        } else {
-            if (job->count_ahead)
-                compute_ahead_done(job->pso);
-            console_release(job->pso);
-            free(job);
-        }
+        run_cold_job(job);
 
         if (is_ahead) {
             AcquireSRWLockExclusive(&g_cold.lock);
@@ -1853,8 +1862,13 @@ static DWORD WINAPI cold_worker_main(void*) {
 static void cold_compile_init() {
     if (g_cold.started)
         return;
-    u32 threads = 4;
-    g_cold.max_ahead = 2;
+    // As many as the shader workers, for the same reasons (gpu/shader_schedule.cpp), all but two of them
+    // for background builds too: a title creates hundreds of pipelines while it loads, and what isn't made
+    // by the time it draws with them stalls it. Memory limits how many compile at once (admission).
+    u32 threads = shader_programs_schedule().workers;
+    if (threads < 4)
+        threads = 4;
+    g_cold.max_ahead = threads - 2;
     u32 made = 0;
     for (u32 i = 0; i < threads; i++) {
         DWORD tid = 0;
@@ -1876,8 +1890,10 @@ static void cold_compile_init() {
 }
 
 // Moves a queued cold compile to the held lane (if a queue holds dispatches back for it) or urgent lane
-// (if a draw waits for it) so blocking compute pipelines never sit behind non-blocking draws.
-static void cold_compile_promote(const PipelineVariant* v) {
+// (if a draw waits for it) so blocking compute pipelines never sit behind non-blocking draws. Small graphics
+// pipelines go to the shader workers instead, as when a draw is the first to ask for them (build_variant):
+// behind the urgent lane's large compiles, which wait for memory, they took minutes to start.
+static void cold_compile_promote(const ConsolePipelineState* pso, const PipelineVariant* v) {
     if (!g_cold.started || !v)
         return;
     bool promoted = false;
@@ -1896,8 +1912,10 @@ static void cold_compile_promote(const PipelineVariant* v) {
         ColdCompileJob* cur = cold_unlink_variant(&g_cold.ahead_head, &g_cold.ahead_tail, v);
         if (cur) {
             cur->urgent = true;
-            cold_push(&g_cold.urgent_head, &g_cold.urgent_tail, cur);
-            promoted = true;
+            if (!is_small_urgent_graphics(pso, true) || !gpu_job_queue(run_cold_job, cur)) {
+                cold_push(&g_cold.urgent_head, &g_cold.urgent_tail, cur);
+                promoted = true;
+            }
         }
     }
     ReleaseSRWLockExclusive(&g_cold.lock);
@@ -1948,6 +1966,7 @@ static void build_variant(ConsolePipelineState* pso, PipelineVariant* v, bool ur
             compute_ahead_done(pso);
         return;
     }
+    urgent = urgent || v->wanted; // a draw may have asked for it since it was queued to be built ahead
     bool fast = (key && store_loads_fast() && (!pso->mesh || graphics_pipeline_mesh_cached()) &&
                  pipeline_store_has(key)) ||
                 is_small_urgent_graphics(pso, urgent);
@@ -1959,7 +1978,7 @@ static void build_variant(ConsolePipelineState* pso, PipelineVariant* v, bool ur
             cjob->variant = v;
             cjob->signature = signature;
             cjob->serialized = serialized;
-            cjob->urgent = urgent || v->wanted || v->held || v->front;
+            cjob->urgent = urgent || v->held || v->front;
             cjob->remember = remember;
             cjob->count_ahead = count_ahead;
             // Release the claim while queued so console_pipeline_front can claim and run it on a thread
@@ -2016,7 +2035,8 @@ static void variant_job(void* context) {
 // urgent lane behind the longest compiles, with every worker busy compiling or waiting for memory to start
 // a compile, for longer than that. So the variant at a queue's front gets a compile of its own on a thread
 // pool thread, unless a job took it on already, and goes before every other compile (rank 0 in
-// gpu/pipeline_admission.h).
+// gpu/pipeline_admission.h). So does a screen pass's, which a recording thread stands still for
+// (wait_screen_pass).
 
 static void CALLBACK front_build(PTP_CALLBACK_INSTANCE, void* context) {
     VariantJob* job = (VariantJob*)context;
@@ -2244,6 +2264,7 @@ static PipelineVariant* wait_screen_pass(ConsolePipelineState* pso, const Pipeli
         v = request_variant(pso, key);
     if (!v)
         return nullptr;
+    console_pipeline_front(pso, v);
     bool made = wait_variant(v, deadline) && v->state == VARIANT_READY;
     LOG_I("d3d12", "a screen pass draw waited %llu ms past the budget for pipeline %p (programs %016llx %016llx): %s",
           (unsigned long long)((shader_wait_now_us() - start) / 1000), (void*)pso,
@@ -2282,7 +2303,7 @@ static ID3D12PipelineState* wait_for_pipeline(ConsolePipelineState* pso, const P
             }
             // One built ahead may be waiting for memory behind those something waits for.
             v->wanted = true;
-            cold_compile_promote(v);
+            cold_compile_promote(pso, v);
             if (v->wait_ran_out && !pso->compute) {
                 r = SHADER_WAIT_LATE;
             } else {
@@ -2412,7 +2433,7 @@ PipelineAvailability console_pipeline_request(ConsolePipelineState* pso, Pipelin
             note_compute_pipeline_now(pso, BOOK_DISPATCHED);
         v->wanted = true;
         hold_variant(v);
-        cold_compile_promote(v);
+        cold_compile_promote(pso, v);
         if (v->state == VARIANT_BUILDING)
             return PIPELINE_BUILDING;
     }
@@ -2940,8 +2961,8 @@ static void pipeline_created(ConsolePipelineState* pso) {
     // compile. A dispatch asking for one requests it (request_variant), and one a queue holds back for
     // gets a compile of its own (console_pipeline_front). Not those the book knows no dispatch of: titles
     // create far more compute pipelines than they use (well over half never run), and each desktop
-    // pipeline holds the driver's compiled code in memory (most of a MiB). Such a pipeline is in the
-    // pipeline store already, so making it at its first dispatch is a quick load, not a compile.
+    // pipeline holds the driver's compiled code in memory (most of a MiB). The warm-up puts such a pipeline
+    // in the pipeline store, so making it at its first dispatch is a quick load, not a compile.
     if (!found.count && pso->compute && !pipeline_book_never_dispatched(pso->identity)) {
         found.outputs[0] = variant_key(pso, nullptr);
         found.count = 1;

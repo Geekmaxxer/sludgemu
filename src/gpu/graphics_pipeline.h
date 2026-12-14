@@ -76,7 +76,8 @@ struct PipelineVariant {
     u64 hold_rank; // when the hold began (a running count from 1, set after `held`): older holds go first
     // A job took on building it (the first of those queued for it; see variant_job).
     volatile long build_claimed;
-    // A deferred dispatch at the front of a queue waits for it (console_pipeline_front).
+    // A deferred dispatch at the front of a queue, or a screen pass's draw, waits for it
+    // (console_pipeline_front).
     volatile long front;
     // Counted once in shader_urgent_pso_begin() while compiling for a held/front queue stall.
     volatile long stall_counted;

@@ -17,9 +17,9 @@
 // title (their DXIL stays in memory for the run, as the title's own programs' does). Entries whose
 // program is in neither are skipped (the title translates it when it creates it), as are those whose
 // program isn't built after three minutes without any finishing (it goes on building for the title).
-// Compute pipelines dispatched before come first, then the longest the driver took over; graphics
-// pipelines get the time left (their programs too: translating compute programs is never cut short,
-// graphics ones are), the rest waiting for the next run. A helper that fails,
+// Compute pipelines dispatched before come first and are never cut short, nor is translating their programs.
+// Graphics pipelines, then the compute pipelines no run has dispatched, get three minutes from there on
+// (their programs too), the rest waiting for the next run. A helper that fails,
 // crashes or hangs (silent for three minutes) on a pipeline puts it on the bad list: never tried again
 // for this driver. Nothing here stops the title from starting: failures are logged and the title starts.
 //
