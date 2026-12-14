@@ -60,32 +60,15 @@ void gpu_list_pool_submitted(GpuListPool* pool, u32 entry, u64 number) {
 }
 
 void gpu_list_pool_discard(GpuListPool* pool, u32 entry) {
-    ReuseOrder* r = &pool->order;
-    if (entry >= r->count)
+    if (entry >= pool->order.count)
         return;
+    // No order surgery and no allocation: the entry is taken and unsubmitted, so reuse_take hands
+    // it out again (its last submission finished, or it never had one) and begin, seeing a null
+    // list, creates a fresh allocator and list for it. Zeroing it is what keeps the retired
+    // pointers from being reused or retired a second time by gpu_list_pool_release.
     gpu_retire(pool->entries[entry].list);
     gpu_retire(pool->entries[entry].allocator);
-    u32 n = r->count;
-    u32* survivors = (u32*)malloc((usize)(n ? n : 1) * sizeof(u32));
-    if (!survivors)
-        return; // entry stays: its Reset will fail (and log) in begin, as it always has
-    u32 kept = 0;
-    for (u32 k = 0; k != n; k++) {
-        u32 id = r->order[(r->oldest + k) % n];
-        if (id == entry)
-            continue;
-        survivors[kept++] = id > entry ? id - 1 : id;
-    }
-    memcpy(r->order, survivors, (usize)kept * sizeof(u32));
-    free(survivors);
-    r->oldest = 0;
-    r->count = kept;
-    if (entry + 1 != n) {
-        memmove(r->submissions + entry, r->submissions + entry + 1, (usize)(n - entry - 1) * sizeof(u64));
-        memmove(pool->entries + entry, pool->entries + entry + 1,
-                (usize)(n - entry - 1) * sizeof(GpuPooledList));
-    }
-    memset(&pool->entries[kept], 0, sizeof(GpuPooledList));
+    memset(&pool->entries[entry], 0, sizeof(GpuPooledList));
 }
 
 void gpu_list_pool_release(GpuListPool* pool) {
