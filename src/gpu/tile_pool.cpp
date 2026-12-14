@@ -330,8 +330,9 @@ bool gpu_tiles_alloc_compact(u32 count, u32* tiles) {
     if (!count || count > GPU_TILE_HEAP_TILES)
         return false;
     AcquireSRWLockExclusive(&g_pool.lock);
-    seal_locked();
-    reclaim_locked();
+    // No seal/reclaim here: compaction calls this per tile group in paced batches, and the periodic
+    // gpu_tiles_update_compaction plus the batch-end gpu_tiles_reclaim already seal freed tiles.
+    // Scanning every heap per group would dominate the batch.
     u32 slot = MAX_TILE_HEAPS;
     for (u32 i = MAX_TILE_HEAPS; i-- > 0;) {
         const TileHeap& c = g_pool.heaps[i];

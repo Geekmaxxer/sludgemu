@@ -3200,6 +3200,9 @@ static u64 compact_draining_tiles_locked() {
         HRESULT hr = gpu_device()->CreateReservedResource2(&desc, D3D12_BARRIER_LAYOUT_COMMON, nullptr,
                                                            nullptr, 0, nullptr, IID_PPV_ARGS(&tmp));
         if (FAILED(hr) || !tmp) {
+            if (!gpu_device_lost(hr))
+                LOG_E("d3d12", "texture compaction: cannot create a clone texture (0x%08lx); batch skipped",
+                      (unsigned long)hr);
             gpu_tiles_free(new_tiles_n - first_tile, &g_sync.compact_new_tiles[first_tile]);
             moved_n = first_group;
             new_tiles_n = first_tile;
@@ -3268,10 +3271,15 @@ static u64 compact_draining_tiles_locked() {
         gpu_tiles_reclaim();
         return 0;
     }
-    if (FAILED(compact_list->Close())) {
+    HRESULT close_hr = compact_list->Close();
+    if (FAILED(close_hr)) {
+        if (!gpu_device_lost(close_hr))
+            LOG_E("d3d12", "texture compaction: cannot close the copy list (0x%08lx); batch aborted",
+                  (unsigned long)close_hr);
+        // The list will not Reset again: discard its pool entry (retiring list and allocator) so
+        // the next batch begins a fresh list instead of retrying this one in gpu_list_pool_begin.
+        gpu_list_pool_discard(&g_sync.compact_lists, compact_entry);
         // The clones' tiles are mapped: counted-unmap them before freeing (compact_abort_pending).
-        // The list itself is never submitted; the pool takes the entry again (and recreates it if
-        // its Reset fails, see gpu_list_pool_begin), so a failed Close poisons nothing.
         compact_abort_pending();
         return 0;
     }

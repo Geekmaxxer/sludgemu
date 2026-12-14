@@ -31,30 +31,20 @@ ID3D12GraphicsCommandList8* gpu_list_pool_begin(GpuListPool* pool, u64 completed
         LOG_W("gpu", "%s: %u lists in flight; the queue is far behind", pool->name, pool->order.count);
 
     GpuPooledList& l = pool->entries[e];
-    HRESULT hr = S_OK;
-    if (l.list) {
-        hr = l.allocator->Reset(); // the GPU finished its last submission (reuse_take)
-        if (SUCCEEDED(hr))
-            hr = l.list->Reset(l.allocator, nullptr);
-        if (SUCCEEDED(hr))
-            gpu_dred_reset_list(l.list);
-        if (FAILED(hr)) {
-            // A list whose Close failed (or that otherwise no longer resets) would poison this entry:
-            // reuse_take hands it out first every time. Retire it (its last submission is done, so the
-            // allocator is free) and make a fresh pair below instead.
-            gpu_retire(l.list);
-            gpu_retire(l.allocator);
-            l.list = nullptr;
-            l.allocator = nullptr;
-        }
-    }
-    if (!l.list) { // new, its creation failed before, or its reset just failed
+    HRESULT hr;
+    if (!l.list) { // new, or its creation failed before
         ID3D12Device13* device = gpu_device();
         hr = l.allocator ? S_OK : device->CreateCommandAllocator(pool->type, IID_PPV_ARGS(&l.allocator));
         if (SUCCEEDED(hr))
             hr = device->CreateCommandList(0, pool->type, l.allocator, nullptr, IID_PPV_ARGS(&l.list));
         if (SUCCEEDED(hr))
             gpu_set_name(l.list, "%s %u", pool->name, e);
+    } else {
+        hr = l.allocator->Reset(); // the GPU finished its last submission (reuse_take)
+        if (SUCCEEDED(hr))
+            hr = l.list->Reset(l.allocator, nullptr);
+        if (SUCCEEDED(hr))
+            gpu_dred_reset_list(l.list);
     }
     if (FAILED(hr)) {
         if (!gpu_device_lost(hr))
@@ -67,6 +57,35 @@ ID3D12GraphicsCommandList8* gpu_list_pool_begin(GpuListPool* pool, u64 completed
 
 void gpu_list_pool_submitted(GpuListPool* pool, u32 entry, u64 number) {
     reuse_submitted(&pool->order, entry, number);
+}
+
+void gpu_list_pool_discard(GpuListPool* pool, u32 entry) {
+    ReuseOrder* r = &pool->order;
+    if (entry >= r->count)
+        return;
+    gpu_retire(pool->entries[entry].list);
+    gpu_retire(pool->entries[entry].allocator);
+    u32 n = r->count;
+    u32* survivors = (u32*)malloc((usize)(n ? n : 1) * sizeof(u32));
+    if (!survivors)
+        return; // entry stays: its Reset will fail (and log) in begin, as it always has
+    u32 kept = 0;
+    for (u32 k = 0; k != n; k++) {
+        u32 id = r->order[(r->oldest + k) % n];
+        if (id == entry)
+            continue;
+        survivors[kept++] = id > entry ? id - 1 : id;
+    }
+    memcpy(r->order, survivors, (usize)kept * sizeof(u32));
+    free(survivors);
+    r->oldest = 0;
+    r->count = kept;
+    if (entry + 1 != n) {
+        memmove(r->submissions + entry, r->submissions + entry + 1, (usize)(n - entry - 1) * sizeof(u64));
+        memmove(pool->entries + entry, pool->entries + entry + 1,
+                (usize)(n - entry - 1) * sizeof(GpuPooledList));
+    }
+    memset(&pool->entries[kept], 0, sizeof(GpuPooledList));
 }
 
 void gpu_list_pool_release(GpuListPool* pool) {
