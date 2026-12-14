@@ -116,9 +116,22 @@ void gpu_list_pool_discard(GpuListPool* pool, u32 entry) {
     // it out again (its last submission finished, or it never had one) and begin, seeing a null
     // list, creates a fresh allocator and list for it. Zeroing it is what keeps the retired
     // pointers from being reused or retired a second time by gpu_list_pool_release.
-    gpu_retire(pool->entries[entry].list);
-    gpu_retire(pool->entries[entry].allocator);
+    //
+    // Released completed-style, not through gpu_retire: a taken entry's last submission was proven
+    // finished on the pool's queue at begin (reuse_take) or never existed, and it was never
+    // submitted since, so no GPU work references the pair. gpu_retire's out-of-memory path waits
+    // for the GPU to go idle -- including numbers merely reserved, whose execute may be queued
+    // behind this very caller -- while discard runs under the caller's locks (texture uploads,
+    // compaction), which that wait can deadlock against. gpu_release_completed queues them for
+    // the async release thread with no retire ring and no GPU waits, as trim_idle does.
+    IUnknown* objs[2];
+    u32 n = 0;
+    if (pool->entries[entry].list)
+        objs[n++] = pool->entries[entry].list;
+    if (pool->entries[entry].allocator)
+        objs[n++] = pool->entries[entry].allocator;
     memset(&pool->entries[entry], 0, sizeof(GpuPooledList));
+    gpu_release_completed(objs, n);
 }
 
 void gpu_list_pool_release(GpuListPool* pool) {

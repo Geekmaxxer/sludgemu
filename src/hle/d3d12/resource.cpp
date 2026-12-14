@@ -72,7 +72,7 @@ bool console_translate_coherent(u64 address, u64 size, u64* desktop_address) {
 // --- desktop backing ---------------------------------------------------------------------------------
 
 // A texture couldn't be created for lack of memory: the next console_memory_check reports it.
-static volatile bool g_texture_out_of_memory;
+static volatile LONG g_texture_out_of_memory; // claimed with InterlockedExchange in console_memory_check
 
 // Console resource flags that desktop D3D12 knows; the rest describe console hardware (compression,
 // tiling preferences) or are implied on desktop.
@@ -607,7 +607,7 @@ static ID3D12Resource* create_texture(ConsoleResource* r, bool allow_whole) {
               r->desc.MipLevels, r->desc.Format, r->desc.Flags, (unsigned long)hr);
         static volatile long reported = 0;
         if (hr == E_OUTOFMEMORY && log_once_flag(&reported))
-            g_texture_out_of_memory = true; // reported by the next check (locks are held here)
+            InterlockedExchange(&g_texture_out_of_memory, 1); // reported by the next check (locks are held here)
         return nullptr;
     }
     note_created(r, made, casts);
@@ -1813,14 +1813,22 @@ void console_memory_check() {
     mem_audit_report_if_due(false);
     u64 tiles = 0, tile_heaps = 0;
     gpu_tile_usage(&tiles, &tile_heaps);
-    AcquireSRWLockExclusive(&g_textures.lock);
-    u64 total = g_textures.bytes + tiles;
-    bool report = total >= g_textures.next_report;
-    if (report)
-        g_textures.next_report = ALIGN_DOWN(total, TEXTURE_REPORT_STEP) + TEXTURE_REPORT_STEP;
-    ReleaseSRWLockExclusive(&g_textures.lock);
-    if (g_texture_out_of_memory) {
-        g_texture_out_of_memory = false;
+    AcquireSRWLockShared(&g_textures.lock);
+    bool high = g_textures.bytes + tiles >= g_textures.next_report;
+    ReleaseSRWLockShared(&g_textures.lock);
+    bool report = false;
+    if (high) {
+        gpu_tile_usage(&tiles, &tile_heaps); // fresher sample for the exclusive recheck below
+        AcquireSRWLockExclusive(&g_textures.lock);
+        u64 total = g_textures.bytes + tiles;
+        report = total >= g_textures.next_report;
+        if (report)
+            g_textures.next_report = ALIGN_DOWN(total, TEXTURE_REPORT_STEP) + TEXTURE_REPORT_STEP;
+        ReleaseSRWLockExclusive(&g_textures.lock);
+    }
+    // One atomic claim: concurrent checks (the tile-queue path now runs unlocked) neither report
+    // the same failure twice nor clear a failure set between their read and write.
+    if (InterlockedExchange(&g_texture_out_of_memory, 0)) {
         console_memory_report("out of memory");
     } else if (report) {
         console_memory_report("new high");

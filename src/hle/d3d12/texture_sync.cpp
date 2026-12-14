@@ -44,6 +44,12 @@ struct SyncEntry {
     u64 dirty_strips;     // bitmask of dirty strips (~0ull = full texture)
     u64 dirty_subs;       // bitmask of dirty subresources for loaded non-linear textures (~0ull = all)
     SyncEntry* pool_next; // freelist link when pooled
+    bool live;            // false while on the freelist: pooled storage outlives its texture, so
+                          // holders of an entry pointer check this before touching it (see
+                          // TextureUploadRollback in texture_sync.h)
+    u64 lifetime;         // allocation epoch from g_sync.entry_lifetime_gen: pooled storage and
+                          // the resource pointer can both recycle to the same addresses, so a
+                          // delayed rollback must match this, not just live + resource
     u32 no_direct_map_epoch; // g_sync.map_epoch when plan_copy_from_title_memory failed with df=7/8
     u32 no_direct_win_gen;   // gpu_window_generation() at that failure (required for df=8 closed chunk)
     u32 tiles_view_first_mip; // cached view_first_mip at last clean update_tiles()
@@ -309,6 +315,7 @@ static struct {
     u32 pool_chunk_cap;
     u32 pool_next_in_chunk;
     SyncEntry* free_entry_head;
+    u64 entry_lifetime_gen; // bumped per entry allocation (under lock), never reused
     ConsoleResource** dirty_list; // dirty entries in mark order (under lock); count matches dirty
     u32 dirty_list_count;
     u32 dirty_list_capacity;
@@ -529,6 +536,7 @@ static SyncEntry* alloc_sync_entry_locked() {
 static void free_sync_entry_locked(SyncEntry* e) {
     if (!e)
         return;
+    e->live = false;
     e->pool_next = g_sync.free_entry_head;
     g_sync.free_entry_head = e;
 }
@@ -1010,6 +1018,8 @@ static bool drain_inboxes_locked(u64* refused_base_out = nullptr, u64* refused_s
         e->tiles_view_first_mip = 0xFFFFFFFFu;
         e->tiled_idx = 0xFFFFFFFFu;
         e->tiles_dirty = true;
+        e->live = true;
+        e->lifetime = ++g_sync.entry_lifetime_gen;
         if (!sync_span_index_insert(&g_sync.span_index, item.start, item.end, e)) {
             free_sync_entry_locked(e);
             LOG_E("d3d12", "out of memory tracking textures; texture at 0x%llx won't get its contents",
@@ -1537,14 +1547,28 @@ void texture_sync_note_release() {
         InterlockedIncrement64(&g_upload_release_gen);
 }
 
-// Whether live tile compaction has work a submit should run soon, read lock-free (the fast paths in
-// texture_sync_pending and texture_sync_submit): a pending batch always, draining heaps once the pace
-// elapsed, otherwise the periodic check that marks sparse heaps draining in the first place. Without
-// this in texture_sync_pending, an idle title (nothing dirty) never reaches compaction at all, and a
+// Whether a compaction batch is selected and awaiting execution, and whether its retire point is
+// reached. Sync lock held (shared or exclusive) for the ready check: compact_point is written under
+// the exclusive lock before the batch is published active, so reading it under any lock is stable.
+// The one readiness definition, shared by the pending polls and by
+// compact_draining_tiles_locked.
+static bool compaction_active_lockfree() {
+    return InterlockedCompareExchange(&g_sync.compact_pending_active, 0, 0) != 0;
+}
+
+static bool compaction_ready_locked() {
+    return compaction_active_lockfree() && gpu_retire_point_reached(g_sync.compact_point);
+}
+
+// Whether live tile compaction has new selection work a submit should run soon, read lock-free (the
+// fast paths in texture_sync_pending and texture_sync_submit): a selected batch is excluded here
+// and checked by readiness instead, draining heaps once the pace elapsed, otherwise the periodic
+// check that marks sparse heaps draining in the first place. Without readiness in
+// texture_sync_pending, an idle title (nothing dirty) never reaches compaction at all, and a
 // caller that drained uploads (done_gen) could report everything done while compaction never ran.
-static bool compaction_pending() {
-    if (InterlockedCompareExchange(&g_sync.compact_pending_active, 0, 0))
-        return true;
+static bool compaction_pending_lockfree() {
+    if (compaction_active_lockfree())
+        return false; // checked under lock against compact_point
     if (gpu_tile_pool_has_draining()) {
         u64 now_ms = GetTickCount64();
         return (LONG64)(now_ms - (u64)g_sync.compact_last_ms) >= (LONG64)COMPACT_PACE_MS;
@@ -1555,18 +1579,31 @@ static bool compaction_pending() {
     return (LONG64)(now_ms - (u64)g_sync.compact_check_ms) >= (LONG64)COMPACT_CHECK_MS;
 }
 
+static bool compaction_pending() {
+    if (compaction_active_lockfree()) {
+        AcquireSRWLockShared(&g_sync.lock);
+        bool ready = compaction_ready_locked();
+        ReleaseSRWLockShared(&g_sync.lock);
+        return ready;
+    }
+    return compaction_pending_lockfree();
+}
+
 bool texture_sync_pending() {
     mem_poll_device_writes();
     if (g_sync.removed_count != 0)
         return true;
     if (texture_sync_has_dirty())
         return true;
-    if (compaction_pending())
+    if (compaction_pending_lockfree())
         return true;
-    if (!g_sync.pending_count)
+    bool check_compact = compaction_active_lockfree();
+    bool check_unmaps = g_sync.pending_count != 0;
+    if (!check_compact && !check_unmaps)
         return false;
     AcquireSRWLockShared(&g_sync.lock);
-    bool due = unmaps_due();
+    bool due = (check_compact && compaction_ready_locked()) ||
+               (g_sync.pending_count && unmaps_due());
     ReleaseSRWLockShared(&g_sync.lock);
     return due;
 }
@@ -2927,11 +2964,69 @@ static void maybe_demote_strips_locked(SyncEntry& e, u64* entry_dirty_strips, De
         demoted[(*demoted_count)++] = {e.start, span, old_cnt, old_shift};
 }
 
-static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSources* sources, GpuRing* scratch,
+struct UploadListAcquire {
+    GpuListPool* pool;
+    u32 slot;
+    ID3D12GraphicsCommandList8* list;
+    u32 entry;
+    bool failed;
+};
+
+static ID3D12GraphicsCommandList8* upload_list_get(UploadListAcquire* acq) {
+    if (acq->list || acq->failed)
+        return acq->list;
+    if (!acq->pool) {
+        acq->failed = true;
+        return nullptr;
+    }
+    acq->list = gpu_list_pool_begin(acq->pool, gpu_queue_completed(acq->slot), &acq->entry);
+    if (!acq->list)
+        acq->failed = true;
+    return acq->list;
+}
+
+// Remembers one upload record_uploads cleared dirty for the list being recorded, with the masks
+// it cleared, so a failed Close (the commands never run) can mark it dirty again instead of
+// losing the upload. Bounded by the kept sources: every remembered upload kept its texture in
+// `sources` (plan_copy_from_title_memory / the load paths), and entries are per-resource.
+static void rollback_append(TextureUploadRollback* rollback, SyncEntry& e, u64 dirty_strips,
+                            u64 dirty_subs) {
+    if (!rollback)
+        return;
+    if (rollback->count >= TEXTURE_UPLOAD_SOURCES) {
+        LOG_E("d3d12", "texture uploads: rollback list full; an upload may be lost on Close failure");
+        return;
+    }
+    rollback->entries[rollback->count++] =
+        {&e, e.resource, e.lifetime, dirty_strips, dirty_subs, e.dirty_gen, e.loaded};
+}
+
+// Sync lock held.
+static void rollback_recorded_locked(const TextureUploadRollback* rollback) {
+    if (!rollback)
+        return;
+    for (u32 i = 0; i != rollback->count; i++) {
+        const TextureUploadRollback::Entry& rec = rollback->entries[i];
+        // Pooled storage, never the resource pointer itself (the resource may be gone by the
+        // time a caller's Close fails): live + lifetime + same resource are compare-only, and
+        // dirty_gen + still-clean prove no newer mark or successful upload intervened since
+        // the failed recording -- a later rollback from another queue must never overwrite
+        // that newer state (entries are only re-marked here while still exactly as recorded).
+        SyncEntry* e = rec.entry;
+        if (!e || !e->live || e->lifetime != rec.lifetime || e->resource != rec.resource ||
+            e->dirty_gen != rec.dirty_gen || e->dirty)
+            continue;
+        e->loaded = rec.was_loaded;
+        mark_entry_dirty_locked(*e, (TextureMarkReason)e->last_mark_reason, rec.dirty_strips,
+                                rec.dirty_subs);
+    }
+}
+
+static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources, GpuRing* scratch,
                            GpuRing* staging, bool dedicated_queue, PtDependency* dependency,
                            bool* hit_limit,
                            DemotedStrip* demoted_out = nullptr, u32* demoted_count = nullptr,
-                           u32 demoted_cap = 0);
+                           u32 demoted_cap = 0, TextureUploadRollback* rollback = nullptr);
 
 // --- lossless live GPU_TILE_TEXTURE compaction -------------------------------------------------------
 //
@@ -3113,8 +3208,8 @@ static u64 compact_execute_pending() {
 static u64 compact_draining_tiles_locked() {
     if (!g_sync.tile_queue || g_sync.tile_slot == GPU_NO_QUEUE)
         return 0;
-    if (InterlockedCompareExchange(&g_sync.compact_pending_active, 0, 0)) {
-        if (!gpu_retire_point_reached(g_sync.compact_point))
+    if (compaction_active_lockfree()) {
+        if (!compaction_ready_locked())
             return 0;
         if (!compact_validate_pending()) {
             compact_abort_pending();
@@ -3291,7 +3386,8 @@ static u64 compact_draining_tiles_locked() {
 }
 
 bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list,
-                         TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging) {
+                         TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging,
+                         TextureUploadRollback* rollback) {
     report_refused();
     mem_poll_device_writes(); // finished ones mark their textures
     if (!g_sync.removed_count && !g_sync.dirty && !g_sync.pending_count && !g_add_inbox.pending &&
@@ -3305,8 +3401,9 @@ bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list
     bool refused_cpu = drain_inboxes_locked(&ref_base, &ref_size);
     issue_unmaps(); // before the uploads, whose mappings may map such a group again
     unmap_removed();
-    bool recorded = g_sync.dirty && record_uploads(list, sources, scratch, staging, false, nullptr, nullptr,
-                                                   demoted, &demoted_n, ARRAY_COUNT(demoted));
+    UploadListAcquire acq = {nullptr, slot, list, 0, list == nullptr};
+    bool recorded = g_sync.dirty && record_uploads(&acq, sources, scratch, staging, false, nullptr, nullptr,
+                                                   demoted, &demoted_n, ARRAY_COUNT(demoted), rollback);
     submit_tile_changes();
     drop_unmaps();
     // Numbered before other threads go on: memory of a texture let go of meanwhile (texture_sync_remove
@@ -3326,7 +3423,15 @@ bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list
     return recorded;
 }
 
-bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D12GraphicsCommandList8* list,
+void texture_sync_rollback_uploads(const TextureUploadRollback* rollback) {
+    if (!rollback || !rollback->count)
+        return;
+    AcquireSRWLockExclusive(&g_sync.lock);
+    rollback_recorded_locked(rollback);
+    ReleaseSRWLockExclusive(&g_sync.lock);
+}
+
+bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuListPool* lists,
                          TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging,
                          bool* all_drained) {
     *number = 0;
@@ -3342,9 +3447,12 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D1
     bool compact_due = queue == g_sync.tile_queue && compaction_pending();
     if (!g_sync.removed_count && !g_sync.dirty && !g_sync.pending_count && !g_add_inbox.pending &&
         !g_mark_res_inbox.pending && !g_watch_inbox.pending && !g_strip_watch_inbox.pending && !compact_due) {
+        // Not drained while a compaction batch waits for its point: reporting drained would
+        // advance the caller's done_gen past this request. Readiness itself is never masked by
+        // done_gen (a fresh requester's number always exceeds it) and is re-polled on every
+        // submission through texture_sync_pending, then executed by the submit below.
         if (all_drained)
-            *all_drained = true;
-        list->Close(); // taken again by the pool's next begin
+            *all_drained = !compaction_active_lockfree();
         return false;
     }
     u64 ref_base = 0, ref_size = 0;
@@ -3359,15 +3467,32 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D1
     u64 ts3 = prof ? prof_now_qpc() : 0;
     PtDependency dependency = PtDependency::None;
     bool hit_limit = false;
+    UploadListAcquire acq = {lists, slot, nullptr, 0, lists == nullptr};
+    static TextureUploadRollback rollback; // filled and consumed under the sync lock in this call
     bool recorded =
-        g_sync.dirty && record_uploads(list, sources, scratch, staging, true, &dependency,
-                                       &hit_limit, demoted, &demoted_n, ARRAY_COUNT(demoted));
+        g_sync.dirty && record_uploads(&acq, sources, scratch, staging, true, &dependency,
+                                       &hit_limit, demoted, &demoted_n, ARRAY_COUNT(demoted), &rollback);
     u64 ts4 = prof ? prof_now_qpc() : 0;
     submit_tile_changes(); // on the same queue: the mappings run before the uploads
     drop_unmaps();
     u64 ts5 = prof ? prof_now_qpc() : 0;
-    HRESULT hr = list->Close();
-    recorded = recorded && SUCCEEDED(hr);
+    ID3D12GraphicsCommandList8* list = acq.list;
+    if (list) {
+        HRESULT hr = list->Close();
+        if (FAILED(hr)) {
+            if (!gpu_device_lost(hr))
+                LOG_E("d3d12", "texture uploads: cannot close list (0x%08lx)", (unsigned long)hr);
+            // The recorded uploads never ran: mark them dirty again for the next submission
+            // instead of losing them with the discarded list. Still under the sync lock.
+            rollback_recorded_locked(&rollback);
+            hit_limit = true;
+            gpu_list_pool_discard(lists, acq.entry);
+            recorded = false;
+            list = nullptr;
+        }
+    } else {
+        recorded = false;
+    }
     // Submitted before other threads go on: memory of a texture let go of meanwhile (texture_sync_remove
     // waits for the lock) is retired against a point that includes these uploads. No number is reserved
     // ahead: the queue has other users, whose submissions would be counted before an unfinished one.
@@ -3383,8 +3508,11 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D1
                 gpu_page_tables_wait_submitted(queue);
             }
         }
-        ID3D12CommandList* lists[1] = {list};
-        *number = gpu_queue_execute(queue, slot, recorded ? 1 : 0, lists);
+        ID3D12CommandList* cmd_lists[1] = {list};
+        u64 exec_num = gpu_queue_execute(queue, slot, recorded ? 1 : 0, cmd_lists);
+        *number = exec_num;
+        if (recorded)
+            gpu_list_pool_submitted(lists, acq.entry, exec_num);
     }
     if (queue == g_sync.tile_queue) {
         u64 compact_num = compact_draining_tiles_locked();
@@ -3396,16 +3524,18 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D1
     // Still-dirty entries (blocked on device writes, or demoted strips) keep all_drained false:
     // that only withholds the done-generation shortcut in the caller, so later calls re-scan and
     // upload what has since become ready. This submit is a single pass and never loops on it.
+    // A compaction batch still waiting for its point (compact_draining above ran or left it)
+    // is not drained -- see the early return. Sync lock held here.
+    bool compact_waiting = compaction_active_lockfree() && !compaction_ready_locked();
     if (all_drained)
-        *all_drained = (!hit_limit && g_sync.dirty == 0 && g_sync.removed_count == 0 &&
-                        (!g_sync.pending_count || !unmaps_due()));
+        *all_drained = (!hit_limit && !compact_waiting && g_sync.dirty == 0 &&
+                        g_sync.removed_count == 0 && (!g_sync.pending_count || !unmaps_due()));
     ReleaseSRWLockExclusive(&g_sync.lock);
     if (demoted_n)
         unwatch_demoted_strips(demoted, demoted_n);
     report_refused_cpu(refused_cpu, ref_base, ref_size);
     if (do_report)
         log_sync_stats(snap);
-    console_memory_check(); // textures made meanwhile, tiles mapped now
     if (prof) {
         u64 ts6 = prof_now_qpc();
         prof_record(PROF_TS_LOCK_WAIT, prof_qpc_to_us(ts2 - ts1));
@@ -3415,13 +3545,16 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D1
     return recorded;
 }
 
-// Records the uploads of marked textures into `list`, mapping reserved textures' tiles on the way.
-// Returns whether anything was recorded. Sync lock held.
-static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSources* sources, GpuRing* scratch,
+// Records the uploads of marked textures into `acq` (acquiring a list lazily on first recorded command),
+// mapping reserved textures' tiles on the way. Returns whether anything was recorded. Sync lock held.
+static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources, GpuRing* scratch,
                            GpuRing* staging, bool dedicated_queue, PtDependency* dependency,
-                           bool* hit_limit, DemotedStrip* demoted_out, u32* demoted_count, u32 demoted_cap) {
+                           bool* hit_limit, DemotedStrip* demoted_out, u32* demoted_count, u32 demoted_cap,
+                           TextureUploadRollback* rollback) {
     if (hit_limit)
         *hit_limit = false;
+    if (rollback)
+        rollback->count = 0;
     bool prof = prof_enabled();
     u64 r0 = prof ? prof_now_qpc() : 0;
     u64 scan_map = 0, scan_res = 0, scan_tiles = 0, scan_trans = 0, scan_watch = 0;
@@ -3529,15 +3662,28 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
             if (!skip_direct) {
                 if (direct_linear_count == MAX_UPLOADS ||
                     direct_linear_mip_count + subresources > ARRAY_COUNT(s_linear_mips)) {
-                    emit_direct_linear_copies(list, direct_linear, direct_linear_count, s_linear_mips,
-                                              dedicated_queue, true);
+                    // acq->list is set whenever direct_linear_count is: the first successful plan
+                    // below acquired it before counting, and it is never cleared in a call.
+                    if (acq->list)
+                        emit_direct_linear_copies(acq->list, direct_linear, direct_linear_count, s_linear_mips,
+                                                  dedicated_queue, true);
                     direct_linear_count = 0;
                     direct_linear_mip_count = 0;
                 }
+                u32 saved_mip_count = direct_linear_mip_count;
                 if (plan_copy_from_title_memory(e.resource, e_size, sources, dependency,
                                                 &direct_linear[direct_linear_count], s_linear_mips,
                                                 ARRAY_COUNT(s_linear_mips), &direct_linear_mip_count,
                                                 &dir_fail, &cached_layout, &cached_layout_valid)) {
+                    if (!upload_list_get(acq)) {
+                        direct_linear_mip_count = saved_mip_count;
+                        if (hit_limit)
+                            *hit_limit = true;
+                        if (prof)
+                            scan_map += prof_now_qpc() - t_map;
+                        g_sync.dirty_list[kept++] = e.resource;
+                        continue;
+                    }
                     e.no_direct_map_epoch = 0;
                     e.no_direct_fail = 0;
                     direct_linear_count++;
@@ -3549,6 +3695,7 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
                                                demoted_cap);
                     push_entry_watches(e, entry_dirty_strips, &watch_count, &strip_watch_count);
                     clear_entry_dirty_locked(e);
+                    rollback_append(rollback, e, entry_dirty_strips, entry_dirty_subs);
                     e.loaded = true;
                     update_resource_sync_state_locked(e);
                     copied = true;
@@ -3800,8 +3947,8 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
             scan_watch += prof_now_qpc() - t_w;
     }
     if (direct_linear_count) {
-        emit_direct_linear_copies(list, direct_linear, direct_linear_count, s_linear_mips, dedicated_queue,
-                                  load_count != 0);
+        emit_direct_linear_copies(acq->list, direct_linear, direct_linear_count, s_linear_mips,
+                                  dedicated_queue, load_count != 0);
         direct_linear_count = 0;
         direct_linear_mip_count = 0;
     }
@@ -3818,7 +3965,8 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
                          : gpu_ring_alloc(scratch, total, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, &base);
     if (load_count && (!scratch_ok ||
                        (staged_total &&
-                        !gpu_ring_alloc(staging, staged_total, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, &staged_base)))) {
+                        !gpu_ring_alloc(staging, staged_total, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, &staged_base)) ||
+                       !upload_list_get(acq))) {
         if (hit_limit)
             *hit_limit = true;
         for (u32 l = 0; l < load_count; l++) // with the next submission
@@ -3850,6 +3998,7 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
         g_sync.stats.batches_cap64++;
     for (u32 l = 0; l < load_count; l++) {
         const Load& ld = loads[l];
+        rollback_append(rollback, *ld.entry, ld.dirty_strips, ld.dirty_subs);
         ld.entry->loaded = true;
         update_resource_sync_state_locked(*ld.entry);
         if (ld.linear_direct)
@@ -3916,6 +4065,7 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
 
     // Detile swizzled loads into the scratch ring (setting pipeline/root-signature once), then copy all
     // loads (both detiled from scratch and linear_direct from staging) into textures.
+    ID3D12GraphicsCommandList8* list = acq->list;
     if (total > 0) {
         scratch_barrier(list, scratch->buffer, D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_NO_ACCESS,
                         D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);

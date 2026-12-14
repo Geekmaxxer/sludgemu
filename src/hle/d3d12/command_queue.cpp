@@ -109,9 +109,19 @@ static void run_uploads(ConsoleCommandQueue* self, u64 number) {
     if (list) {
         self->scratch.slot = self->staging.slot = self->slot;
         self->staging.upload = true;
-        recorded = texture_sync_record(self->slot, &number, list, &sources, &self->scratch, &self->staging);
+        // Per-thread: queues run concurrently on their own threads, and the buffer is only
+        // filled and consumed (on Close failure) within this call, never nested.
+        thread_local TextureUploadRollback rollback;
+        recorded =
+            texture_sync_record(self->slot, &number, list, &sources, &self->scratch, &self->staging, &rollback);
         HRESULT hr = list->Close();
-        recorded = recorded && SUCCEEDED(hr); // one not submitted is taken again by the next begin
+        if (FAILED(hr)) {
+            // The recorded uploads never ran: mark them dirty again for the next submission
+            // instead of losing them with the unsubmitted list.
+            if (recorded)
+                texture_sync_rollback_uploads(&rollback);
+            recorded = false;
+        } // one not submitted is taken again by the next begin
     }
     if (number) {
         ID3D12CommandList* lists[1] = {list};
@@ -247,12 +257,10 @@ static bool run_uploads_on_tile_queue(bool try_only = false, bool* ran = nullptr
     g_uploads.staging.upload = true;
     g_uploads.scratch.soft_cap = MiB(256);
     g_uploads.staging.soft_cap = MiB(256);
-    u32 entry = 0;
-    ID3D12GraphicsCommandList8* list = gpu_list_pool_begin(&g_uploads.lists, gpu_queue_completed(slot), &entry);
     u64 number = 0;
     bool all_drained = false;
-    bool recorded = list && texture_sync_submit(queue, slot, &number, list, &sources, &g_uploads.scratch,
-                                                &g_uploads.staging, &all_drained);
+    texture_sync_submit(queue, slot, &number, &g_uploads.lists, &sources, &g_uploads.scratch,
+                        &g_uploads.staging, &all_drained);
     if (all_drained && batch_req > g_uploads.done_gen)
         g_uploads.done_gen = batch_req;
     if (all_drained_out)
@@ -260,8 +268,6 @@ static bool run_uploads_on_tile_queue(bool try_only = false, bool* ran = nullptr
     if (tu0)
         prof_record(PROF_UPLOADS_SYNC_SUBMIT, prof_qpc_to_us(prof_now_qpc() - ul1), sources.count, "d3d12",
                     "UploadsSyncSubmit");
-    if (recorded)
-        gpu_list_pool_submitted(&g_uploads.lists, entry, number);
     if (number) {
         gpu_ring_submitted(&g_uploads.scratch, number);
         gpu_ring_submitted(&g_uploads.staging, number);
@@ -269,6 +275,7 @@ static bool run_uploads_on_tile_queue(bool try_only = false, bool* ran = nullptr
     gpu_ring_trim(&g_uploads.scratch);
     gpu_ring_trim(&g_uploads.staging);
     ReleaseSRWLockExclusive(&g_uploads.lock);
+    console_memory_check(); // textures made meanwhile, tiles mapped now
     if (ran)
         *ran = true;
     if (sources.count) {
