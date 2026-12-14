@@ -1261,23 +1261,22 @@ static bool prepare_shown_slot(ConsoleDescriptorHeap* heap, u32 desktop_index, u
 // there by CopyDescriptors (which bypasses the mirror). No layout gate: textures created UNDEFINED
 // are made in COMMON, and any layout can be shown without a preceding barrier. UAV views of depth
 // textures that lose UAV access write whole-texture twins instead, so those shows don't touch.
-static void touch_target_view(const ViewKey& key) {
+// The target texture a view of `key` must activate on show, or 0. Called only at record
+// construction, while the caller holds the keeper; shows touch the copy stored in the record.
+static u32 target_id_for_view(const ViewKey& key) {
     if (!(key.type_word & DESCRIPTOR_MARKER_IMAGE) || !key.keeper)
-        return;
+        return 0;
     ViewKeyKind kind = (ViewKeyKind)(key.view & ~VIEW_KEY_PERMANENT_RES);
     if (kind != VIEW_KEY_SRV && kind != VIEW_KEY_UAV)
-        return;
+        return 0;
     const ConsoleResource* res = (const ConsoleResource*)key.keeper;
     bool loses_uav = kind == VIEW_KEY_UAV && console_texture_loses_uav(res->desc);
-    if (target_tiles_view_touches(kind, res->target != nullptr, loses_uav))
-        target_tiles_touch(res);
+    return target_tiles_view_touches(kind, res->target != nullptr, loses_uav) ? target_tiles_id(res) : 0;
 }
 
 static void touch_target_record(const ViewRecord* r) {
-    if (r->target_touched)
-        return;
-    touch_target_view(r->key);
-    ((ViewRecord*)r)->target_touched = 1;
+    if (r->target_id)
+        target_tiles_touch_id(r->target_id);
 }
 
 // CopyDescriptors copies the desktop descriptor into a visible destination slot directly, bypassing
@@ -1391,6 +1390,9 @@ static u64 acquire_or_create_record(D3D12_DESCRIPTOR_HEAP_TYPE type, const ViewK
     u64 raw_id = view_records_acquire(&t->records, key, hash, &rec_index);
     if (!raw_id && rec_index != VIEW_RECORD_NONE) {
         if (record_chunk_ready(t, rec_index) && hold_payload(key)) {
+            // Set before publication, while this caller holds the keeper: mirrors later read only
+            // this immutable id, never the keeper.
+            view_record_at(&t->records, rec_index)->target_id = target_id_for_view(key);
             // Made before the record can be found: whoever finds it copies a finished view.
             // Pre-null non-image resource slots first so a 4-dword buffer write on AMD RDNA 4 can never
             // retain a prior occupant's dwords 4-7 (image views write all 8 dwords; sampler heaps hold
@@ -1489,11 +1491,13 @@ void console_descriptor_copy_records(const DescriptorSlot& dest, const Descripto
                 continue;
             }
             id = view_records_add_ref(&t->records, raw_id) ? names : 0;
-            if (id)
-                copied_rec = view_records_use(&t->records, raw_id);
+            if (id && dest.heap->visible && dest.heap->visible_count > dest.index + i)
+                copied_rec = view_record_at(&t->records, view_record_index(raw_id));
         }
-        set_record(dest.heap, dest.index + i, id);
+        // Activate before the reference transfer in set_record: the add_ref above (or the previous
+        // occupant's reference on the prev path) is what holds this record here.
         touch_copied_record(dest, dest.index + i, copied_rec);
+        set_record(dest.heap, dest.index + i, id);
     }
 }
 
@@ -2246,6 +2250,11 @@ static bool mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 deskto
         return false;
     }
     D3D12_CPU_DESCRIPTOR_HANDLE dst = {heap->visible_cpu_start + (u64)desktop_index * heap->desktop_stride};
+    // Touch before any publication: show_record/queue_show_record publish `shown` and the block
+    // below publishes `seen`, so a mirror that finds this record already shown must already know
+    // its tiles were activated.
+    if (r)
+        touch_target_record(r);
     if (r && !psb && !show_record(heap, desktop_index, id, t, raw_id))
         r = nullptr;
     if (seen) {
@@ -2257,7 +2266,6 @@ static bool mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 deskto
         seen->epoch = r ? rec_epoch : 0;
     }
     if (r) {
-        touch_target_record(r);
         u32 rec_idx = view_record_index(raw_id);
         u64 src_base = t->cpu[rec_idx >> VIEW_RECORD_CHUNK_SHIFT];
         push_copy_batch(batch, heap->desktop_type, dst, record_descriptor(t, rec_idx), seen, id, src_base);
@@ -2419,11 +2427,12 @@ void console_descriptor_write_record(const DescriptorSlot& slot, const ViewKey& 
             if (!same_vis) {
                 u64 shown_id = id;
                 if (shown_id) {
+                    // Touch before show_record publishes `shown`, via the record this write holds.
+                    if (raw_id)
+                        touch_target_record(view_record_at(&t->records, view_record_index(raw_id)));
                     if (!show_record(heap, index, shown_id, t, raw_id)) {
                         shown_id = 0;
                         src_desc = null_descriptor(slot.type, key.type_word);
-                    } else {
-                        touch_target_view(key);
                     }
                 } else {
                     show_record(heap, index, 0);

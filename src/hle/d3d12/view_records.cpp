@@ -220,7 +220,7 @@ static u32 reserve(ViewRecords* t) {
         ViewRecord* r = view_record_at(t, index);
         t->free_head = r->next;
         r->state = VIEW_RECORD_RESERVED;
-        r->target_touched = 0;
+        r->target_id = 0;
         return index; // its generation was moved on when it died: no id handed out names it
     }
     index = t->count;
@@ -237,7 +237,7 @@ static u32 reserve(ViewRecords* t) {
     ViewRecord* r = view_record_at(t, index);
     r->gen_refs = (LONG64)pack_gen_refs(1, 0);
     r->state = VIEW_RECORD_RESERVED;
-    r->target_touched = 0;
+    r->target_id = 0;
     InterlockedIncrement((volatile long*)&t->count); // after the chunk: lock-free readers check the count
     return index;
 }

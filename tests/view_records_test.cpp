@@ -449,14 +449,22 @@ static void test_generation_aba_and_release_guard() {
     view_records_free(&t);
 }
 
-static void test_target_touched_reset_on_reuse() {
+static void test_target_id_reset_on_reuse() {
     ViewRecords t;
     view_records_init(&t);
     u64 now = 1000;
     CHECK(view_records_tick(&t, now));
-    u64 ia = make(&t, key_of(1));
-    u32 index = view_record_index(ia);
-    view_record_at(&t, index)->target_touched = 1;
+    ViewKey a = key_of(1);
+    u32 index = VIEW_RECORD_NONE;
+    CHECK(view_records_acquire(&t, a, view_key_hash(a), &index) == 0);
+    CHECK(index != VIEW_RECORD_NONE);
+    // Sentinel on the reserved record, before insert publishes it (as record construction does).
+    view_record_at(&t, index)->target_id = 12345;
+    bool fresh = false;
+    u64 ia = view_records_insert(&t, index, a, view_key_hash(a), &fresh);
+    CHECK(fresh && ia != 0);
+    const ViewRecord* r = view_records_use(&t, ia);
+    CHECK(r && r->target_id == 12345);
     view_records_release(&t, ia);
     for (u32 e = 0; e != VIEW_RECORD_GRACE_EPOCHS + 6; e++) {
         now += VIEW_RECORD_EPOCH_MS;
@@ -468,11 +476,11 @@ static void test_target_touched_reset_on_reuse() {
     u32 dead[4];
     CHECK(view_records_take_dead(&t, dead, ARRAY_COUNT(dead)) == 1);
     view_records_recycle(&t, dead, 1);
-    // The freed index handed to a new view starts with the touch guard cleared, whatever the dead
-    // record left in it: a shown view of the new record must be checked again.
+    // The freed index handed to a new view starts with no target id, whatever the dead record left
+    // in it: a shown view of the new record must be checked again on its own.
     u64 ib = make(&t, key_of(2));
     CHECK(view_record_index(ib) == index);
-    CHECK(view_record_at(&t, index)->target_touched == 0);
+    CHECK(view_record_at(&t, index)->target_id == 0);
     view_records_free(&t);
 }
 
@@ -485,6 +493,6 @@ void test_view_records() {
     test_taken_again_restarts_grace();
     test_listing();
     test_insert_race();
-    test_target_touched_reset_on_reuse();
+    test_target_id_reset_on_reuse();
     test_many();
 }
