@@ -259,9 +259,10 @@ struct PadScriptEvent {
     char name[12];
 };
 
-#define PAD_SCRIPT_MAX 64
-#define RING_CAPACITY 64
-#define TOKEN_SLOTS 32
+#define PAD_SCRIPT_MAX            4096
+#define PAD_SCRIPT_FILE_MAX_BYTES (256u * 1024u)
+#define RING_CAPACITY             64
+#define TOKEN_SLOTS               32
 
 struct ReadingSnapshot {
     u64 seq;
@@ -282,8 +283,9 @@ static HostGameInput* g_host_gi = nullptr;
 static u64 g_start_tick_ms = 0;
 static u64 g_qpc_freq = 0;
 
-static PadScriptEvent g_script_events[PAD_SCRIPT_MAX];
+static PadScriptEvent* g_script_events = nullptr;
 static u32 g_script_count = 0;
+static u32 g_script_capacity = 0;
 
 static ReadingSnapshot g_ring[RING_CAPACITY];
 static u32 g_ring_count = 0;
@@ -359,15 +361,95 @@ static bool parse_button_token(const char* name, PadScriptEvent* ev) {
     return true;
 }
 
+static bool append_pad_script_event(const PadScriptEvent& ev) {
+    if (g_script_count >= PAD_SCRIPT_MAX)
+        return false;
+    if (g_script_count == g_script_capacity) {
+        u32 next_cap = g_script_capacity ? g_script_capacity * 2u : 64u;
+        if (next_cap > PAD_SCRIPT_MAX)
+            next_cap = PAD_SCRIPT_MAX;
+        PadScriptEvent* grown =
+            (PadScriptEvent*)realloc(g_script_events, (usize)next_cap * sizeof(PadScriptEvent));
+        if (!grown)
+            return false;
+        g_script_events = grown;
+        g_script_capacity = next_cap;
+    }
+    g_script_events[g_script_count++] = ev;
+    return true;
+}
+
+static int __cdecl cmp_pad_script_event(const void* a, const void* b) {
+    const PadScriptEvent* ea = (const PadScriptEvent*)a;
+    const PadScriptEvent* eb = (const PadScriptEvent*)b;
+    if (ea->start_ms < eb->start_ms)
+        return -1;
+    if (ea->start_ms > eb->start_ms)
+        return 1;
+    return 0;
+}
+
+static char* read_pad_script_file(const char* path) {
+    FILE* f = fopen(path, "rb");
+    if (!f) {
+        LOG_W("input", "pad script file could not be opened: %s", path);
+        return nullptr;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return nullptr;
+    }
+    long sz = ftell(f);
+    if (sz <= 0 || (u64)sz > PAD_SCRIPT_FILE_MAX_BYTES) {
+        LOG_W("input", "pad script file empty or exceeds %u KiB: %s", PAD_SCRIPT_FILE_MAX_BYTES >> 10, path);
+        fclose(f);
+        return nullptr;
+    }
+    rewind(f);
+    char* text = (char*)malloc((usize)sz + 1);
+    if (!text) {
+        fclose(f);
+        return nullptr;
+    }
+    usize got = fread(text, 1, (usize)sz, f);
+    fclose(f);
+    if (got != (usize)sz) {
+        free(text);
+        LOG_W("input", "pad script file read failed: %s", path);
+        return nullptr;
+    }
+    text[got] = 0;
+    return text;
+}
+
 static void parse_pad_script() {
-    char buf[2048] = {};
-    DWORD len = GetEnvironmentVariableA("SLUDGE_PAD_SCRIPT", buf, sizeof(buf));
-    if (!len || len >= sizeof(buf))
+    DWORD need = GetEnvironmentVariableA("SLUDGE_PAD_SCRIPT", nullptr, 0);
+    if (!need)
         return;
-    const char* p = buf;
+    char* raw = (char*)malloc((usize)need);
+    if (!raw)
+        return;
+    DWORD len = GetEnvironmentVariableA("SLUDGE_PAD_SCRIPT", raw, need);
+    if (!len || len >= need) {
+        free(raw);
+        return;
+    }
+    char* text = raw;
+    if (raw[0] == '@') {
+        text = read_pad_script_file(raw + 1);
+        free(raw);
+        if (!text)
+            return;
+    }
+    const char* p = text;
     while (*p && g_script_count < PAD_SCRIPT_MAX) {
-        while (*p == ' ' || *p == ',')
+        while (*p == ' ' || *p == ',' || *p == '\t' || *p == '\r' || *p == '\n')
             p++;
+        if (*p == '#') {
+            while (*p && *p != '\n')
+                p++;
+            continue;
+        }
         if (!*p)
             break;
         char* end1 = nullptr;
@@ -389,12 +471,17 @@ static void parse_pad_script() {
         PadScriptEvent ev = {};
         ev.start_ms = start_ms;
         ev.hold_ms = hold_ms ? hold_ms : 200;
-        if (parse_button_token(btn, &ev))
-            g_script_events[g_script_count++] = ev;
+        if (parse_button_token(btn, &ev)) {
+            if (!append_pad_script_event(ev))
+                break;
+        }
         p = end2 ? end2 : colon2 + 1;
-        while (*p && *p != ',')
+        while (*p && *p != ',' && *p != '\n' && *p != '\r')
             p++;
     }
+    free(text);
+    if (g_script_count > 1)
+        qsort(g_script_events, g_script_count, sizeof(PadScriptEvent), cmp_pad_script_event);
     if (g_script_count)
         LOG_I("input", "pad script loaded: %u scripted button events", g_script_count);
 }
@@ -467,6 +554,8 @@ static GiGamepadState sample_live_gamepad_state() {
         u64 elapsed = GetTickCount64() - g_start_tick_ms;
         for (u32 i = 0; i < g_script_count; i++) {
             PadScriptEvent& ev = g_script_events[i];
+            if (ev.start_ms > elapsed)
+                break;
             if (elapsed >= ev.start_ms && elapsed < ev.start_ms + ev.hold_ms) {
                 s.buttons |= ev.button_mask;
                 if (ev.left_trigger)
