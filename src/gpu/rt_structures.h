@@ -1,5 +1,7 @@
 #pragma once
 
+#include <string.h>
+
 #include "common/array.h"
 #include "gpu/gpu.h"
 
@@ -46,8 +48,72 @@ inline bool rt_structure_overlaps_range(u64 address, u64 bytes, u64 lo, u64 hi) 
     return bytes && lo < hi && address < hi && lo < rt_structure_end(address, bytes);
 }
 
-// Number of empty 64 MiB RT blocks kept warm per heap before releasing additional empty blocks.
+// Number of empty RT blocks kept warm per heap before releasing additional empty blocks.
 #define RT_EMPTY_BLOCK_SPARES 1u
+#define RT_BLOCK_BYTES        (16ull << 20)
+#define RT_OWN_BUFFER_FROM    (4ull << 20)
+#define RT_MEDIUM_CLASS_FROM  (256ull << 10)
+
+// Segregates small (< 256 KiB) and medium (256 KiB .. < 4 MiB) suballocations into separate blocks so
+// long-lived small structures do not pin large holes left by medium structures.
+inline u8 rt_block_size_class(u64 bytes) {
+    return bytes >= RT_MEDIUM_CLASS_FROM ? 1u : 0u;
+}
+
+// A free range in a sorted, non-adjacent free list (block suballocation and owned-node arena).
+struct RtRange {
+    u64 offset;
+    u64 bytes;
+};
+
+// Returns [offset, offset + bytes) to a sorted, non-adjacent free list, coalescing with neighbours.
+inline void rt_range_free(Array<RtRange>& free_list, u64 offset, u64 bytes) {
+    u32 i = 0;
+    while (i < free_list.count && free_list[i].offset < offset)
+        i++;
+    bool joins_before = i > 0 && free_list[i - 1].offset + free_list[i - 1].bytes == offset;
+    bool joins_after = i < free_list.count && offset + bytes == free_list[i].offset;
+    if (joins_before && joins_after) {
+        free_list[i - 1].bytes += bytes + free_list[i].bytes;
+        memmove(&free_list[i], &free_list[i + 1], (free_list.count - i - 1) * sizeof(RtRange));
+        free_list.count--;
+    } else if (joins_before) {
+        free_list[i - 1].bytes += bytes;
+    } else if (joins_after) {
+        free_list[i].offset = offset;
+        free_list[i].bytes += bytes;
+    } else {
+        free_list.grow(1);
+        memmove(&free_list[i + 1], &free_list[i], (free_list.count - 1 - i) * sizeof(RtRange));
+        free_list[i] = {offset, bytes};
+    }
+}
+
+// Allocates `bytes` from the tightest-fitting range in `free_list` (breaking early on an exact fit).
+inline bool rt_range_alloc_best_fit(Array<RtRange>& free_list, u64 bytes, u64* offset) {
+    u32 best = ~0u;
+    u64 best_bytes = ~0ull;
+    for (u32 i = 0; i < free_list.count; i++) {
+        u64 rb = free_list[i].bytes;
+        if (rb >= bytes && rb < best_bytes) {
+            best = i;
+            best_bytes = rb;
+            if (rb == bytes)
+                break;
+        }
+    }
+    if (best == ~0u)
+        return false;
+    RtRange& r = free_list[best];
+    *offset = r.offset;
+    r.offset += bytes;
+    r.bytes -= bytes;
+    if (!r.bytes) {
+        memmove(&free_list[best], &free_list[best + 1], (free_list.count - best - 1) * sizeof(RtRange));
+        free_list.count--;
+    }
+    return true;
+}
 
 // Whether a block's free list covers the entire block (no live, dropped, or retiring suballocations).
 inline bool rt_block_is_empty(u32 free_count, u64 free0_offset, u64 free0_bytes, u64 block_bytes) {
@@ -245,8 +311,8 @@ void rt_structures_submitted();
 // The desktop structure of title structure `address`: its location, capacity, title memory, level and
 // (`nodes` may be null) stand-in nodes; false if it has none. `*lease` (may be null) gets its ranges,
 // pinned as in rt_structure_target — a copy or update recorded from the returned location reads them.
-bool rt_structure_find(u64 address, u64* location, u64* capacity, u64* title_bytes, bool* top,
-                       RtNodes* nodes, RtLease* lease);
+bool rt_structure_find(u64 address, u64* location, u64* capacity, u64* title_bytes, bool* top, RtNodes* nodes,
+                       RtLease* lease);
 
 // Records the copy of `count` instance descriptions at desktop address `src` (title memory) to `dst` (16-byte
 // aligned unordered access memory), bottom-level structures named by desktop address, and their stand-in
