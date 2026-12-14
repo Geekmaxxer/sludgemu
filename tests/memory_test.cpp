@@ -3716,6 +3716,7 @@ void test_profile();
 void test_root_deserializer();
 void test_pixel_link();
 void test_pad_script();
+void test_clzero();
 
 int main(int argc, char** argv) {
     bool cpu_only = false;
@@ -3820,6 +3821,7 @@ int main(int argc, char** argv) {
     test_root_deserializer();
     test_pixel_link();
     test_pad_script();
+    test_clzero();
     printf("%s (%d failures)\n", g_failures ? "FAILED" : "passed", g_failures);
     return g_failures;
 }
