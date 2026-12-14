@@ -244,7 +244,7 @@ export function App() {
           <div className="flex items-center gap-2.5 px-2 pb-3 pt-1.5 max-[1180px]:justify-center max-[1180px]:px-0">
             <img src={logoUrl} alt="" className="size-9 shrink-0 rounded-[10px]" draggable={false} />
             <span className="text-[15px] font-semibold tracking-tight text-foreground max-[1180px]:hidden">
-              SludgeMu
+              sludgemu
             </span>
           </div>
           {navButton("library", "Library", Library)}
