@@ -678,6 +678,17 @@ static BOOL CALLBACK create_device(PINIT_ONCE, void*, void**) {
         LOG_E("gpu", "no suitable D3D12 adapter found");
         return TRUE;
     }
+    if (g_options.device_only) {
+        // Drivers may keep a file of their disk cache per process using it at once, and one was seen to
+        // write nothing for a device that had to create its file while another process had the cache open:
+        // what a warm-up helper made was lost. The second device finds the file there and keeps its work.
+        g_device->Release();
+        g_device = nullptr;
+        if (FAILED(D3D12CreateDevice(g_adapter, D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(&g_device)))) {
+            LOG_E("gpu", "cannot make the warm-up helper's device again");
+            return TRUE;
+        }
+    }
     if (g_options.debug_layer)
         route_debug_messages(g_device);
     if (g_options.device_only)
