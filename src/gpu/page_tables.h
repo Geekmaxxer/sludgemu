@@ -87,6 +87,14 @@ bool gpu_page_tables_any_gpu_newer_tile(u64 address, u64 size);
 // Lock-free check whether every page of [address, address + size) is already routed to PT_ENTRY_WINDOW.
 bool gpu_page_tables_is_window(u64 address, u64 size);
 
+// Lock-free check whether any page of [address, address + size) is mapped to a page-table tile in
+// either segment covering it. Such a page's tile may hold GPU-written data newer than title memory
+// (see gpu_page_tables_any_gpu_newer_tile, which takes the page-tables lock and must not be called
+// under it or under the windows lock): callers that would widen a window over the range abandon the
+// widening instead. Reads entries without the lock, so a tile being created concurrently may be
+// missed or seen stale; the page-table checks on the serving paths still gate every access.
+bool gpu_page_tables_any_tiled(u64 address, u64 size);
+
 // Monotonic generation incremented whenever a windowed page range is demoted into page-table tiles.
 u32 gpu_page_tables_demote_generation();
 

@@ -1824,6 +1824,70 @@ u8* mem_backing_host_ptr(const void* va, u64 size, bool bind) {
     return host;
 }
 
+bool mem_committed_span(const void* addr, u64 lo_in, u64 hi_in, u64 step, u64 max_span, u64* lo_out,
+                        u64* hi_out) {
+    if (!lo_out || !hi_out || lo_in >= hi_in)
+        return false;
+    AcquireSRWLockShared(&g_mem.range_lock);
+    RangeSlot* s = find_range_locked(addr);
+    if (!s || (s->info.flags & MEM_RANGE_PLACEHOLDER)) {
+        ReleaseSRWLockShared(&g_mem.range_lock);
+        return false;
+    }
+    u64 base = (u64)s->info.base;
+    u64 end = base + s->info.size;
+    u64 lo = lo_in > base ? lo_in : base;
+    u64 hi = hi_in < end ? hi_in : end;
+    if (lo >= hi) {
+        ReleaseSRWLockShared(&g_mem.range_lock);
+        return false;
+    }
+    if (!step)
+        step = LAZY_COMMIT_GRANULE;
+    // Saturating align: a step within one host page of 2^64 would wrap ALIGN_UP back to a tiny step.
+    const u64 max_stepped = ~0ull & ~((u64)HOST_PAGE - 1);
+    step = step > max_stepped ? max_stepped : ALIGN_UP(step, (u64)HOST_PAGE);
+    u64 cap = max_span > (hi - lo) ? max_span : (hi - lo);
+    // One expansion rule for every range: step-sized slices, host-page aligned, until the cap, a
+    // range end, or an uncommitted slice. range_all_pages_committed answers at once for a fully
+    // committed range, so those expand by the same steps instead of filling the cap in one go.
+    // Each slice is checked once; slices in either direction are disjoint.
+    while (lo > base && (hi - lo) < cap) {
+        u64 max_step = ALIGN_DOWN(cap - (hi - lo), (u64)HOST_PAGE);
+        if (!max_step)
+            break;
+        u64 back = lo - base;
+        u64 delta = back < step ? back : step;
+        if (delta > max_step)
+            delta = max_step;
+        u64 next_lo = lo - delta;
+        u64 first_hp = (next_lo - base) / HOST_PAGE;
+        u64 last_hp = (lo - base + HOST_PAGE - 1) / HOST_PAGE;
+        if (!range_all_pages_committed(s, first_hp, last_hp))
+            break;
+        lo = next_lo;
+    }
+    while (hi < end && (hi - lo) < cap) {
+        u64 max_step = ALIGN_DOWN(cap - (hi - lo), (u64)HOST_PAGE);
+        if (!max_step)
+            break;
+        u64 fwd = end - hi;
+        u64 delta = fwd < step ? fwd : step;
+        if (delta > max_step)
+            delta = max_step;
+        u64 next_hi = hi + delta;
+        u64 first_hp = (hi - base) / HOST_PAGE;
+        u64 last_hp = (next_hi - base + HOST_PAGE - 1) / HOST_PAGE;
+        if (!range_all_pages_committed(s, first_hp, last_hp))
+            break;
+        hi = next_hi;
+    }
+    *lo_out = lo;
+    *hi_out = hi;
+    ReleaseSRWLockShared(&g_mem.range_lock);
+    return true;
+}
+
 // --- where frames are mapped ---------------------------------------------------------------------
 
 // Frame `id` is now mapped at `va` too. Range lock held exclusively.

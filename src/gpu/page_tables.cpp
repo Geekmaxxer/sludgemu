@@ -1252,6 +1252,38 @@ bool gpu_page_tables_is_window(u64 address, u64 size) {
     return true;
 }
 
+bool gpu_page_tables_any_tiled(u64 address, u64 size) {
+    if (!g_pt.live || !size)
+        return false;
+    if (address + size < address)
+        return true;
+    const u64 end = address + size;
+    // A page lies in the segment starting in its granule and, except a granule's last page, in the
+    // one before; either segment's entry may map its tile (as in directory_update).
+    for (u64 va = ALIGN_DOWN(address, MEM_PAGE_SIZE); va < end;) {
+        const u64 index = va >> PT_SEGMENT_SHIFT;
+        for (u64 k = 0; k < 2 && k <= index; k++) {
+            const u64 seg = index - k;
+            if (seg >= PT_MAX_SEGMENTS)
+                continue;
+            if (!*(ID3D12Resource* const volatile*)&g_pt.segments[seg].buffer)
+                continue;
+            const volatile u32* entries = g_pt.entries.segments[seg];
+            if (!entries)
+                continue;
+            const u64 off = va - (seg << PT_SEGMENT_SHIFT);
+            if (off >= PT_SEGMENT_SIZE)
+                continue;
+            if (pt_entry_mapped(entries[(u32)(off >> MEM_PAGE_SHIFT)]))
+                return true;
+        }
+        if (va > ~0ull - MEM_PAGE_SIZE)
+            break;
+        va += MEM_PAGE_SIZE;
+    }
+    return false;
+}
+
 bool gpu_page_tables_any_gpu_written(u64 address, u64 size) {
     if (!g_pt.live || !size)
         return false;

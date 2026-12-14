@@ -31,7 +31,17 @@ GPU-only (views share pages, and the CPU may write the section later), so only m
 cannot reach (and reserve-only GPU-local sections) goes to tiles from the start. A new window
 over a lazily-committed GPU-local section covers one shared commit granule (1 MiB; 8 MiB for
 coherent lazy sections, 64 MiB otherwise), and opening it verifies the whole extent is committed
-after preparing it, falling back to tiles if that commit failed. A window still requires one contiguous
+after preparing it, falling back to tiles if that commit failed. When such a window over
+CPU-accessible memory merges with an existing private window, it widens instead of leaving a
+chain of 1 MiB heaps behind: it first absorbs adjacent already-committed slices (stepped a
+commit granule at a time, by the same rule for fully committed ranges, at most one 64 MiB
+window granule past the merged span, and committing no new pages), then grows geometrically
+past the replaced window (doubling up to 64 MiB, then in 16 MiB steps). Neither widening
+crosses a page the page tables serve from a tile — the tile may hold GPU-written data newer
+than title memory, so the stale host copy must not become the window's answer — and the
+geometric widening, the only part that commits new pages, is skipped when the system has no
+commit charge to spare for them, where the committed span alone still serves the access.
+Unmerged windows stay one granule. A window still requires one contiguous
 backing block for the whole access; an access crossing into another memory range is rejected by
 the page tables rather than windowed in part.
 

@@ -249,29 +249,110 @@ static MemBlock window_extent(const MemBlock& block, u64 address, u64 size) {
     // cover what is accessed and back nothing more (memory only the GPU uses stays in video memory).
     // Lazily-committed virtual ranges use an 8 MiB granule for coherent sections (and
     // LAZY_COMMIT_GRANULE for GPU-local sections, whose commits happen a granule at a time) so
-    // opening a GPU window doesn't over-commit and pin untouched pages on 16 GiB hosts.
+    // opening a GPU window doesn't over-commit and pin untouched pages on 16 GiB hosts. When a
+    // lazy GPU-local window over CPU-accessible memory merges with an existing private window,
+    // adjacent already-committed slices are absorbed first (without committing new pages, by at
+    // most one WINDOW_GRANULE past the merged span), and if the span still grows past the
+    // replaced window it grows geometrically (gpu_window_merge_grow) instead of 1 MiB at a time,
+    // to avoid quadratic overlapping-heap churn while leaving coherent sections and unmerged
+    // 1 MiB windows untouched. Neither widening crosses a page the page tables serve from a tile
+    // (the tile may hold newer data than title memory), and the geometric widening - the only
+    // part that commits new pages - is skipped when the system has no commit charge to spare.
     u32 chunk;
     u64 chunk_offset;
     bool linear = mem_linear_location(block.host, &chunk, &chunk_offset);
     MemRange mr;
     bool has_mr = !linear && mem_query_range((const void*)address, &mr);
+    // Only CPU-accessible GPU-local sections widen: memory the CPU cannot reach is served from
+    // tiles, and its host copy is not authoritative.
+    bool lazy_gpu_local =
+        !linear && has_mr && (mr.flags & MEM_RANGE_LAZY) && (mr.flags & MEM_RANGE_GPU_LOCAL) &&
+        (mr.flags & MEM_RANGE_CPU_ACCESS);
     u64 granule = gpu_window_granule(linear, has_mr, has_mr ? mr.flags : 0);
-    u64 block_end = (u64)block.base + block.size;
+    u64 block_base = (u64)block.base;
+    u64 block_end = block_base + block.size;
     u64 lo = ALIGN_DOWN(address, granule);
     u64 hi = ALIGN_UP(address + size, granule);
-    lo = lo > (u64)block.base ? lo : (u64)block.base;
+    lo = lo > block_base ? lo : block_base;
     hi = hi < block_end ? hi : block_end;
+    u64 orig_lo = lo;
+    u64 orig_hi = hi;
+    bool merged_private = false;
+    u64 max_replaced = 0;
+    // Absorbs every translation overlapping [lo, hi) in one descending pass (entries are sorted
+    // and non-overlapping: growing lo keeps walking down, and growing hi stops at the next
+    // entry's base, so no rescan can find more). The merge stats are rebuilt from the live list
+    // on every call and are valid only while the lock is held; they must never be carried across
+    // a lock release, where a concurrent replacement or removal makes them stale.
+    auto absorb = [&]() {
+        merged_private = false;
+        max_replaced = 0;
+        for (u32 i = windows_at_or_below(hi - 1); i-- > 0 && g_windows.list.entries[i].end > lo;) {
+            const Window& e = g_windows.list.entries[i];
+            if (e.own_heap) {
+                merged_private = true;
+                u64 esize = e.end - e.base;
+                if (esize > max_replaced)
+                    max_replaced = esize;
+            }
+            if (e.base < lo)
+                lo = e.base;
+            if (e.end > hi)
+                hi = e.end;
+        }
+    };
     AcquireSRWLockShared(&g_windows.lock);
-    for (u32 i = windows_at_or_below(hi - 1); i-- > 0 && g_windows.list.entries[i].end > lo;) {
-        if (g_windows.list.entries[i].base < lo)
-            lo = g_windows.list.entries[i].base;
-        if (g_windows.list.entries[i].end > hi)
-            hi = g_windows.list.entries[i].end;
-    }
+    absorb();
     ReleaseSRWLockShared(&g_windows.lock);
-    lo = lo > (u64)block.base ? lo : (u64)block.base; // a translation can't reach past its block
+    // The stats above only decide whether the read-only committed-span query below is worth
+    // making; every widening past the merged span is re-derived from the live list under the
+    // lock further down.
+    if (lazy_gpu_local && merged_private) {
+        // Absorbing already-committed slices commits no new pages. It may reach at most one
+        // WINDOW_GRANULE past the merged span (the quantum a new window elsewhere may cover in
+        // one step), so a merged window cannot swallow a whole pool merely because the title
+        // committed it with the CPU.
+        u64 span_cap = gpu_window_add_saturating(hi - lo, WINDOW_GRANULE);
+        u64 cand_lo = lo, cand_hi = hi;
+        if (mem_committed_span((const void*)address, lo, hi, granule, span_cap, &cand_lo, &cand_hi)) {
+            cand_lo = cand_lo > block_base ? cand_lo : block_base;
+            cand_hi = cand_hi < block_end ? cand_hi : block_end;
+            // Tile authority: a tiled neighbour's video-memory copy may be newer than title
+            // memory, and a window over it would serve the stale host copy. Abandon that side.
+            // The entry scan is lock-free (it takes no page-tables lock), so it may run here.
+            if (cand_lo < lo && gpu_page_tables_any_tiled(cand_lo, lo - cand_lo))
+                cand_lo = lo;
+            if (cand_hi > hi && gpu_page_tables_any_tiled(hi, cand_hi - hi))
+                cand_hi = hi;
+            lo = cand_lo;
+            hi = cand_hi;
+        }
+        AcquireSRWLockShared(&g_windows.lock);
+        absorb(); // fresh merge stats over the committed-expanded span
+        const u64 merged_lo = lo, merged_hi = hi;
+        u64 grow_lo = lo, grow_hi = hi;
+        gpu_window_merge_grow(&grow_lo, &grow_hi, orig_lo, orig_hi, max_replaced, granule, block_base,
+                              block_end);
+        if (grow_lo < merged_lo && gpu_page_tables_any_tiled(grow_lo, merged_lo - grow_lo))
+            grow_lo = merged_lo;
+        if (grow_hi > merged_hi && gpu_page_tables_any_tiled(merged_hi, grow_hi - merged_hi))
+            grow_hi = merged_hi;
+        // Geometric growth commits pages the GPU has not touched yet (mem_prepare at open);
+        // under commit pressure that speculation would fail the whole window open, where the
+        // committed span alone would have served the access. Grow only when the system has the
+        // commit charge for the new pages; the committed absorption above needs none.
+        const u64 new_bytes = (grow_hi - grow_lo) - (merged_hi - merged_lo);
+        if (!new_bytes || mem_commit_available(new_bytes)) {
+            lo = grow_lo;
+            hi = grow_hi;
+            if (lo != merged_lo || hi != merged_hi)
+                absorb(); // translations the growth now overlaps, in the same single pass
+        }
+        ReleaseSRWLockShared(&g_windows.lock);
+    }
+    lo = lo > block_base ? lo : block_base; // a translation can't reach past its block
     hi = hi < block_end ? hi : block_end;
-    return {(u8*)lo, hi - lo, block.host + (lo - (u64)block.base)};
+    return {(u8*)lo, hi - lo, block.host + (lo - block_base)};
 }
 
 // Set after the runtime reports that opening a heap over host memory is unavailable.
