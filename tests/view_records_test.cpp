@@ -2,6 +2,7 @@
 
 #include <string.h>
 
+#include "hle/d3d12/texture_sync.h"
 #include "hle/d3d12/view_records.h"
 #include "test.h"
 
@@ -605,6 +606,94 @@ static void test_on_ref_dead_generation_recycle() {
     view_records_free(&t);
 }
 
+struct WakeProbe {
+    int id;
+    bool wake_new;
+};
+
+// The production collection gate, replicated: unique new wakes in inbox order (the
+// wake_urgent transition gates duplicates), then the actual texture_sync_wake_compact helper.
+static void test_wake_compact() {
+    auto compact = [](WakeProbe** list, u32 n, WakeProbe** prefix, u32 marked) {
+        texture_sync_wake_compact(list, n, marked,
+                                  [&](u32 i) { return prefix[i]; },
+                                  [](WakeProbe* p) {
+                                      bool was = p->wake_new;
+                                      p->wake_new = false;
+                                      return was;
+                                  });
+    };
+    auto check_ids = [](WakeProbe** list, u32 n, const int* expect) {
+        for (u32 i = n; i-- > 0;)
+            CHECK(list[i]->id == expect[i]);
+    };
+
+    // Zero marked: unchanged (no-progress pass).
+    {
+        WakeProbe probes[5] = {{0, false}, {1, false}, {2, false}, {3, false}, {4, false}};
+        WakeProbe* list[5] = {&probes[0], &probes[1], &probes[2], &probes[3], &probes[4]};
+        compact(list, 5, list, 0);
+        const int expect[5] = {0, 1, 2, 3, 4};
+        check_ids(list, 5, expect);
+    }
+    // Duplicates in the inbox: gate collects [5, 2] once each, inbox order wins.
+    {
+        WakeProbe probes[6] = {{0, false}, {1, false}, {2, true}, {3, false}, {4, false}, {5, true}};
+        WakeProbe* list[6] = {&probes[0], &probes[5], &probes[1], &probes[2], &probes[4], &probes[3]};
+        WakeProbe* prefix[2] = {&probes[5], &probes[2]};
+        compact(list, 6, prefix, 2);
+        const int expect[6] = {5, 2, 0, 1, 4, 3};
+        check_ids(list, 6, expect);
+        for (u32 i = 6; i-- > 0;)
+            CHECK(!probes[i].wake_new);
+    }
+    // Non-new entries keep relative order behind the new batch (earlier urgents included).
+    {
+        WakeProbe probes[6] = {{0, false}, {1, true}, {2, false}, {3, true}, {4, false}, {5, false}};
+        WakeProbe* list[6] = {&probes[5], &probes[0], &probes[3], &probes[4], &probes[1], &probes[2]};
+        WakeProbe* prefix[2] = {&probes[3], &probes[1]};
+        compact(list, 6, prefix, 2);
+        const int expect[6] = {3, 1, 5, 0, 4, 2};
+        check_ids(list, 6, expect);
+    }
+    // All new: front segment is exactly the prefix (inbox) order.
+    {
+        WakeProbe probes[4] = {{0, true}, {1, true}, {2, true}, {3, true}};
+        WakeProbe* list[4] = {&probes[3], &probes[2], &probes[1], &probes[0]};
+        WakeProbe* prefix[4] = {&probes[0], &probes[1], &probes[2], &probes[3]};
+        compact(list, 4, prefix, 4);
+        const int expect[4] = {0, 1, 2, 3};
+        check_ids(list, 4, expect);
+    }
+    // Mixed >256 wakes: 500 new of 1000, exactly once each, odds (inbox order) then evens.
+    {
+        static WakeProbe probes[1000];
+        static WakeProbe* list[1000];
+        static WakeProbe* prefix[500];
+        for (u32 i = 1000; i-- > 0;) {
+            probes[i].id = (int)i;
+            probes[i].wake_new = (i % 2) == 1;
+            list[i] = &probes[i];
+        }
+        u32 slot = 500;
+        for (u32 i = 1000; i-- > 0;)
+            if (i % 2)
+                prefix[--slot] = &probes[i];
+        compact(list, 1000, prefix, 500);
+        u32 idx = 0;
+        for (u32 i = 0; i < 500; i++, idx++)
+            CHECK(list[idx]->id == (int)(2 * i + 1));
+        for (u32 i = 0; i < 500; i++, idx++)
+            CHECK(list[idx]->id == (int)(2 * i));
+        static bool seen[1000];
+        for (u32 i = 1000; i-- > 0;) {
+            CHECK(!seen[list[i]->id]);
+            seen[list[i]->id] = true;
+            CHECK(!list[i]->wake_new);
+        }
+    }
+}
+
 void test_view_records() {
     test_key_descriptions();
     test_dedup_and_references();
@@ -612,6 +701,7 @@ void test_view_records() {
     test_generation_aba_and_release_guard();
     test_on_ref_callback();
     test_on_ref_dead_generation_recycle();
+    test_wake_compact();
     test_grace_and_recycling();
     test_taken_again_restarts_grace();
     test_listing();

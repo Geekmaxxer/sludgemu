@@ -88,6 +88,22 @@ void texture_sync_wake_resource(ConsoleResource* r);
 u64 texture_sync_wake_gen();         // bumped only by successful wake pushes (real resurrections)
 u32 texture_sync_wake_urgent_count(); // dirty entries resurrected from dormant, awaiting upload
 
+// In-place wake priority for a dirty list: move the `marked` prefix entries (new wakes in
+// inbox order, each present in list exactly once) to the front, keeping all other entries'
+// relative order. `is_new` tests and consumes each entry's new-wake marker. No allocation:
+// non-new entries compact to the tail in one reverse pass, then the prefix is laid over the
+// front segment the compaction vacated.
+template <typename T, typename PrefixFn, typename IsNewFn>
+inline void texture_sync_wake_compact(T* list, u32 count, u32 marked, PrefixFn prefix_at,
+                                      IsNewFn is_new) {
+    u32 write = count;
+    for (u32 i = count; i-- > 0;)
+        if (!is_new(list[i]))
+            list[--write] = list[i];
+    for (u32 i = marked; i-- > 0;)
+        list[i] = prefix_at(i);
+}
+
 // A copy or resolve into `r` (a texture this keeps, texture_sync_tracks) was recorded. On console the copy
 // writes the texture's memory; here it writes the desktop texture only, so from then on nothing refills the
 // texture from title memory, which still holds what was there before the copy: marks of its memory (CPU

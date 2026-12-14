@@ -55,7 +55,7 @@ struct SyncEntry {
     bool dormant_dirty;       // placed_view parked with view_slot_refs == 0; wake-up queues full upload
     bool map_pending;         // a TEX_MARK_MAP arrived whose tile unmapping no submit has processed yet
     bool wake_urgent;         // resurrected from dormant: full upload must not wait behind the budget
-    u32 wake_seq;             // drain batch that woke this entry (single-partition priority key)
+    bool wake_new;            // transient in-drain marker: newly woken this drain (partition key)
 };
 
 struct StripEntryRef {
@@ -328,7 +328,6 @@ static struct {
     u32 dirty_linear; // dirty entries with e.linear (under lock)
     u32 dirty_urgent; // dirty entries with e.resource->host_written (under lock)
     u32 wake_urgent;  // dirty entries resurrected from dormant (under lock)
-    u32 wake_seq_counter; // last drain batch stamp for wake priority partitioning (under lock)
     volatile long dirty; // entries marked and not uploaded yet
     volatile LONG64 placed_skipped_fast; // lock-free placed-texture skips folded into stats.placed_skipped
     // Removed textures whose tiles are still mapped (with a reference to each texture): the next
@@ -1123,7 +1122,7 @@ static bool drain_inboxes_locked(u64* refused_base_out = nullptr, u64* refused_s
 
     MarkResInboxItem* mark_batch = nullptr;
     u32 mark_n = g_mark_res_inbox.drain_locked(&mark_batch);
-    u32 wake_seq = 0; // this drain's wake batch stamp (assigned on first wake below)
+    u32 wake_marked = 0; // unique new wakes this drain, collected into mark_batch[0..wake_marked)
     for (u32 k = 0; k < mark_n; k++) {
         const MarkResInboxItem& item = mark_batch[k];
         ConsoleResource* r = item.resource;
@@ -1141,13 +1140,12 @@ static bool drain_inboxes_locked(u64* refused_base_out = nullptr, u64* refused_s
             if (!e->wake_urgent) {
                 e->wake_urgent = true;
                 g_sync.wake_urgent++;
+                e->wake_new = true;
+                // Collect in inbox order into the consumed batch prefix (wake_marked <= k, and
+                // slot k's resource is this same r): unique because the flag transition above
+                // gates it — later wake items for this entry find wake_urgent already set.
+                mark_batch[wake_marked++].resource = r;
             }
-            if (!wake_seq) {
-                wake_seq = ++g_sync.wake_seq_counter;
-                if (!wake_seq)
-                    wake_seq = ++g_sync.wake_seq_counter;
-            }
-            e->wake_seq = wake_seq; // priority applied by the single partition after this loop
         } else if (e->dormant_dirty && item.reason == TEX_MARK_MAP) {
             mark_entry_dirty_locked(*e, item.reason); // dirties + map_pending, stays dormant
         } else if (e->dormant_dirty) {
@@ -1162,27 +1160,19 @@ static bool drain_inboxes_locked(u64* refused_base_out = nullptr, u64* refused_s
         }
     }
 
-    if (wake_seq && g_sync.dirty_list_count) {
-        // Single stable partition: woken entries first (relative order preserved on both
-        // sides), replacing per-wake remove+front memmoves (quadratic under the sync lock
-        // when mirroring resurrects hundreds of dormant textures in one drain).
-        ConsoleResource** tmp =
-            (ConsoleResource**)malloc((usize)g_sync.dirty_list_count * sizeof(ConsoleResource*));
-        if (!tmp)
-            FATAL("out of memory partitioning woken textures");
-        u32 t = 0;
-        for (u32 i = 0; i < g_sync.dirty_list_count; i++) {
-            SyncEntry* we = find_entry_locked(g_sync.dirty_list[i]);
-            if (we && we->wake_seq == wake_seq)
-                tmp[t++] = g_sync.dirty_list[i];
-        }
-        for (u32 i = 0; i < g_sync.dirty_list_count; i++) {
-            SyncEntry* we = find_entry_locked(g_sync.dirty_list[i]);
-            if (!we || we->wake_seq != wake_seq)
-                tmp[t++] = g_sync.dirty_list[i];
-        }
-        memcpy(g_sync.dirty_list, tmp, (usize)g_sync.dirty_list_count * sizeof(ConsoleResource*));
-        free(tmp);
+    if (wake_marked) {
+        // In-place priority: compact non-new entries to the tail (order preserved), then lay
+        // the collected new wakes (inbox order) over the front segment. No allocation.
+        texture_sync_wake_compact(g_sync.dirty_list, g_sync.dirty_list_count, wake_marked,
+                                  [&](u32 i) { return mark_batch[i].resource; },
+                                  [](ConsoleResource* r) {
+                                      SyncEntry* we = find_entry_locked(r);
+                                      if (we && we->wake_new) {
+                                          we->wake_new = false;
+                                          return true;
+                                      }
+                                      return false;
+                                  });
     }
 
     bool refused_cpu = false;
