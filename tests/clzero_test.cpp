@@ -27,7 +27,9 @@ void test_clzero() {
     //           mov rax, rdx; add rdx, 0x0380; 10-byte nop
     //   Loop 5: clzero; add rax, 64; cmp rax, rdx; jb -12  (   896 B)
     //   Stop:   vxorps xmm0, xmm0, xmm0
-    static const u8 k_chained5[] = {
+    // Align static code blobs so .rdata layout shifts cannot make whole-loop tests straddle a 4 KiB
+    // page boundary (cpu_emulate_clzero clamps lookahead to one page; Tests 12/13/15 test straddling).
+    alignas(256) static const u8 k_chained5[] = {
         0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x4c, 0x39, 0xd0, 0x72, 0xf4, 0x4c, 0x89, 0xd0, 0x49,
         0x81, 0xc2, 0x80, 0x1b, 0x00, 0x00, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x4c, 0x39, 0xd0, 0x72, 0xf4, 0x4c, 0x89, 0xc8, 0x49,
@@ -68,7 +70,7 @@ void test_clzero() {
     }
 
     // Test 2: Pattern 2 (mov rax, r10; add r10, 64; clzero; cmp r10, r11; jb -15), entered at clzero.
-    static const u8 k_pat2[] = {
+    alignas(64) static const u8 k_pat2[] = {
         0x4c, 0x89, 0xd0,       // mov rax, r10
         0x49, 0x83, 0xc2, 0x40, // add r10, 64
         0x0f, 0x01, 0xfc,       // clzero
@@ -99,7 +101,7 @@ void test_clzero() {
     }
 
     // Test 3: Unaligned start pointer (cur = buf + 17, limit = buf + 200 -> 3 lines [0..192)).
-    static const u8 k_pat1[] = {
+    alignas(64) static const u8 k_pat1[] = {
         0x0f, 0x01, 0xfc,       // clzero
         0x48, 0x83, 0xc0, 0x40, // add rax, 64
         0x4c, 0x39, 0xd0,       // cmp rax, r10
@@ -194,7 +196,7 @@ void test_clzero() {
         }
 
         // 5c: Chained 2 loops where Loop 1 zeroes half of page 0 and Loop 2 hits guard page 1.
-        static const u8 k_chained2[] = {
+        alignas(64) static const u8 k_chained2[] = {
             0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x4c, 0x39, 0xd0, 0x72, 0xf4, 0x4c,
             0x89, 0xd0, 0x49, 0x81, 0xc2, 0x00, 0x20, 0x00, 0x00, // add r10, 8192
             0x90,                                                 // 1-byte nop
@@ -324,7 +326,7 @@ void test_clzero() {
     // Test 9: Chained loops separated by a negative imm32 add (add rax, -64): sign extension in
     // both the lookahead and the interpretive execution.
     {
-        static const u8 k_neg[] = {
+        alignas(64) static const u8 k_neg[] = {
             0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x4c, 0x39, 0xd0, 0x72, 0xf4, // loop A (cmp rax, r10)
             0x48, 0x81, 0xc0, 0xc0, 0xff, 0xff, 0xff,                               // add rax, -64
             0x90,                                                                   // nop
@@ -354,10 +356,10 @@ void test_clzero() {
     // Test 10: Two chained Pattern-2 loops: loop B's mov/add doubles as the setup the
     // lookahead scans, and its lookbehind must match at its clzero.
     {
-        static const u8 k_pat2x2[] = {
+        alignas(64) static const u8 k_pat2x2[] = {
             0x4c, 0x89, 0xd0, 0x49, 0x83, 0xc2, 0x40, 0x0f, 0x01, 0xfc, 0x4d, 0x39, 0xda, 0x72,
-            0xf1,                                     // loop A: mov rax, r10; add r10, 64; clzero; cmp r10, r11; jb -15
-            0x4c, 0x89, 0xc8, 0x49, 0x83, 0xc1, 0x40, // mov rax, r9; add r9, 64
+            0xf1, // loop A: mov rax, r10; add r10, 64; clzero; cmp r10, r11; jb -15
+            0x4c, 0x89, 0xc8, 0x49, 0x83, 0xc1, 0x40,       // mov rax, r9; add r9, 64
             0x0f, 0x01, 0xfc, 0x4d, 0x39, 0xc1, 0x72, 0xf1, // loop B: clzero; cmp r9, r8; jb -15
             0xc3,                                           // ret
         };
