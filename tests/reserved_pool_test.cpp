@@ -1,0 +1,286 @@
+// Placed-view reserved texture recycle pool (hle/d3d12/reserved_pool.h).
+
+#include <stdlib.h>
+
+#include "hle/d3d12/reserved_pool.h"
+#include "test.h"
+
+static D3D12_RESOURCE_DESC1 make_desc1(D3D12_RESOURCE_DIMENSION dim, u64 w, u32 h, u16 depth, u16 mips,
+                                       DXGI_FORMAT fmt, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE) {
+    D3D12_RESOURCE_DESC1 d = {};
+    d.Dimension = dim;
+    d.Width = w;
+    d.Height = h;
+    d.DepthOrArraySize = depth;
+    d.MipLevels = mips;
+    d.Format = fmt;
+    d.SampleDesc = {1, 0};
+    d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    d.Flags = flags;
+    return d;
+}
+
+static D3D12_RESOURCE_DESC make_desc0(D3D12_RESOURCE_DIMENSION dim, u64 w, u32 h, u16 depth, u16 mips,
+                                      DXGI_FORMAT fmt, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE) {
+    D3D12_RESOURCE_DESC d = {};
+    d.Dimension = dim;
+    d.Alignment = 65536;
+    d.Width = w;
+    d.Height = h;
+    d.DepthOrArraySize = depth;
+    d.MipLevels = mips;
+    d.Format = fmt;
+    d.SampleDesc = {1, 0};
+    d.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+    d.Flags = flags;
+    return d;
+}
+
+static void test_reserved_keys() {
+    ReservedTextureKey k1 = {}, k0 = {};
+    D3D12_RESOURCE_DESC1 d1 = make_desc1(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1024, 512, 1, 0, DXGI_FORMAT_BC1_UNORM);
+    D3D12_RESOURCE_DESC d0 = make_desc0(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1024, 512, 1, 11, DXGI_FORMAT_BC1_UNORM);
+    CHECK(reserved_texture_key_from_desc1(d1, &k1));
+    CHECK(reserved_texture_key_from_desc(d0, &k0));
+    CHECK(k1.mip_levels == 11);
+    CHECK(reserved_texture_key_equal(k1, k0));
+    CHECK(reserved_texture_key_hash(k1) == reserved_texture_key_hash(k0));
+
+    // 3D texture full mip count uses depth as well.
+    D3D12_RESOURCE_DESC1 d3 = make_desc1(D3D12_RESOURCE_DIMENSION_TEXTURE3D, 32, 16, 128, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+    ReservedTextureKey k3 = {};
+    CHECK(reserved_texture_key_from_desc1(d3, &k3));
+    CHECK(k3.mip_levels == 8);
+
+    // Reject MSAA, non-2D/3D, non-64KB layout, sampler feedback.
+    D3D12_RESOURCE_DESC1 msaa = d1;
+    msaa.SampleDesc.Count = 4;
+    CHECK(!reserved_texture_key_from_desc1(msaa, &k1));
+
+    D3D12_RESOURCE_DIMENSION tex1d = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+    D3D12_RESOURCE_DESC1 d1d = d1;
+    d1d.Dimension = tex1d;
+    CHECK(!reserved_texture_key_from_desc1(d1d, &k1));
+
+    D3D12_RESOURCE_DESC1 fb = d1;
+    fb.SamplerFeedbackMipRegion.Width = 4;
+    CHECK(!reserved_texture_key_from_desc1(fb, &k1));
+
+    D3D12_RESOURCE_DESC bad_layout = d0;
+    bad_layout.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    CHECK(!reserved_texture_key_from_desc(bad_layout, &k0));
+}
+
+struct MockPoolCtx {
+    u64 completed;
+    bool locked;
+    u32 point_while_locked;
+};
+
+static void mock_lock(void* raw, bool acquire) {
+    ((MockPoolCtx*)raw)->locked = acquire;
+}
+
+static bool mock_point_reached(const GpuRetirePoint& pt, void* raw) {
+    MockPoolCtx* c = (MockPoolCtx*)raw;
+    if (c->locked)
+        c->point_while_locked++; // drain must query points outside the pool lock
+    return pt.after[0] <= c->completed;
+}
+
+static GpuRetirePoint make_point(u64 v) {
+    GpuRetirePoint p = {};
+    p.after[0] = v;
+    return p;
+}
+
+static u32 drain_pool(ReservedTexturePool* pool, MockPoolCtx* ctx, u64 now_ms, void** rel, u32* rel_n,
+                      void** ret, u32* ret_n) {
+    *rel_n = 0;
+    *ret_n = 0;
+    return reserved_pool_drain_pending(pool, now_ms, mock_lock, mock_point_reached, ctx, rel, rel_n,
+                                       RESERVED_POOL_DRAIN_MAX, ret, ret_n, RESERVED_POOL_DRAIN_MAX);
+}
+
+static void test_pending_drain_and_defer() {
+    ReservedTexturePool* pool = (ReservedTexturePool*)calloc(1, sizeof(ReservedTexturePool));
+    CHECK(pool != nullptr);
+    if (!pool)
+        return;
+
+    ReservedTextureKey kA = {}, kB = {};
+    CHECK(reserved_texture_key_from_desc(
+        make_desc0(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1024, 1024, 1, 9, DXGI_FORMAT_BC1_UNORM), &kA));
+    CHECK(reserved_texture_key_from_desc(
+        make_desc0(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 512, 512, 1, 8, DXGI_FORMAT_BC7_UNORM), &kB));
+
+    void* r1 = (void*)(uintptr_t)0x1001;
+    void* r2 = (void*)(uintptr_t)0x1002;
+    void* r3 = (void*)(uintptr_t)0x1003;
+    void* overflow = nullptr;
+
+    // Points are not monotonic in push order: r1 (pushed first) retires against a later point.
+    reserved_pool_push_pending(pool, r1, kA, make_point(20), 100, &overflow);
+    CHECK(overflow == nullptr);
+    reserved_pool_push_pending(pool, r2, kB, make_point(10), 100, &overflow);
+    CHECK(overflow == nullptr);
+    reserved_pool_push_pending(pool, r3, kA, make_point(10), 100, &overflow);
+    CHECK(overflow == nullptr);
+    CHECK(pool->pending_count == 3);
+
+    void* rel[RESERVED_POOL_DRAIN_MAX];
+    void* ret[RESERVED_POOL_DRAIN_MAX];
+    u32 rel_n = 0, ret_n = 0;
+
+    // Nothing reached yet: nothing promotes or ejects, and points are queried unlocked.
+    MockPoolCtx ctx = {5, false, 0};
+    CHECK(drain_pool(pool, &ctx, 105, rel, &rel_n, ret, &ret_n) == 0);
+    CHECK(pool->pending_count == 3);
+    CHECK(pool->ready_count == 0);
+    CHECK(ctx.point_while_locked == 0);
+
+    // Point 10 reached: r2 and r3 promote without convoying behind unreached r1.
+    ctx.completed = 10;
+    CHECK(drain_pool(pool, &ctx, 110, rel, &rel_n, ret, &ret_n) == 2);
+    CHECK(pool->ready_count == 2);
+    CHECK(pool->pending_count == 1); // only r1 remains
+    CHECK(ret_n == 0);
+    CHECK(reserved_pool_pop_ready(pool, kB) == r2);
+    CHECK(reserved_pool_pop_ready(pool, kA) == r3);
+
+    // Rapid drains inside the grace window must not eject unreached r1.
+    for (u32 i = 0; i < 32; i++) {
+        CHECK(drain_pool(pool, &ctx, 120 + i * 2, rel, &rel_n, ret, &ret_n) == 0);
+        CHECK(ret_n == 0);
+        CHECK(pool->pending_count == 1);
+    }
+
+    // Point 20 reached: r1 promotes.
+    ctx.completed = 20;
+    CHECK(drain_pool(pool, &ctx, 200, rel, &rel_n, ret, &ret_n) == 1);
+    CHECK(reserved_pool_pop_ready(pool, kA) == r1);
+    CHECK(ctx.point_while_locked == 0);
+
+    // Miss counting is the pop caller's choice: suppressed pops do not count.
+    u64 misses = pool->misses;
+    CHECK(reserved_pool_pop_ready(pool, kA, false) == nullptr);
+    CHECK(pool->misses == misses);
+    CHECK(reserved_pool_pop_ready(pool, kA, true) == nullptr);
+    CHECK(pool->misses == misses + 1);
+
+    free(pool);
+
+    // Aged fallback: an entry whose point never reaches ejects once RESERVED_POOL_MAX_DEFER_MS
+    // passes, even when it sits beyond the first drain batch in slot order (aged-first snapshot).
+    pool = (ReservedTexturePool*)calloc(1, sizeof(ReservedTexturePool));
+    CHECK(pool != nullptr);
+    if (!pool)
+        return;
+    void* filler[RESERVED_POOL_DRAIN_MAX + 8];
+    for (u32 i = 0; i < ARRAY_COUNT(filler); i++) {
+        filler[i] = (void*)(uintptr_t)(0x3000 + i);
+        reserved_pool_push_pending(pool, filler[i], kA, make_point(9999), 4600, &overflow);
+        CHECK(overflow == nullptr);
+    }
+    void* aged = (void*)(uintptr_t)0x3BAD;
+    reserved_pool_push_pending(pool, aged, kA, make_point(9999), 100, &overflow);
+    CHECK(overflow == nullptr);
+    CHECK(pool->pending_count == ARRAY_COUNT(filler) + 1);
+
+    MockPoolCtx ctx2 = {0, false, 0};
+    CHECK(drain_pool(pool, &ctx2, 100 + RESERVED_POOL_MAX_DEFER_MS, rel, &rel_n, ret, &ret_n) == 1);
+    CHECK(ret_n == 1 && ret[0] == aged);
+    CHECK(rel_n == 0);
+    CHECK(pool->pending_count == ARRAY_COUNT(filler));
+
+    free(pool);
+}
+
+static void test_pending_slots_and_overflow() {
+    ReservedTexturePool* pool = (ReservedTexturePool*)calloc(1, sizeof(ReservedTexturePool));
+    CHECK(pool != nullptr);
+    if (!pool)
+        return;
+
+    ReservedTextureKey kSame = {};
+    CHECK(reserved_texture_key_from_desc(
+        make_desc0(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 256, 256, 1, 7, DXGI_FORMAT_BC7_UNORM), &kSame));
+
+    // A snapshot candidate goes stale after its slot is taken and reused (generation bump).
+    void* first = (void*)(uintptr_t)0x4001;
+    void* overflow = nullptr;
+    reserved_pool_push_pending(pool, first, kSame, make_point(1), 100, &overflow);
+    CHECK(overflow == nullptr);
+    ReservedPendingCandidate cand[4] = {};
+    CHECK(reserved_pool_snapshot_pending(pool, 100, cand, ARRAY_COUNT(cand)) == 1);
+    CHECK(cand[0].resource == first);
+    CHECK(reserved_pool_take_pending(pool, cand[0]));
+    CHECK(!reserved_pool_take_pending(pool, cand[0])); // already released
+    void* second = (void*)(uintptr_t)0x4002;
+    reserved_pool_push_pending(pool, second, kSame, make_point(2), 101, &overflow);
+    CHECK(overflow == nullptr);
+    CHECK(!reserved_pool_take_pending(pool, cand[0])); // stale generation never matches the new entry
+    CHECK(pool->pending_count == 1);
+
+    // Fill pending to capacity (the entry above included) and verify oldest-first overflow.
+    for (u32 i = 1; pool->pending_count < RESERVED_POOL_PENDING_CAP; i++) {
+        reserved_pool_push_pending(pool, (void*)(uintptr_t)(0x50000 + i), kSame, make_point(i + 1), 100 + i,
+                                   &overflow);
+        CHECK(overflow == nullptr);
+    }
+    reserved_pool_push_pending(pool, (void*)(uintptr_t)0x77777, kSame, make_point(99999), 99999, &overflow);
+    CHECK(overflow == second); // oldest retirement time (101) evicted
+    CHECK(pool->pending_count == RESERVED_POOL_PENDING_CAP);
+    CHECK(pool->evicted_pending == 1);
+
+    free(pool);
+}
+
+static void test_lifo_lru_and_overflow() {
+    ReservedTexturePool* pool = (ReservedTexturePool*)calloc(1, sizeof(ReservedTexturePool));
+    CHECK(pool != nullptr);
+    if (!pool)
+        return;
+
+    // LIFO reuse within same key.
+    ReservedTextureKey kSame = {};
+    CHECK(reserved_texture_key_from_desc(
+        make_desc0(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 256, 256, 1, 7, DXGI_FORMAT_BC7_UNORM), &kSame));
+    void* ev = nullptr;
+    reserved_pool_insert_ready(pool, (void*)(uintptr_t)0x2001, kSame, &ev);
+    CHECK(ev == nullptr);
+    reserved_pool_insert_ready(pool, (void*)(uintptr_t)0x2002, kSame, &ev);
+    CHECK(ev == nullptr);
+    CHECK(reserved_pool_pop_ready(pool, kSame) == (void*)(uintptr_t)0x2002);
+    CHECK(reserved_pool_pop_ready(pool, kSame) == (void*)(uintptr_t)0x2001);
+    CHECK(reserved_pool_pop_ready(pool, kSame) == nullptr);
+
+    // Fill ready pool to RESERVED_POOL_READY_CAP with distinct shapes and verify LRU eviction order.
+    for (u32 i = 0; i < RESERVED_POOL_READY_CAP; i++) {
+        ReservedTextureKey k = {};
+        CHECK(reserved_texture_key_from_desc(
+            make_desc0(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 64 + (u64)i * 4, 64, 1, 1, DXGI_FORMAT_BC1_UNORM), &k));
+        reserved_pool_insert_ready(pool, (void*)(uintptr_t)(0x10000 + i), k, &ev);
+        CHECK(ev == nullptr);
+    }
+    CHECK(pool->ready_count == RESERVED_POOL_READY_CAP);
+
+    ReservedTextureKey kExtra = {};
+    CHECK(reserved_texture_key_from_desc(
+        make_desc0(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 4096, 64, 1, 1, DXGI_FORMAT_BC1_UNORM), &kExtra));
+    reserved_pool_insert_ready(pool, (void*)(uintptr_t)0x99999, kExtra, &ev);
+    CHECK(ev == (void*)(uintptr_t)0x10000); // oldest inserted was evicted
+    CHECK(pool->ready_count == RESERVED_POOL_READY_CAP);
+    CHECK(pool->evicted_ready == 1);
+    CHECK(reserved_pool_pop_ready(pool, kExtra) == (void*)(uintptr_t)0x99999);
+    CHECK(pool->ready_count == RESERVED_POOL_READY_CAP - 1);
+
+    free(pool);
+}
+
+void test_reserved_pool() {
+    test_reserved_keys();
+    test_pending_drain_and_defer();
+    test_pending_slots_and_overflow();
+    test_lifo_lru_and_overflow();
+}

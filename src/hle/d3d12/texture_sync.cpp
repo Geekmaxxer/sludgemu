@@ -79,6 +79,9 @@ struct SyncStats {
     u64 direct_pt_loads;
     u64 direct_win_loads;
     u64 placed_skipped;
+    u64 recycle_reject_pending;
+    u64 recycle_reject_compact;
+    u64 tiles_lost;
 };
 
 struct HotTex {
@@ -110,6 +113,7 @@ struct TextureTiles;
 struct RemovedTexture {
     ID3D12Resource* texture;
     TextureTiles* tiles;
+    bool recycle;
 };
 
 // Tiles of a group whose title memory went away, unmapped once the work counted before that finished
@@ -695,15 +699,20 @@ static void log_sync_stats(const SyncReportSnapshot& s) {
     u64 d_dir_pt = a.direct_pt_loads - b.direct_pt_loads;
     u64 d_dir_win = a.direct_win_loads - b.direct_win_loads;
     u64 d_plc_skip = a.placed_skipped - b.placed_skipped;
+    u64 d_rec_pend = a.recycle_reject_pending - b.recycle_reject_pending;
+    u64 d_rec_comp = a.recycle_reject_compact - b.recycle_reject_compact;
+    u64 d_tiles_lost = a.tiles_lost - b.tiles_lost;
     LOG_I("d3d12",
           "texture sync, last %.0f s: batches=%llu (cap=%llu), loads=%llu (res=%llu lin=%llu subs=%llu), "
-          "staged=%llu MiB direct=%llu MiB (dir_pt=%llu dir_win=%llu), plc_skip=%llu; "
+          "staged=%llu MiB direct=%llu MiB (dir_pt=%llu dir_win=%llu), plc_skip=%llu pool_rej(pend/comp)=%llu/%llu "
+          "tiles_lost=%llu; "
           "marks_new(add/map/dev/wat/plc/mip/cpu=%llu/%llu/%llu/%llu/%llu/%llu/%llu); "
           "up_rsn(add/map/dev/wat/plc/mip/cpu=%llu/%llu/%llu/%llu/%llu/%llu/%llu)",
           (double)s.ms / 1000.0, (unsigned long long)d_batches, (unsigned long long)d_cap64,
           (unsigned long long)(d_loads + d_lin), (unsigned long long)d_res, (unsigned long long)d_lin,
           (unsigned long long)d_subs, (unsigned long long)d_staged, (unsigned long long)d_direct,
           (unsigned long long)d_dir_pt, (unsigned long long)d_dir_win, (unsigned long long)d_plc_skip,
+          (unsigned long long)d_rec_pend, (unsigned long long)d_rec_comp, (unsigned long long)d_tiles_lost,
           (unsigned long long)(a.marks_new[TEX_MARK_ADD] - b.marks_new[TEX_MARK_ADD]),
           (unsigned long long)(a.marks_new[TEX_MARK_MAP] - b.marks_new[TEX_MARK_MAP]),
           (unsigned long long)(a.marks_new[TEX_MARK_DEV] - b.marks_new[TEX_MARK_DEV]),
@@ -1178,9 +1187,33 @@ void texture_sync_add(ConsoleResource* r) {
 
 static void free_tiles(TextureTiles* t);
 
-static void retire_tiles(ID3D12Resource* texture, TextureTiles* t);
+static TextureTilesRetire retire_tiles(ID3D12Resource* texture, TextureTiles* t, bool recycle);
 
-void texture_sync_remove(ConsoleResource* r) {
+// A deferred unmap still to be issued for this texture would unmap a future owner's tiles if the
+// texture were recycled first. Issued ones already flushed to the tile queue (their submission is
+// in any point taken at handoff), cancelled ones never issue. Sync lock held.
+static bool recycle_pending_clear_locked(ID3D12Resource* texture) {
+    for (long i = 0; i < g_sync.pending_count; i++) {
+        const PendingUnmap& p = g_sync.pending[i];
+        if (p.texture == texture && !p.cancelled && !p.issued)
+            return false;
+    }
+    return true;
+}
+
+// A selected compaction batch naming this texture holds its own reference and copies from it;
+// recycling it now would let the batch read a future owner's tiles. Sync lock held.
+static bool recycle_compact_clear_locked(ID3D12Resource* texture) {
+    if (!InterlockedCompareExchange(&g_sync.compact_pending_active, 0, 0))
+        return true;
+    for (u32 i = 0; i != g_sync.compact_batch_n; i++)
+        if (g_sync.compact_batch[i].tex == texture)
+            return false;
+    return true;
+}
+
+TextureRemoveResult texture_sync_remove(ConsoleResource* r) {
+    TextureRemoveResult result = {TEX_TILES_NONE, false};
     u64 start = 0, size = 0;
     u8 removed_strips = 0;
     u8 removed_strip_shift = 0;
@@ -1188,6 +1221,9 @@ void texture_sync_remove(ConsoleResource* r) {
     u64 ref_base = 0, ref_size = 0;
     AcquireSRWLockExclusive(&g_sync.lock);
     bool refused_cpu = drain_inboxes_locked(&ref_base, &ref_size);
+    // Recycle snapshot, taken here under the lock: host_written is set under this lock by
+    // texture_sync_host_written, and reserved/placed_view/cast_views/target are fixed at creation.
+    bool recycle = r->reserved && r->placed_view && !r->host_written && !r->cast_views && !r->target;
     if (SyncEntry* e = r->sync_entry) {
         if (e->dirty) {
             dirty_list_remove(r);
@@ -1213,7 +1249,8 @@ void texture_sync_remove(ConsoleResource* r) {
             if (g_sync.compact_batch[i].entry == e)
                 InterlockedExchange(&g_sync.compact_pending_invalid, 1);
         tiled_entries_remove_locked(e);
-        retire_tiles(r->texture, e->tiles);
+        result.tiles = retire_tiles(r->texture, e->tiles, recycle);
+        result.recycle = recycle;
         start = e->start;
         size = e->end - start;
         removed_strips = e->strip_count;
@@ -1236,6 +1273,20 @@ void texture_sync_remove(ConsoleResource* r) {
     // Serialize the last unwatch with a same-range replacement checking or arming its watch.
     if (size && !shared && !removed_strips)
         mem_unwatch_writes((const void*)start, size);
+    if (result.tiles == TEX_TILES_LOST) {
+        result.recycle = false; // tiles stay mapped on the dying texture: it must never be reused
+    } else if (result.tiles == TEX_TILES_NONE) {
+        // The caller hands the texture to the pool right after this lock is released, so the
+        // pending-unmap/compaction checks are judged here, their last chance under the lock.
+        result.recycle = recycle && r->texture != nullptr;
+        if (result.recycle && !recycle_pending_clear_locked(r->texture)) {
+            result.recycle = false;
+            g_sync.stats.recycle_reject_pending++;
+        } else if (result.recycle && !recycle_compact_clear_locked(r->texture)) {
+            result.recycle = false;
+            g_sync.stats.recycle_reject_compact++;
+        }
+    }
     ReleaseSRWLockExclusive(&g_sync.lock);
     if (had_tiles)
         texture_sync_note_release();
@@ -1250,6 +1301,7 @@ void texture_sync_remove(ConsoleResource* r) {
             mem_unwatch_writes((const void*)(start + off), len, TEX_STRIP_WATCH_CLIENT);
         }
     }
+    return result;
 }
 
 // Refills refused for textures GPU copies wrote, logged at most every 10 s, when they moved: how often title
@@ -2830,27 +2882,29 @@ static void scratch_barrier(ID3D12GraphicsCommandList8* list, ID3D12Resource* bu
 // when they run. Its tiles stay mapped until the next texture_sync_record unmaps them on the tile queue;
 // title work counted after that waits for it, so its writes go nowhere, and the tiles go back to the pool
 // once the work counted before it finished. Sync lock held.
-static void retire_tiles(ID3D12Resource* texture, TextureTiles* t) {
+static TextureTilesRetire retire_tiles(ID3D12Resource* texture, TextureTiles* t, bool recycle) {
     bool mapped = false;
     for (u32 i = 0; t && i < t->group_count && !mapped; i++)
         mapped = t->groups[i].mapped;
     if (!mapped || !texture) {
         free_tiles(t); // nothing mapped (or no texture to have mapped them)
-        return;
+        return TEX_TILES_NONE;
     }
     if ((u32)g_sync.removed_count == g_sync.removed_capacity) {
         u32 capacity = g_sync.removed_capacity ? g_sync.removed_capacity * 2 : 64;
         RemovedTexture* grown = (RemovedTexture*)realloc(g_sync.removed, capacity * sizeof(RemovedTexture));
         if (!grown) {
             LOG_E_ONCE("d3d12", "out of memory removing textures; their tiles are lost");
-            return; // lost rather than handed out while work may write them
+            g_sync.stats.tiles_lost++;
+            return TEX_TILES_LOST; // lost rather than handed out while work may write them
         }
         g_sync.removed = grown;
         g_sync.removed_capacity = capacity;
     }
     texture->AddRef();
-    g_sync.removed[g_sync.removed_count] = {texture, t};
+    g_sync.removed[g_sync.removed_count] = {texture, t, recycle};
     g_sync.removed_count = g_sync.removed_count + 1;
+    return TEX_TILES_QUEUED;
 }
 
 // Unmaps the tiles of removed textures on the tile queue; the textures go once that is counted
@@ -2888,8 +2942,30 @@ static void submit_tile_changes() {
     g_sync.freed_count = 0;
     if (freed_n)
         gpu_tiles_reclaim();
-    for (long i = 0; i < g_sync.removed_count; i++)
-        gpu_retire(g_sync.removed[i].texture); // (hands over the reference retire_tiles took)
+    // The tile-queue submission above counted this pass's unmaps, so a point taken now covers
+    // them (and every submission numbered before the removals). One point serves the whole pass.
+    GpuRetirePoint point;
+    bool have_point = false;
+    for (long i = 0; i < g_sync.removed_count; i++) {
+        ID3D12Resource* texture = g_sync.removed[i].texture;
+        bool recycle = g_sync.removed[i].recycle && texture != nullptr;
+        if (recycle && !recycle_pending_clear_locked(texture)) {
+            recycle = false;
+            g_sync.stats.recycle_reject_pending++;
+        } else if (recycle && !recycle_compact_clear_locked(texture)) {
+            recycle = false;
+            g_sync.stats.recycle_reject_compact++;
+        }
+        if (recycle) {
+            if (!have_point) {
+                gpu_retire_point(&point);
+                have_point = true;
+            }
+            console_reserved_texture_retire(texture, point); // (hands over the reference retire_tiles took)
+        } else {
+            gpu_retire(texture); // (hands over the reference retire_tiles took)
+        }
+    }
     g_sync.removed_count = 0;
 }
 

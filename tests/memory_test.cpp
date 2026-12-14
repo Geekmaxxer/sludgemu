@@ -3542,6 +3542,7 @@ void test_command_args();
 void test_shared_tiles();
 void test_tile_classes();
 void test_texture_source_plan();
+void test_reserved_pool();
 void test_page_entries();
 void test_dxil_writer();
 void test_shader_ir();
@@ -3616,6 +3617,7 @@ int main(int argc, char** argv) {
     test_shared_tiles();
     test_tile_classes();
     test_texture_source_plan();
+    test_reserved_pool();
     test_page_entries();
     test_xapu_decode();
     test_xapu_convert();

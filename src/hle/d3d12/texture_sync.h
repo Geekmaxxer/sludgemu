@@ -42,7 +42,22 @@ bool texture_sync_tracks(const D3D12_RESOURCE_DESC1& desc);
 bool texture_sync_tiles(const D3D12_RESOURCE_DESC1& desc);
 
 void texture_sync_add(ConsoleResource* r);
-void texture_sync_remove(ConsoleResource* r);
+
+// What happened to a removed texture's tiles (see texture_sync_remove):
+enum TextureTilesRetire : u8 {
+    TEX_TILES_NONE = 0,   // nothing was mapped (tiles freed here): safe to hand over at once
+    TEX_TILES_QUEUED = 1, // unmapping queued on g_sync.removed, which owns a texture reference
+    TEX_TILES_LOST = 2,   // out of memory queueing: tiles stay mapped on the dying texture, never reuse it
+};
+struct TextureRemoveResult {
+    TextureTilesRetire tiles;
+    // Recycle snapshot taken under g_sync.lock (reserved placed view never written by GPU copies,
+    // no cast views, no target twin). For TEX_TILES_NONE it already includes the pending-unmap and
+    // compaction clear checks; for TEX_TILES_QUEUED submit_tile_changes re-checks them at handoff.
+    bool recycle;
+};
+// Removes `r` from texture sync.
+TextureRemoveResult texture_sync_remove(ConsoleResource* r);
 
 
 enum TextureMarkReason : u8 {
