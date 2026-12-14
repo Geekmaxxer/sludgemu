@@ -1753,6 +1753,10 @@ u64 texture_sync_wake_gen() {
     return (u64)InterlockedCompareExchange64(&g_sync_wake_gen, 0, 0);
 }
 
+u32 texture_sync_dirty_count() {
+    return (u32)g_sync.dirty;
+}
+
 u32 texture_sync_wake_urgent_count() {
     AcquireSRWLockShared(&g_sync.lock);
     u32 n = g_sync.wake_urgent;
