@@ -1508,7 +1508,7 @@ static void emit_latch(IrTranslator& x, u32 b, s32 h) {
 static void emit_note_loop_cap(IrTranslator& x, IrVal cap_site, IrVal cap_info, const IrVal cmp[3],
                                bool has_compares) {
     IrModule* m = x.m;
-    IrBlock first = ir_block(m), join = ir_block(m);
+    IrBlock first = ir_block(m), owned = ir_block(m), join = ir_block(m);
     ir_cbr(m, ir_dxop(m, DXOP_WaveIsFirstLane, IR_VOID, nullptr, 0), first, join);
     ir_seal(m, first);
     ir_set_block(m, first);
@@ -1517,17 +1517,18 @@ static void emit_note_loop_cap(IrTranslator& x, IrVal cap_site, IrVal cap_info, 
     u32 entry = loop_cap_entry(x.t), tag = x.t.code_tag;
     IrVal claim[6] = {handle, x.k(entry), undef, undef, x.k(0), x.k(tag)};
     IrVal owner = ir_dxop(m, DXOP_AtomicCompareExchange, IR_I32, claim, 6);
-    // Another program's entry: the compare value ~0 never matches, and adding 0 changes nothing.
     IrVal mine = x.lor(x.eq(owner, x.k(0)), x.eq(owner, x.k(tag)));
-    IrVal empty = x.sel(mine, x.k(0), x.k(0xFFFFFFFFu));
-    IrVal hits[6] = {handle, x.k(DX_ATOMIC_ADD), x.k(entry + 4), undef, undef, x.sel(mine, x.k(1), x.k(0))};
+    ir_cbr(m, mine, owned, join);
+    ir_seal(m, owned);
+    ir_set_block(m, owned);
+    IrVal hits[6] = {handle, x.k(DX_ATOMIC_ADD), x.k(entry + 4), undef, undef, x.k(1)};
     ir_dxop(m, DXOP_AtomicBinOp, IR_I32, hits, 6);
-    IrVal site[6] = {handle, x.k(entry + 8), undef, undef, empty, x.add(cap_site, x.k(1))};
+    IrVal site[6] = {handle, x.k(entry + 8), undef, undef, x.k(0), x.add(cap_site, x.k(1))};
     ir_dxop(m, DXOP_AtomicCompareExchange, IR_I32, site, 6);
-    IrVal info[6] = {handle, x.k(entry + 12), undef, undef, empty, cap_info};
+    IrVal info[6] = {handle, x.k(entry + 12), undef, undef, x.k(0), cap_info};
     ir_dxop(m, DXOP_AtomicCompareExchange, IR_I32, info, 6);
     for (u32 i = 0; i < 3 && has_compares; i++) {
-        IrVal value[6] = {handle, x.k(entry + 16 + 4 * i), undef, undef, empty, cmp[i]};
+        IrVal value[6] = {handle, x.k(entry + 16 + 4 * i), undef, undef, x.k(0), cmp[i]};
         ir_dxop(m, DXOP_AtomicCompareExchange, IR_I32, value, 6);
     }
     ir_br(m, join);
