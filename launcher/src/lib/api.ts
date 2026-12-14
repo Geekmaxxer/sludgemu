@@ -38,6 +38,18 @@ export function saveProfile(id: string, profile: Profile): Promise<void> {
   return call("save_profile", { id, profile }) as Promise<void>;
 }
 
+export function resetProfile(id: string): Promise<void> {
+  return call("reset_profile", { id }) as Promise<void>;
+}
+
+export function clearArtworkCache(): Promise<number> {
+  return call("clear_artwork_cache") as Promise<number>;
+}
+
+export function openAppDataFolder(): Promise<void> {
+  return call("open_app_data_folder") as Promise<void>;
+}
+
 export function saveDefaults(profile: Profile): Promise<void> {
   return call("save_defaults", { profile }) as Promise<void>;
 }

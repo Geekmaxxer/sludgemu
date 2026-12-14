@@ -106,6 +106,24 @@ pub fn open_log_folder() -> Result<(), String> {
     Ok(())
 }
 
+/// Opens the app data folder holding launcher.json. Path is derived
+/// server-side from the app handle; nothing comes from the frontend.
+pub fn open_app_data_folder(app: &tauri::AppHandle) -> Result<(), String> {
+    use tauri::Manager;
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Cannot locate the app data directory: {}", e))?;
+    if !dir.is_dir() {
+        return Err("App data folder does not exist yet.".to_string());
+    }
+    Command::new("explorer.exe")
+        .arg(&dir)
+        .spawn()
+        .map_err(|e| format!("Cannot open the app data folder: {}", e))?;
+    Ok(())
+}
+
 /// explorer /select,<exe path>: the path comes from the stored title
 /// entry looked up by id, never from the frontend.
 pub fn reveal_exe(target: &std::path::Path) -> Result<(), String> {

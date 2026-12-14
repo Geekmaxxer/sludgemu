@@ -30,6 +30,6 @@
   "bundle": {
     "active": false,
     "targets": "all",
-    "icon": ["icons/icon.png", "icons/icon.ico"]
+    "icon": ["../../sludgemu128.png", "../../sludgemu64.png", "../../sludgemu32.png", "../../sludgemu16.png", "icons/icon.ico"]
   }
 }

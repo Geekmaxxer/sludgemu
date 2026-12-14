@@ -15,15 +15,31 @@ native runtime: it only starts `sludgemu.exe` as a child process.
 
 ## What it does
 
-- Library of titles (executable or package folder with
-  `MicrosoftGame.Config`). Title folders are read-only for the launcher:
+- Artwork-first library: a responsive, virtualized landscape tile grid
+  (16:9 artwork, publisher/version subtitles, hover/focus Play). With
+  exactly one game and no search, the library instead features that game:
+  title and publisher, wide artwork, then a compact Play button with
+  game-settings (gear) and manage actions — no duplicate tile and no
+  technical table. Clicking a tile opens a detail dialog (artwork, Play,
+  gear, manage); the gear opens the per-game settings page, and the
+  manage action leads to technical information and removal. Titles are
+  executable or package-folder based, resolved from
+  `MicrosoftGame.Config`. Title folders are read-only for the launcher:
   metadata is parsed in memory, artwork is copied to the app cache, and
-  nothing is written into the package.
-- Per-game profiles plus a global default profile built only from options
-  the native runtime already accepts (console model, upscaler, log level,
-  `--console`, GPU debug/DRED/serialize/WARP, frame stats, warm-up skip,
-  frame dump, break-on-stub, `--profile`, thread dump, watch-write,
-  trace-exec, title arguments).
+  nothing is written into the package. Empty and search-empty states
+  offer the same single **Add game** picker (executable or folder).
+- Real Settings page for the global defaults, with plain-language rows
+  and descriptions covering only console model, upscaling, shader
+  preparation, shader cache, and the in-game overlay. A game **without**
+  a saved per-game profile follows the global settings live (its settings
+  page says so); saving an override creates a customized profile, and
+  **Use global settings** removes that override and returns the game to
+  the globals. Existing saved profiles are preserved untouched. Unsaved
+  edits are never silently discarded: leaving a dirty page asks first,
+  and Play auto-saves. Everything technical — log level and console,
+  title arguments, shader backend, graphics diagnostics, probes, the
+  exact Rust-computed launch preview, diagnostics, and cache/folder tools
+  — lives in a segregated Developer disclosure in Settings and per game.
 - Overlay startup activation is an environment setting only: per game you
   can choose Inherit / On / Off. On sets `SLUDGE_OVERLAY=1`, Off sets
   `SLUDGE_OVERLAY=0`, Inherit leaves the environment untouched. There is
@@ -65,9 +81,11 @@ native runtime: it only starts `sludgemu.exe` as a child process.
 
 ## Performance notes
 
-- The library list is virtualized (fixed row height, overscan); artwork
-  loads lazily through an intersection observer and is cached per session
-  and on disk.
+- The library grid is virtualized by row (responsive columns, overscan);
+  artwork
+  loads lazily through an intersection observer, prefers the manifest
+  ShellVisuals splash/wide artwork, and is cached per session (count- and
+  byte-bounded) and on disk.
 - Production bundle budget is enforced on every build by
   `scripts/check-bundle.mjs` (raw bytes): JS total 600 kB, largest JS
   chunk 450 kB, CSS 120 kB, fonts 700 kB. It also fails the build if the
@@ -151,3 +169,7 @@ committed `package-lock.json`; Rust direct dependencies are pinned
 exactly in `src-tauri/Cargo.toml` with a committed `Cargo.lock`.
 The components in `src/components/ui/` are copied verbatim from the
 shadcn/ui registry (new-york style); see `THIRD_PARTY_LAUNCHER.md`.
+App icons are the project-supplied `sludgemu16/32/64/128.png` files kept
+at the repository root and referenced by `tauri.conf.json`; the
+generated `src-tauri/icons/icon.ico` embeds the supplied 16/32 PNGs, and
+the titlebar logo imports the supplied 32 px PNG from the root.

@@ -60,23 +60,56 @@ function Field({ label, children }: FieldProps) {
   );
 }
 
+interface UserRowProps {
+  label: string;
+  description: string;
+  children: ReactNode;
+}
+
+function UserRow({ label, description, children }: UserRowProps) {
+  return (
+    <div className="flex items-center justify-between gap-4 border-b border-border px-4 py-3 last:border-b-0">
+      <div className="min-w-0 max-w-md">
+        <div className="text-[13px] font-medium text-foreground">{label}</div>
+        <div className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">{description}</div>
+      </div>
+      <div className="w-[208px] shrink-0">{children}</div>
+    </div>
+  );
+}
+
+export type EditorVariant = "user" | "developer" | "full";
+
 interface EditorProps {
   value: Profile;
   onChange: (next: Profile) => void;
+  variant?: EditorVariant;
 }
 
-export function ProfileEditor({ value, onChange }: EditorProps) {
+/**
+ * User variant: only everyday choices, described in plain language with
+ * positive wording (no flags, environment names, or internals).
+ * Developer variant: logging, graphics diagnostics, probes, and exact
+ * flag/environment spellings, shown only inside explicit disclosures.
+ * Both variants edit the same Profile; the parent owns saving.
+ */
+export function ProfileEditor({ value, onChange, variant = "full" }: EditorProps) {
   const set = (patch: Partial<Profile>) => onChange({ ...value, ...patch });
   const num = (raw: string) => {
     const n = Number.parseInt(raw, 10);
     return Number.isNaN(n) ? 0 : n;
   };
+  const showUser = variant === "user" || variant === "full";
+  const showDeveloper = variant === "developer" || variant === "full";
 
   return (
     <div>
-      <Section title="Launch">
-        <div className="grid grid-cols-2 gap-x-4">
-          <Field label="Console model">
+      {showUser ? (
+        <div>
+          <UserRow
+            label="Console model"
+            description="Which console profile games use. Auto picks the best match for your PC."
+          >
             <Select value={value.model} onValueChange={(v) => set({ model: v as Profile["model"] })}>
               <SelectTrigger aria-label="Console model">
                 <SelectValue />
@@ -87,10 +120,13 @@ export function ProfileEditor({ value, onChange }: EditorProps) {
                 <SelectItem value="series-s">Series S</SelectItem>
               </SelectContent>
             </Select>
-          </Field>
-          <Field label="Upscaler">
+          </UserRow>
+          <UserRow
+            label="Upscaling"
+            description="How rendering is scaled to your display. DLSS needs a supported NVIDIA GPU."
+          >
             <Select value={value.upscaler} onValueChange={(v) => set({ upscaler: v as Profile["upscaler"] })}>
-              <SelectTrigger aria-label="Upscaler">
+              <SelectTrigger aria-label="Upscaling">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -98,207 +134,225 @@ export function ProfileEditor({ value, onChange }: EditorProps) {
                 <SelectItem value="dlss">DLSS</SelectItem>
               </SelectContent>
             </Select>
-          </Field>
-          <Field label="Log level">
-            <Select value={value.logLevel} onValueChange={(v) => set({ logLevel: v as Profile["logLevel"] })}>
-              <SelectTrigger aria-label="Log level">
+          </UserRow>
+          <UserRow
+            label="Prepare shaders before launching"
+            description="Compiles recorded pipelines ahead of time, so the first frames run smoothly."
+          >
+            <div className="flex justify-end">
+              <Switch
+                checked={!value.noWarmPipelines}
+                onCheckedChange={(checked) => set({ noWarmPipelines: !checked })}
+                aria-label="Prepare shaders before launching"
+              />
+            </div>
+          </UserRow>
+          <UserRow
+            label="Shader cache"
+            description="Reuses compiled shaders between sessions. Off can cause hitches the first time effects appear."
+          >
+            <Select value={value.shaderCache} onValueChange={(v) => set({ shaderCache: v as Profile["shaderCache"] })}>
+              <SelectTrigger aria-label="Shader cache">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="trace">Trace</SelectItem>
-                <SelectItem value="debug">Debug</SelectItem>
-                <SelectItem value="info">Info</SelectItem>
-                <SelectItem value="warn">Warn</SelectItem>
-                <SelectItem value="error">Error</SelectItem>
-              </SelectContent>
-            </Select>
-          </Field>
-          <ToggleRow
-            label="Log console window"
-            hint="--console"
-            checked={value.console}
-            onCheckedChange={(checked) => set({ console: checked })}
-          />
-        </div>
-        <div className="mt-1.5">
-          <label className="mb-1 block text-[13px] text-foreground" htmlFor="title-args">
-            Title arguments
-          </label>
-          <Input
-            id="title-args"
-            className="font-mono text-xs"
-            placeholder="Passed after --"
-            maxLength={LIMITS.titleArgs}
-            value={value.titleArgs}
-            onChange={(e) => set({ titleArgs: e.target.value })}
-          />
-        </div>
-      </Section>
-
-      <Section title="Graphics">
-        <div className="grid grid-cols-2 gap-x-4">
-          <ToggleRow
-            label="D3D12 debug layer"
-            hint="--gpu-debug"
-            checked={value.gpuDebug}
-            onCheckedChange={(checked) => set({ gpuDebug: checked })}
-          />
-          <ToggleRow
-            label="Device removal reports"
-            hint="--gpu-dred"
-            checked={value.gpuDred}
-            onCheckedChange={(checked) => set({ gpuDred: checked })}
-          />
-          <ToggleRow
-            label="Serialize GPU submissions"
-            hint="--gpu-serialize"
-            checked={value.gpuSerialize}
-            onCheckedChange={(checked) => set({ gpuSerialize: checked })}
-          />
-          <ToggleRow
-            label="WARP software rasterizer"
-            hint="--gpu-warp"
-            checked={value.gpuWarp}
-            onCheckedChange={(checked) => set({ gpuWarp: checked })}
-          />
-          <ToggleRow
-            label="Frame statistics log"
-            hint="--frame-stats"
-            checked={value.frameStats}
-            onCheckedChange={(checked) => set({ frameStats: checked })}
-          />
-          <ToggleRow
-            label="Skip pipeline warm-up"
-            hint="--no-warm-pipelines"
-            checked={value.noWarmPipelines}
-            onCheckedChange={(checked) => set({ noWarmPipelines: checked })}
-          />
-        </div>
-      </Section>
-
-      <Section title="Overlay and environment">
-        <div className="grid grid-cols-2 gap-x-4">
-          <Field label="Overlay at startup">
-            <Select value={value.overlay} onValueChange={(v) => set({ overlay: v as Profile["overlay"] })}>
-              <SelectTrigger aria-label="Overlay at startup">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="inherit">Inherit</SelectItem>
+                <SelectItem value="inherit">Use default</SelectItem>
                 <SelectItem value="on">On</SelectItem>
                 <SelectItem value="off">Off</SelectItem>
               </SelectContent>
             </Select>
-          </Field>
-          <Field label="Persistent shader cache">
-            <Select value={value.shaderCache} onValueChange={(v) => set({ shaderCache: v as Profile["shaderCache"] })}>
-              <SelectTrigger aria-label="Persistent shader cache">
+          </UserRow>
+          <UserRow
+            label="In-game overlay"
+            description="Show the sludgemu overlay when a game starts."
+          >
+            <Select value={value.overlay} onValueChange={(v) => set({ overlay: v as Profile["overlay"] })}>
+              <SelectTrigger aria-label="In-game overlay">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="inherit">Inherit</SelectItem>
-                <SelectItem value="on">Enabled</SelectItem>
-                <SelectItem value="off">Disabled</SelectItem>
+                <SelectItem value="inherit">Use default</SelectItem>
+                <SelectItem value="on">Show at startup</SelectItem>
+                <SelectItem value="off">Hide at startup</SelectItem>
               </SelectContent>
             </Select>
-          </Field>
-          <Field label="Shader backend">
-            <Select value={value.shaderBackend} onValueChange={(v) => set({ shaderBackend: v as Profile["shaderBackend"] })}>
-              <SelectTrigger aria-label="Shader backend">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="inherit">Inherit</SelectItem>
-                <SelectItem value="dxil">DXIL</SelectItem>
-                <SelectItem value="hlsl">HLSL</SelectItem>
-              </SelectContent>
-            </Select>
-          </Field>
-          <ToggleRow
-            label="Validate DXIL output"
-            hint="SLUDGE_DXIL_VALIDATE=1"
-            checked={value.dxilValidate}
-            onCheckedChange={(checked) => set({ dxilValidate: checked })}
-          />
+          </UserRow>
         </div>
-        <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-          Inherit leaves the launcher environment unchanged. On sets SLUDGE_OVERLAY=1 for
-          this title; no extra command-line flag is added.
-        </p>
-      </Section>
+      ) : null}
 
-      <Section title="Diagnostics">
-        <div className="grid grid-cols-2 gap-x-4">
-          <ToggleRow
-            label="Dump a frame on F9"
-            hint="--frame-dump"
-            checked={value.frameDump}
-            onCheckedChange={(checked) => set({ frameDump: checked })}
-          />
-          <Field label="Frame dump at (seconds)">
-            <Input
-              className="w-full text-right"
-              type="number"
-              min={0}
-              max={LIMITS.frameDumpAtMax}
-              aria-label="Frame dump at seconds, 0 means unset"
-              value={value.frameDumpAt}
-              onChange={(e) => set({ frameDumpAt: num(e.target.value) })}
-            />
-          </Field>
-          <ToggleRow
-            label="Break on unimplemented import"
-            hint="--break-on-stub"
-            checked={value.breakOnStub}
-            onCheckedChange={(checked) => set({ breakOnStub: checked })}
-          />
-          <ToggleRow
-            label="CPU profile output"
-            hint="--profile"
-            checked={value.profile}
-            onCheckedChange={(checked) => set({ profile: checked })}
-          />
-          <Field label="Dump threads every (seconds)">
-            <Input
-              className="w-full text-right"
-              type="number"
-              min={0}
-              max={LIMITS.dumpThreadsAfterMax}
-              aria-label="Dump threads interval seconds, 0 means off"
-              value={value.dumpThreadsAfter}
-              onChange={(e) => set({ dumpThreadsAfter: num(e.target.value) })}
-            />
-          </Field>
-        </div>
-        <div className="mt-1.5 grid grid-cols-2 gap-4">
-          <div>
-            <label className="mb-1 block text-[13px] text-foreground" htmlFor="watch-write">
-              Watch write (0 disables)
-            </label>
-            <Input
-              id="watch-write"
-              className="font-mono text-xs"
-              placeholder="module.dll+0xRVA"
-              maxLength={LIMITS.watchWrite}
-              value={value.watchWrite}
-              onChange={(e) => set({ watchWrite: e.target.value })}
-            />
-          </div>
-          <div>
-            <label className="mb-1 block text-[13px] text-foreground" htmlFor="trace-exec">
-              Trace execution (0 disables)
-            </label>
-            <Input
-              id="trace-exec"
-              className="font-mono text-xs"
-              placeholder="0xADDR"
-              maxLength={LIMITS.traceExec}
-              value={value.traceExec}
-              onChange={(e) => set({ traceExec: e.target.value })}
-            />
-          </div>
-        </div>
-      </Section>
+      {showDeveloper ? (
+        <>
+          <Section title="Logging & launch">
+            <div className="grid grid-cols-2 gap-x-4">
+              <Field label="Log level">
+                <Select value={value.logLevel} onValueChange={(v) => set({ logLevel: v as Profile["logLevel"] })}>
+                  <SelectTrigger aria-label="Log level">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="trace">Trace</SelectItem>
+                    <SelectItem value="debug">Debug</SelectItem>
+                    <SelectItem value="info">Info</SelectItem>
+                    <SelectItem value="warn">Warn</SelectItem>
+                    <SelectItem value="error">Error</SelectItem>
+                  </SelectContent>
+                </Select>
+              </Field>
+              <Field label="Shader backend">
+                <Select value={value.shaderBackend} onValueChange={(v) => set({ shaderBackend: v as Profile["shaderBackend"] })}>
+                  <SelectTrigger aria-label="Shader backend">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="inherit">Inherit</SelectItem>
+                    <SelectItem value="dxil">DXIL</SelectItem>
+                    <SelectItem value="hlsl">HLSL</SelectItem>
+                  </SelectContent>
+                </Select>
+              </Field>
+              <ToggleRow
+                label="Log console window"
+                hint="--console"
+                checked={value.console}
+                onCheckedChange={(checked) => set({ console: checked })}
+              />
+              <ToggleRow
+                label="Frame statistics log"
+                hint="--frame-stats"
+                checked={value.frameStats}
+                onCheckedChange={(checked) => set({ frameStats: checked })}
+              />
+              <ToggleRow
+                label="Skip pipeline warm-up"
+                hint="--no-warm-pipelines"
+                checked={value.noWarmPipelines}
+                onCheckedChange={(checked) => set({ noWarmPipelines: checked })}
+              />
+            </div>
+            <div className="mt-1.5">
+              <label className="mb-1 block text-[13px] text-foreground" htmlFor="title-args">
+                Title arguments
+              </label>
+              <Input
+                id="title-args"
+                className="font-mono text-xs"
+                placeholder="Passed after --"
+                maxLength={LIMITS.titleArgs}
+                value={value.titleArgs}
+                onChange={(e) => set({ titleArgs: e.target.value })}
+              />
+            </div>
+          </Section>
+
+          <Section title="Graphics diagnostics">
+            <div className="grid grid-cols-2 gap-x-4">
+              <ToggleRow
+                label="D3D12 debug layer"
+                hint="--gpu-debug"
+                checked={value.gpuDebug}
+                onCheckedChange={(checked) => set({ gpuDebug: checked })}
+              />
+              <ToggleRow
+                label="Device removal reports"
+                hint="--gpu-dred"
+                checked={value.gpuDred}
+                onCheckedChange={(checked) => set({ gpuDred: checked })}
+              />
+              <ToggleRow
+                label="Serialize GPU submissions"
+                hint="--gpu-serialize"
+                checked={value.gpuSerialize}
+                onCheckedChange={(checked) => set({ gpuSerialize: checked })}
+              />
+              <ToggleRow
+                label="WARP software rasterizer"
+                hint="--gpu-warp"
+                checked={value.gpuWarp}
+                onCheckedChange={(checked) => set({ gpuWarp: checked })}
+              />
+              <ToggleRow
+                label="Validate DXIL output"
+                hint="SLUDGE_DXIL_VALIDATE=1"
+                checked={value.dxilValidate}
+                onCheckedChange={(checked) => set({ dxilValidate: checked })}
+              />
+            </div>
+          </Section>
+
+          <Section title="Diagnostics">
+            <div className="grid grid-cols-2 gap-x-4">
+              <ToggleRow
+                label="Dump a frame on F9"
+                hint="--frame-dump"
+                checked={value.frameDump}
+                onCheckedChange={(checked) => set({ frameDump: checked })}
+              />
+              <Field label="Frame dump at (seconds)">
+                <Input
+                  className="w-full text-right"
+                  type="number"
+                  min={0}
+                  max={LIMITS.frameDumpAtMax}
+                  aria-label="Frame dump at seconds, 0 means unset"
+                  value={value.frameDumpAt}
+                  onChange={(e) => set({ frameDumpAt: num(e.target.value) })}
+                />
+              </Field>
+              <ToggleRow
+                label="Break on unimplemented import"
+                hint="--break-on-stub"
+                checked={value.breakOnStub}
+                onCheckedChange={(checked) => set({ breakOnStub: checked })}
+              />
+              <ToggleRow
+                label="CPU profile output"
+                hint="--profile"
+                checked={value.profile}
+                onCheckedChange={(checked) => set({ profile: checked })}
+              />
+              <Field label="Dump threads every (seconds)">
+                <Input
+                  className="w-full text-right"
+                  type="number"
+                  min={0}
+                  max={LIMITS.dumpThreadsAfterMax}
+                  aria-label="Dump threads interval seconds, 0 means off"
+                  value={value.dumpThreadsAfter}
+                  onChange={(e) => set({ dumpThreadsAfter: num(e.target.value) })}
+                />
+              </Field>
+            </div>
+            <div className="mt-1.5 grid grid-cols-2 gap-4">
+              <div>
+                <label className="mb-1 block text-[13px] text-foreground" htmlFor="watch-write">
+                  Watch write (0 disables)
+                </label>
+                <Input
+                  id="watch-write"
+                  className="font-mono text-xs"
+                  placeholder="module.dll+0xRVA"
+                  maxLength={LIMITS.watchWrite}
+                  value={value.watchWrite}
+                  onChange={(e) => set({ watchWrite: e.target.value })}
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[13px] text-foreground" htmlFor="trace-exec">
+                  Trace execution (0 disables)
+                </label>
+                <Input
+                  id="trace-exec"
+                  className="font-mono text-xs"
+                  placeholder="0xADDR"
+                  maxLength={LIMITS.traceExec}
+                  value={value.traceExec}
+                  onChange={(e) => set({ traceExec: e.target.value })}
+                />
+              </div>
+            </div>
+          </Section>
+        </>
+      ) : null}
     </div>
   );
 }

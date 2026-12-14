@@ -162,6 +162,30 @@ fn read_candidate(
     ))
 }
 
+/// Deletes every cached artwork file. The directory is derived from the
+/// app cache path in Rust; no path comes from the frontend.
+pub fn clear_cache(app: &tauri::AppHandle) -> Result<u32, String> {
+    use tauri::Manager;
+    let dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| format!("Cannot locate the app cache directory: {}", e))?
+        .join("artwork");
+    if !dir.exists() {
+        return Ok(0);
+    }
+    let mut removed = 0u32;
+    let entries = std::fs::read_dir(&dir)
+        .map_err(|e| format!("Cannot list artwork cache {}: {}", dir.display(), e))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 pub fn load_artwork(
     app: &tauri::AppHandle,
     entry: &TitleEntry,

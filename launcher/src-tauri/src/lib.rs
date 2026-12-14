@@ -50,7 +50,8 @@ fn add_title_with_path(
             exe_name: resolved.exe_name.clone(),
             added_at: config::now_unix(),
         };
-        cfg.profiles.insert(id, cfg.defaults.clone());
+        // No profile entry: the title follows the global defaults until the
+        // user saves a per-game override (existing entries are preserved).
         cfg.titles.push(entry.clone());
         Ok(Some(entry))
     })?;
@@ -113,6 +114,34 @@ async fn save_profile(app: tauri::AppHandle, id: String, profile: Profile) -> Re
     })
     .await
     .map_err(|e| format!("Save failed: {}", e))?
+}
+
+#[tauri::command]
+async fn reset_profile(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    validate_id(&id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        config::with_config(&app, true, |cfg| {
+            find_title(cfg, &id)?;
+            cfg.profiles.remove(&id);
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|e| format!("Reset failed: {}", e))?
+}
+
+#[tauri::command]
+async fn clear_artwork_cache(app: tauri::AppHandle) -> Result<u32, String> {
+    tauri::async_runtime::spawn_blocking(move || artwork::clear_cache(&app))
+        .await
+        .map_err(|e| format!("Clear cache failed: {}", e))?
+}
+
+#[tauri::command]
+async fn open_app_data_folder(app: tauri::AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || diag::open_app_data_folder(&app))
+        .await
+        .map_err(|e| format!("Open folder failed: {}", e))?
 }
 
 #[tauri::command]
@@ -238,6 +267,9 @@ pub fn run() {
             add_title_from_picker,
             remove_title,
             save_profile,
+            reset_profile,
+            clear_artwork_cache,
+            open_app_data_folder,
             save_defaults,
             preview_launch,
             launch_title,

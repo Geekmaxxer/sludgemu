@@ -72,7 +72,7 @@ foreach ($root in @($OverlayAssetsDir, $NativeDir)) {
     if ($LicenseSource -eq "" -and (Test-Path $licenses -PathType Container)) { $LicenseSource = $licenses }
 }
 if ($FontSource -eq "") {
-    throw "Runtime assets/fonts not found under the overlay or native output. The package must ship the whole runtime fonts directory (Inter-Regular.ttf, Inter-Medium.ttf, Inter-SemiBold.ttf, LICENSE.txt)."
+    throw "Runtime assets/fonts not found under the overlay or native output. The package must ship the runtime fonts (Inter-Regular.ttf, Inter-SemiBold.ttf, LICENSE.txt)."
 }
 if ($LicenseSource -eq "") {
     throw "Runtime assets/licenses not found under the overlay or native output. The package must ship the whole runtime licenses directory (imgui-LICENSE.txt, implot-LICENSE.txt)."
@@ -158,10 +158,21 @@ foreach ($dll in $requiredAgility) {
     Copy-Item (Join-Path $NativeDir ("D3D12\" + $dll)) (Join-Path $resolvedOut "D3D12")
 }
 
-# Whole runtime assets/fonts and assets/licenses, verbatim.
+# Runtime fonts (explicit allowlist above) and whole assets/licenses, verbatim.
+# Runtime fonts are an explicit allowlist (Regular + SemiBold only):
+# the native output may still hold stale files from older builds, and
+# the package must ship exactly the fonts the runtime ships.
+$requiredFonts = @("Inter-Regular.ttf", "Inter-SemiBold.ttf", "LICENSE.txt")
+foreach ($font in $requiredFonts) {
+    if (-not (Test-Path (Join-Path $FontSource $font) -PathType Leaf)) {
+        throw ("Required runtime font missing: " + $font + " in " + $FontSource)
+    }
+}
 $destFonts = Join-Path $resolvedOut "assets\fonts"
 New-Item -ItemType Directory -Force $destFonts | Out-Null
-Copy-Item -Path (Join-Path $FontSource "*") -Destination $destFonts -Force
+foreach ($font in $requiredFonts) {
+    Copy-Item (Join-Path $FontSource $font) $destFonts
+}
 $destLicenses = Join-Path $resolvedOut "assets\licenses"
 New-Item -ItemType Directory -Force $destLicenses | Out-Null
 Copy-Item -Path (Join-Path $LicenseSource "*") -Destination $destLicenses -Force
