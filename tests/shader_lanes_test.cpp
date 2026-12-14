@@ -2618,7 +2618,7 @@ static bool test_write_miss_gpu(GpuBench& b, ShaderInfo info) {
     };
     // In 2-lane-per-thread wave64 (wave32 desktop) the loop body is emitted per half (2 * 3 = 6 notes);
     // in native wave64 (1 lane per desktop thread) the single body notes once per iteration (3 notes).
-    bool native_w64 = b.target.wave_min != 0 && b.target.wave_max >= 64; // wave_min is 32 or 64
+    bool native_w64 = 64 >= b.target.wave_min && b.target.wave_max >= 64;
     ok &= write_miss_case(b, "write miss loop x3", k_loop3, sizeof(k_loop3), info, WRITE_MISS_RAW_SLOT,
                           native_w64 ? 3u : 6u, 0x2c);
     return ok;

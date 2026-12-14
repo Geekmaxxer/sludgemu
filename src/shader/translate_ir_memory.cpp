@@ -215,15 +215,9 @@ static void note_read_only_store(IrTranslator& x, u32 reg, u32 site, bool whole_
     // stable (LO, HI) pair cached by one half's note could suppress the other half's note when
     // this half is inactive at run time, and per-half loop bodies must each note. EXEC writes
     // between stores change the key (and ti_emit_one flushes the cache), so no dedup spans them.
-    IrVal key_exec_lo;
-    IrVal key_exec_hi;
-    if (x.t.exact && x.t.lanes == 2 && x.subwave_base == IR_NONE) {
-        key_exec_lo = write_miss_active(x, true);
-        key_exec_hi = key_exec_lo;
-    } else {
-        key_exec_lo = ti_sgpr(x, SRC_EXEC_LO + lane_mask_part(x.t));
-        key_exec_hi = key_exec_lo;
-    }
+    IrVal key_exec = (x.t.exact && x.t.lanes == 2 && x.subwave_base == IR_NONE)
+                         ? write_miss_active(x, true)
+                         : ti_sgpr(x, SRC_EXEC_LO + lane_mask_part(x.t));
     bool can_cache = !x.element_forced && !x.view_forced && x.guard_join == IR_NO_BLOCK;
     if (can_cache) {
         if (x.write_miss_cache_block != x.block + 1) {
@@ -232,12 +226,11 @@ static void note_read_only_store(IrTranslator& x, u32 reg, u32 site, bool whole_
         }
         for (u32 i = 0; i < x.write_miss_cache_count; i++)
             if (x.write_miss_cache_descriptor[i] == descriptor &&
-                x.write_miss_cache_exec[i] == key_exec_lo && x.write_miss_cache_exec2[i] == key_exec_hi)
+                x.write_miss_cache_exec[i] == key_exec)
                 return;
         if (x.write_miss_cache_count < TI_MAX_WRITE_MISS_CACHE) {
             x.write_miss_cache_descriptor[x.write_miss_cache_count] = descriptor;
-            x.write_miss_cache_exec[x.write_miss_cache_count] = key_exec_lo;
-            x.write_miss_cache_exec2[x.write_miss_cache_count++] = key_exec_hi;
+            x.write_miss_cache_exec[x.write_miss_cache_count++] = key_exec;
         }
     }
     IrVal read_only = x.ne(x.band(shadow_kind_dword(x, reg), x.k(SHADER_SHADOW_READ_ONLY)), x.k(0));
