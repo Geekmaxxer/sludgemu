@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { AnimatePresence, motion } from "motion/react";
+import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   FolderOpen,
@@ -10,7 +10,7 @@ import {
   Settings as SettingsIcon,
   Trash2,
 } from "lucide-react";
-import logoUrl from "../../sludgemu32.png";
+import logoUrl from "../../sludgemu128.png";
 import type { LauncherState, Profile, TitleEntry } from "@/lib/types";
 import {
   addTitleFromPicker,
@@ -236,6 +236,7 @@ export function App() {
   const hasTitles = (state?.titles.length ?? 0) > 0;
 
   return (
+    <MotionConfig reducedMotion="user">
     <div className="flex h-screen flex-col overflow-hidden bg-background text-foreground">
       <Titlebar />
       <div className="flex min-h-0 flex-1">
@@ -483,5 +484,6 @@ export function App() {
         </DialogContent>
       </Dialog>
     </div>
+    </MotionConfig>
   );
 }

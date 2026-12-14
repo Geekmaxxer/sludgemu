@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { motion } from "motion/react";
 import {
   File,
   FolderOpen,
@@ -41,9 +42,13 @@ export function GameDialog({ title, launching, onClose, onPlay, onGear, onManage
       <DialogContent className="max-h-[calc(100dvh-48px)] max-w-[680px] gap-0 overflow-y-auto p-0">
         {title ? (
           <>
-            <div className="mx-auto aspect-video bg-secondary [width:min(100%,calc((100dvh-330px)*16/9))]">
+            <motion.div
+              initial={{ opacity: 0.55, scale: 0.995 }}
+              animate={{ opacity: 1, scale: 1 }}
+              transition={{ duration: 0.2, ease: "easeOut" }}
+              className="mx-auto aspect-video bg-secondary [width:min(100%,calc((100dvh-330px)*16/9))]">
               <ArtworkImage id={title.id} name={title.displayName} className="h-full w-full" />
-            </div>
+            </motion.div>
             <div className="px-5 pb-5 pt-4">
               <DialogTitle className="truncate text-xl font-semibold">{title.displayName}</DialogTitle>
               {title.publisher ? (
@@ -57,7 +62,7 @@ export function GameDialog({ title, launching, onClose, onPlay, onGear, onManage
                 <Button
                   size="lg"
                   variant="secondary"
-                  className="size-10 p-0"
+                  className="size-10 p-0 transition-transform hover:scale-105 active:scale-95"
                   aria-label="Game settings"
                   title="Game settings"
                   onClick={() => onGear(title)}
@@ -67,7 +72,7 @@ export function GameDialog({ title, launching, onClose, onPlay, onGear, onManage
                 <Button
                   size="lg"
                   variant="ghost"
-                  className="size-10 p-0"
+                  className="size-10 p-0 transition-transform hover:scale-105 active:scale-95"
                   aria-label="Manage game"
                   title="Manage game"
                   onClick={() => onManage(title)}

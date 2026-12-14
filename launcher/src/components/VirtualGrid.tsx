@@ -25,8 +25,10 @@ function tileSubtitle(title: TitleEntry): string {
 
 /**
  * Responsive landscape-tile grid, virtualized by row: only visible rows
- * (plus overscan) mount. Hovering or focusing a tile reveals its Play
- * action; clicking the tile opens the game's detail dialog.
+ * (plus overscan) mount. The tile button and its Play action are
+ * siblings (never nested interactive elements): Play appears on hover
+ * or keyboard focus via CSS transitions only, so scrolling and
+ * searching never replay entrance animations.
  */
 export function VirtualGrid({ items, selectedId, className, onSelect, onPlay }: VirtualGridProps) {
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -73,45 +75,36 @@ export function VirtualGrid({ items, selectedId, className, onSelect, onPlay }: 
         }}
       >
         {rowItems.map((title) => (
-          <button
-            key={title.id}
-            type="button"
-            onClick={() => onSelect(title.id)}
-            className="group min-w-0 shrink-0 text-left focus-visible:outline-none"
-            style={{ width: tileWidth }}
-          >
-            <div
-              className={cn(
-                "relative aspect-video w-full overflow-hidden rounded-lg border border-border bg-secondary transition-colors group-hover:border-primary/60 group-focus-visible:border-primary",
-                selectedId === title.id && "border-primary ring-1 ring-primary"
-              )}
+          <div key={title.id} className="group relative shrink-0" style={{ width: tileWidth }}>
+            <button
+              type="button"
+              onClick={() => onSelect(title.id)}
+              className="block w-full text-left focus-visible:outline-none"
             >
-              <ArtworkImage id={title.id} name={title.displayName} className="h-full w-full" />
-              <span
-                role="button"
-                aria-label={"Play " + title.displayName}
-                tabIndex={0}
-                className="absolute bottom-2.5 right-2.5 flex size-10 items-center justify-center rounded-full bg-primary text-primary-foreground opacity-0 shadow-lg transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100 focus:opacity-100 [&_svg]:size-4"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onPlay(title.id);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    onPlay(title.id);
-                  }
-                }}
+              <div
+                className={cn(
+                  "relative aspect-video w-full overflow-hidden rounded-lg border border-border bg-secondary transition-colors group-hover:border-primary/60 group-focus-within:border-primary [&_img]:transition-transform [&_img]:duration-200 group-hover:[&_img]:scale-[1.03]",
+                  selectedId === title.id && "border-primary ring-1 ring-primary"
+                )}
               >
-                <Play />
-              </span>
-            </div>
-            <div className="mt-1.5 min-w-0">
-              <div className="truncate text-[13px] font-medium text-foreground">{title.displayName}</div>
-              <div className="truncate text-[11px] text-muted-foreground">{tileSubtitle(title)}</div>
-            </div>
-          </button>
+                <ArtworkImage id={title.id} name={title.displayName} className="h-full w-full" />
+              </div>
+              <div className="mt-1.5 min-w-0">
+                <div className="truncate text-[13px] font-medium text-foreground">{title.displayName}</div>
+                <div className="truncate text-[11px] text-muted-foreground">{tileSubtitle(title)}</div>
+              </div>
+            </button>
+            <button
+              type="button"
+              aria-label={"Play " + title.displayName}
+              title={"Play " + title.displayName}
+              onClick={() => onPlay(title.id)}
+              className="absolute right-2.5 flex size-10 items-center justify-center rounded-full bg-primary text-primary-foreground opacity-0 shadow-lg transition-all duration-150 hover:scale-105 active:scale-95 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 [&_svg]:size-4"
+              style={{ bottom: TEXT_BLOCK + 10 }}
+            >
+              <Play />
+            </button>
+          </div>
         ))}
       </div>
     );

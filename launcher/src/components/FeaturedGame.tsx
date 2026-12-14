@@ -1,3 +1,4 @@
+import { motion } from "motion/react";
 import { LoaderCircle, MoreHorizontal, Play, Settings as SettingsIcon } from "lucide-react";
 import type { TitleEntry } from "@/lib/types";
 import { Button } from "@/components/ui/button";
@@ -24,18 +25,24 @@ export function FeaturedGame({ title, launching, onPlay, onGear, onManage }: Gam
         {title.publisher ? (
           <p className="mt-0.5 truncate text-sm text-muted-foreground">{title.publisher}</p>
         ) : null}
-        <div className="mx-auto mt-4 aspect-video max-w-[980px] overflow-hidden rounded-xl border border-border bg-secondary [width:min(100%,calc((100dvh-240px)*16/9))]">
+        <motion.div
+          initial={{ opacity: 0.55, scale: 0.995 }}
+          animate={{ opacity: 1, scale: 1 }}
+          transition={{ duration: 0.25, ease: "easeOut" }}
+          className="mx-auto mt-4 aspect-video max-w-[980px] overflow-hidden rounded-xl border border-border bg-secondary [width:min(100%,calc((100dvh-240px)*16/9))]">
           <ArtworkImage id={title.id} name={title.displayName} className="h-full w-full" />
-        </div>
+        </motion.div>
         <div className="mt-4 flex items-center gap-2">
-          <Button size="lg" className="px-8" disabled={launching} onClick={() => onPlay(title)}>
-            {launching ? <LoaderCircle className="animate-spin" /> : <Play />}
-            {launching ? "Launching…" : "Play"}
-          </Button>
+          <motion.div whileTap={launching ? undefined : { scale: 0.97 }} transition={{ duration: 0.12 }}>
+            <Button size="lg" className="px-8" disabled={launching} onClick={() => onPlay(title)}>
+              {launching ? <LoaderCircle className="animate-spin" /> : <Play />}
+              {launching ? "Launching…" : "Play"}
+            </Button>
+          </motion.div>
           <Button
             size="lg"
             variant="secondary"
-            className="size-10 p-0"
+            className="size-10 p-0 transition-transform hover:scale-105 active:scale-95"
             aria-label="Game settings"
             title="Game settings"
             onClick={() => onGear(title)}
@@ -45,7 +52,7 @@ export function FeaturedGame({ title, launching, onPlay, onGear, onManage }: Gam
           <Button
             size="lg"
             variant="ghost"
-            className="size-10 p-0"
+            className="size-10 p-0 transition-transform hover:scale-105 active:scale-95"
             aria-label="Manage game"
             title="Manage game"
             onClick={() => onManage(title)}
