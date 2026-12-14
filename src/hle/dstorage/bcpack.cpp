@@ -201,6 +201,50 @@ static inline References references_split(const u8* r) {
 
 // --- multiplexed rANS reader ------------------------------------------------
 
+// Compact per-bucket rANS lookup built once from k_rans_rows: 160 bytes/row (20 KiB total, fits
+// inside L1D). Single _mm_cmpgt_epi16 finds the bucket across all 8 thresholds at once, and
+// packing (freq[0] - 1, recip[0] = 0, start_adj[0] = 1) folds the k==0 special case and collapses
+// the state update to one multiply: ((x >> 16) - r) * freq + offset_adj.
+struct RansBucket {
+    u64 recip;     // 0 for k == 0 (r is always 0), else ceil(2^32 / freq)
+    u32 freq;      // freq[0] - 1 for k == 0, else freq[k]
+    u16 start_adj; // 1 for k == 0, else start[k]
+    u16 sym_base;  // (1u << k) >> 1
+};
+static_assert(sizeof(RansBucket) == 16, "RansBucket must stay 16 bytes");
+
+struct alignas(16) RansFastRow {
+    s16 thresh[8];   // (s16)((start[j + 1] - 1) - 0x8000) for signed 16-bit cmpgt
+    RansBucket b[9]; // max active bucket across all 128 rows is 8
+};
+
+struct FastRansTables {
+    RansFastRow rows[128];
+};
+
+static FastRansTables make_fast_rans_tables() {
+    FastRansTables t = {};
+    for (u32 idx = 0; idx < 128; idx++) {
+        const RansRow& src = k_rans_rows[idx];
+        RansFastRow& dst = t.rows[idx];
+        for (u32 j = 0; j < 8; j++)
+            dst.thresh[j] = (s16)((int)(src.start[j + 1] - 1u) - 0x8000);
+        dst.b[0].recip = 0;
+        dst.b[0].freq = src.freq[0] - 1u;
+        dst.b[0].start_adj = 1u;
+        dst.b[0].sym_base = 0u;
+        for (u32 k = 1; k < 9; k++) {
+            dst.b[k].recip = src.recip[k];
+            dst.b[k].freq = src.freq[k];
+            dst.b[k].start_adj = (u16)src.start[k];
+            dst.b[k].sym_base = (u16)(1u << (k - 1u));
+        }
+    }
+    return t;
+}
+
+static const FastRansTables k_fast_rans = make_fast_rans_tables();
+
 enum : u8 {
     PHASE_HEADER,      // next byte is a fragment header
     PHASE_LENGTH,      // next byte is the (low) length byte
@@ -209,19 +253,16 @@ enum : u8 {
 };
 
 struct RansLane {
-    const RansRow* row; // distribution of the current fragment
+    const RansFastRow* row; // distribution of the current fragment
     u32 state;
     u32 frag_left; // payload bytes not yet taken into the state
     u32 syms_left; // symbols still owed; keeps counting below zero
-    u32 input;     // byte handed to the lane...
-    u32 has_input; // ...and not consumed yet
-    u32 wants_input;
-    u32 has_symbol; // a decoded symbol waits to be stored
-    u32 symbol;
-    u32 phase;
-    u32 lane_class;  // symbol class of this lane (symbols have class + 1 bits)
-    u32 long_length; // fragment header flags
-    u32 reset_state;
+    u8 input;      // byte handed to the lane
+    u8 symbol;     // decoded symbol waiting to be stored
+    u8 phase;
+    u8 lane_class;  // symbol class of this lane (symbols have class + 1 bits)
+    u8 long_length; // fragment header flags
+    u8 reset_state;
 };
 
 struct SymbolReader {
@@ -233,8 +274,12 @@ struct SymbolReader {
     u32 lane_count;
     u32 per_block_shift; // log2 of symbols per lane per block (0 or 1)
     u32 record_size;     // lane_count << per_block_shift
+    u32 wants_mask;      // lanes wanting an input byte
+    u32 has_input_mask;  // lanes holding an unconsumed input byte
+    u32 data_phase_mask; // lanes currently in PHASE_DATA
+    u32 owing_mask;      // lanes with syms_left != 0
     u32 stored_mask;     // lanes that delivered the symbol for `position`
-    u32 symbol_mask;     // lanes holding a decoded symbol (mirrors has_symbol)
+    u32 symbol_mask;     // lanes holding a decoded symbol
     u32 full_mask;
 };
 
@@ -247,175 +292,220 @@ static void reader_init(SymbolReader* r, const u8* lane_class, u32 lane_count, u
     r->per_block_shift = per_block_shift;
     r->record_size = lane_count << per_block_shift;
     r->full_mask = (1u << lane_count) - 1;
+    r->wants_mask = r->full_mask;
+    u32 syms_init = (u32)(block_count << per_block_shift);
+    r->owing_mask = syms_init ? r->full_mask : 0u;
     for (u32 i = 0; i < lane_count; i++) {
         RansLane* l = &r->lane[i];
         l->phase = PHASE_HEADER;
         l->lane_class = lane_class[i];
-        l->wants_input = 1;
         // the reference keeps this count in 32 bits
-        l->syms_left = (u32)(block_count << per_block_shift);
+        l->syms_left = syms_init;
     }
 }
 
-// Header and length bytes of a fragment.
-static void lane_take_header_byte(RansLane* l) {
+// Header and length bytes of a fragment. Returns true if the lane entered PHASE_DATA.
+static inline bool lane_take_header_byte(RansLane* l) {
     u32 b = l->input;
-    l->has_input = 0;
-    l->wants_input = 1;
     if (l->phase == PHASE_HEADER) {
         // bits 0-3: distribution, 4: reset state afterwards, 5: two length
         // bytes, 6-7: how many bits the symbols are narrower than the lane's
         u32 symbol_class = l->lane_class - (b >> 6);
-        l->row = &k_rans_rows[symbol_class * 16 + (b & 15)];
-        l->reset_state = (b >> 4) & 1;
-        l->long_length = (b >> 5) & 1;
+        l->row = &k_fast_rans.rows[symbol_class * 16 + (b & 15)];
+        l->reset_state = (u8)((b >> 4) & 1);
+        l->long_length = (u8)((b >> 5) & 1);
         l->frag_left = 0;
         l->phase = PHASE_LENGTH;
-    } else if (l->phase == PHASE_LENGTH) {
+        return false;
+    }
+    if (l->phase == PHASE_LENGTH) {
         if (l->long_length) {
             l->frag_left = b;
             l->phase = PHASE_LENGTH_HIGH;
-        } else {
-            l->frag_left = b + 1;
-            l->phase = PHASE_DATA;
+            return false;
         }
-    } else {
-        l->frag_left = (l->frag_left | b << 8) + 257;
+        l->frag_left = b + 1;
         l->phase = PHASE_DATA;
+        return true;
     }
+    l->frag_left = (l->frag_left | (b << 8)) + 257;
+    l->phase = PHASE_DATA;
+    return true;
 }
 
-// Advances a lane by one step: takes its pending byte if it can use it, and
-// decodes a symbol when the state holds enough information.
-static inline void lane_step(RansLane* l) {
-    if (l->phase != PHASE_DATA) {
-        if (l->has_input)
-            lane_take_header_byte(l);
-        return;
-    }
+template <bool k_near_end>
+static bool read_records_loop(SymbolReader* r, u8* records, u64 first, u64 end, u32* io_idle_rounds) {
+    RansLane* lanes = r->lane;
+    const u8* src = r->src;
+    const u64 src_size = r->src_size;
+    u64 src_pos = r->src_pos;
+    u64 pos = r->position;
+    const u32 shift = r->per_block_shift;
+    const u32 record_size = r->record_size;
+    const u32 full_mask = r->full_mask;
+    const u32 shift_mask = (1u << shift) - 1u;
 
-    // Data-dependent choices below are computed with masks: they are close to
-    // random, so branches would mispredict about half the time.
-    u32 x = l->state;
-    u32 take = (x < (1u << 24)) & l->has_input;
-    u32 take_mask = 0u - take;
-    x = (x & ~take_mask) | ((x << 8 | l->input) & take_mask);
-    l->frag_left -= take;
-    l->has_input ^= take;
-    l->wants_input = (l->frag_left != 0) & (l->has_input ^ 1);
-    if (x <= (1u << 24)) {
-        if (l->frag_left != 0) {
-            l->state = x;
-        } else {
-            // Fragment exhausted: the next byte is a new header.  The state
-            // carries over unchanged (a byte just shifted in is dropped) unless
-            // the header asked for a restart.
-            l->phase = PHASE_HEADER;
-            l->wants_input = 1;
-            if (l->reset_state)
-                l->state = 0;
+    u32 wants_mask = r->wants_mask;
+    u32 has_input_mask = r->has_input_mask;
+    u32 data_phase_mask = r->data_phase_mask;
+    u32 owing_mask = r->owing_mask;
+    u32 stored = r->stored_mask;
+    u32 symbols = r->symbol_mask;
+    u32 idle_rounds = *io_idle_rounds;
+
+    while (pos < end) {
+        if constexpr (!k_near_end) {
+            if (src_size - src_pos < k_round_bytes)
+                break;
         }
-        return;
-    }
+        u64 rel = pos - first;
+        u8* out = records + (rel >> shift) * record_size + (rel & shift_mask);
+        const u8* in = src + src_pos;
 
-    // Decode one symbol: 16-bit slot -> bucket -> symbol within the bucket.
-    // Bucket starts ascend, so the count of starts <= slot is the bucket.
-    l->syms_left--;
-    u32 slot = x & 0xFFFF;
-    const RansRow* row = l->row;
-    __m128i limit = _mm_set1_epi32((int)slot + 1);
-    __m128i lo = _mm_cmpgt_epi32(limit, _mm_loadu_si128((const __m128i*)(row->start + 1)));
-    __m128i hi = _mm_cmpgt_epi32(limit, _mm_loadu_si128((const __m128i*)(row->start + 5)));
-    u32 below = (u32)_mm_movemask_ps(_mm_castsi128_ps(lo)) | (u32)_mm_movemask_ps(_mm_castsi128_ps(hi)) << 4;
-    unsigned long k;
-    _BitScanForward(&k, ~below);
-    u32 offset = slot - row->start[k];
-    u32 freq = row->freq[k];
-    u32 r = (u32)((offset * row->recip[k]) >> 32);
-    // Symbol 0 owns slots 1..freq-1 (slot 0 is never produced by an encoder),
-    // which shows up as one slot less and a start one higher.  Bucket k > 0
-    // starts at symbol 2^(k-1); r is always 0 in bucket 0.
-    u32 first = k == 0;
-    l->symbol = ((1u << k) >> 1) + r;
-    l->state = (x >> 16) * (freq - first) + offset - r * freq - first;
-    l->has_symbol = 1;
-}
-
-// Runs rounds until the next `block_count` blocks have all their symbols, and
-// writes them as records (record_size bytes per block, lane-major).
-//
-// A round visits the lanes in order.  Each lane that wants a byte gets the
-// next input byte, but only 8 bytes go out per round; a lane that wants one
-// after that sits the round out.  A lane stores its decoded symbol unless it
-// already delivered one for the current position, in which case it waits for
-// the slower lanes.  The position advances once every lane delivered.
-static bool read_records(SymbolReader* r, u8* records, u32 block_count) {
-    u64 first = r->position;
-    u64 end = first + ((u64)block_count << r->per_block_shift);
-    u32 shift = r->per_block_shift;
-    u32 idle_rounds = 0;
-    while (r->position < end) {
-        u64 rel = r->position - first;
-        u8* out = records + (rel >> shift) * r->record_size + (rel & ((1u << shift) - 1));
-        // With a full round's worth of input left, lanes fetch without
-        // bounds checks (the byte is read even when unused).
-        bool near_end = r->src_size - r->src_pos < k_round_bytes;
-        const u8* in = r->src + r->src_pos;
-        u32 stored = r->stored_mask;
-        u32 symbols = r->symbol_mask;
+        // Phase A: compute active lanes for this round and hand out up to 8 input bytes.
+        u32 active = full_mask & ~(symbols & stored);
+        u32 run_mask = active;
+        u32 w = active & wants_mask;
         u32 used = 0;
-        u32 decoded = 0;
-        // Lanes that already delivered and hold their next symbol wait; skip
-        // them by mask rather than by a hard-to-predict branch per lane.
-        u32 active = r->full_mask & ~(symbols & stored);
-        while (active) {
-            unsigned long index;
-            _BitScanForward(&index, active);
-            active &= active - 1;
-            u32 i = (u32)index;
-            RansLane* l = &r->lane[i];
-            u32 wants = l->wants_input;
-            if (wants & (used >= k_round_bytes))
-                continue;
-            u32 fetch = wants & (l->syms_left != 0);
-            u32 byte;
-            if (near_end) {
-                if (fetch && r->src_pos + used >= r->src_size)
-                    return false;            // stream ends early
-                byte = fetch ? in[used] : 0; // near the end: read only when needed
-            } else {
-                byte = in[used & 7];
+        while (w) {
+            if (used >= k_round_bytes) {
+                run_mask &= ~w;
+                break;
             }
-            // a lane that fetches holds no byte, so only then is input replaced
-            u32 fetch_mask = 0u - fetch;
-            l->input = (l->input & ~fetch_mask) | (byte & fetch_mask);
-            l->has_input |= fetch;
-            used += fetch;
-            u32 has = l->has_symbol;
-            u8* slot = out + (i << shift);
-            u32 has_mask = 0u - has;
-            *slot = (u8)((*slot & ~has_mask) | (l->symbol & has_mask));
-            stored |= has << i;
-            l->has_symbol = 0;
-            lane_step(l);
-            decoded |= l->has_symbol;
-            symbols = (symbols & ~(1u << i)) | l->has_symbol << i;
+            unsigned long idx;
+            _BitScanForward(&idx, w);
+            u32 bit = 1u << idx;
+            w &= w - 1;
+            if (owing_mask & bit) {
+                if constexpr (k_near_end) {
+                    if (src_pos + used >= src_size)
+                        return false;
+                }
+                lanes[idx].input = in[used++];
+                has_input_mask |= bit;
+            }
         }
-        r->symbol_mask = symbols;
-        r->src_pos += used;
-        u32 progress = used | decoded | (stored != r->stored_mask);
-        if (stored == r->full_mask) {
-            r->position++;
+
+        // Phase B: deliver pending symbols without read-modify-write traffic.
+        u32 deliver = run_mask & symbols;
+        if (deliver) {
+            stored |= deliver;
+            symbols &= ~deliver;
+            u32 s = deliver;
+            while (s) {
+                unsigned long idx;
+                _BitScanForward(&idx, s);
+                s &= s - 1;
+                out[idx << shift] = lanes[idx].symbol;
+            }
+        }
+
+        // Phase C: advance header/length lanes (rare) and PHASE_DATA lanes (hot). The data
+        // set is taken before header lanes are advanced: a lane that enters PHASE_DATA from
+        // its length byte this round is not stepped until the next round, exactly as the
+        // reference visits each lane once per round.
+        u32 d = run_mask & data_phase_mask;
+        u32 hdr = run_mask & ~data_phase_mask;
+        if (hdr) {
+            u32 h = hdr & has_input_mask;
+            while (h) {
+                unsigned long idx;
+                _BitScanForward(&idx, h);
+                u32 bit = 1u << idx;
+                h &= h - 1;
+                has_input_mask &= ~bit;
+                wants_mask |= bit;
+                if (lane_take_header_byte(&lanes[idx]))
+                    data_phase_mask |= bit;
+            }
+        }
+
+        u32 decoded = 0;
+        while (d) {
+            unsigned long idx;
+            _BitScanForward(&idx, d);
+            u32 bit = 1u << idx;
+            d &= d - 1;
+            RansLane* l = &lanes[idx];
+            u32 old_state = l->state;
+            u32 has_in = (has_input_mask >> idx) & 1u;
+            u32 take = (old_state < (1u << 24)) & has_in;
+            u32 x = take ? ((old_state << 8) | l->input) : old_state;
+            u32 frag = l->frag_left - take;
+            l->frag_left = frag;
+            has_in ^= take;
+            has_input_mask ^= (take << idx);
+            u32 wants = (frag != 0) & (has_in ^ 1u);
+            wants_mask = (wants_mask & ~bit) | (wants << idx);
+            if (x > (1u << 24)) {
+                u32 syms_left = l->syms_left - 1u;
+                l->syms_left = syms_left;
+                owing_mask = (owing_mask & ~bit) | ((u32)(syms_left != 0) << idx);
+                u32 slot = x & 0xFFFFu;
+                const RansFastRow* row = l->row;
+                __m128i bslot = _mm_set1_epi16((s16)((int)slot - 0x8000));
+                __m128i cmp = _mm_cmpgt_epi16(bslot, _mm_load_si128((const __m128i*)row->thresh));
+                u32 mask = (u32)_mm_movemask_epi8(cmp);
+                unsigned long k2;
+                _BitScanForward(&k2, ~mask);
+                const RansBucket& b = row->b[k2 >> 1];
+                u32 offset_adj = slot - b.start_adj;
+                u32 r_q = (u32)(((u64)offset_adj * b.recip) >> 32);
+                l->symbol = (u8)(b.sym_base + r_q);
+                l->state = ((x >> 16) - r_q) * b.freq + offset_adj;
+                symbols |= bit;
+                decoded = 1u;
+            } else if (frag != 0) {
+                l->state = x;
+            } else {
+                // Fragment exhausted: next byte is a new header. The state carries over unchanged
+                // (a byte just shifted in is dropped) unless the header asked for a restart.
+                l->phase = PHASE_HEADER;
+                data_phase_mask &= ~bit;
+                wants_mask |= bit;
+                if (l->reset_state)
+                    l->state = 0;
+            }
+        }
+
+        src_pos += used;
+        u32 progress = used | decoded | deliver;
+        if (stored == full_mask) {
+            pos++;
             stored = 0;
         }
-        r->stored_mask = stored;
-        // A malformed stream can leave every lane waiting on something that
-        // never comes; detect it instead of spinning.
         if (progress) {
             idle_rounds = 0;
         } else if (++idle_rounds >= k_idle_round_limit) {
             return false;
         }
+    }
+
+    r->src_pos = src_pos;
+    r->position = pos;
+    r->wants_mask = wants_mask;
+    r->has_input_mask = has_input_mask;
+    r->data_phase_mask = data_phase_mask;
+    r->owing_mask = owing_mask;
+    r->stored_mask = stored;
+    r->symbol_mask = symbols;
+    *io_idle_rounds = idle_rounds;
+    return true;
+}
+
+// Runs rounds until the next `block_count` blocks have all their symbols, and
+// writes them as records (record_size bytes per block, lane-major).
+static bool read_records(SymbolReader* r, u8* records, u32 block_count) {
+    u64 first = r->position;
+    u64 end = first + ((u64)block_count << r->per_block_shift);
+    u32 idle_rounds = 0;
+    if (r->position < end && r->src_size - r->src_pos >= k_round_bytes) {
+        if (!read_records_loop<false>(r, records, first, end, &idle_rounds))
+            return false;
+    }
+    if (r->position < end) {
+        if (!read_records_loop<true>(r, records, first, end, &idle_rounds))
+            return false;
     }
     return true;
 }
@@ -986,6 +1076,8 @@ bool bcpack_decode(u32 bc_format, const void* src, u64 src_size, void* dst, u64 
     u64 block_count = dst_size / block_size;
     if (block_count == 0)
         return true;
+    if (!src)
+        return false; // blocks remain but no stream: reject here rather than form src + 0 on null
     // lanes count symbols in 32 bits
     if (block_count > 0x7FFFFFFF)
         return false;
