@@ -3,6 +3,7 @@
 #include "common/log.h"
 #include "common/profile.h"
 #include "common/str.h"
+#include "gpu/overlay.h"
 #include "hle/kernel/overrides.h"
 
 #define MIN_CLIENT_WIDTH 320
@@ -71,6 +72,19 @@ bool window_take_capture_request() {
     return n > 0 && InterlockedCompareExchange(&g_capture_requests, n - 1, n) == n;
 }
 
+static volatile long g_overlay_toggles;      // Insert presses not taken yet
+static volatile long g_overlay_panel_toggles; // Home presses not taken yet
+
+bool window_take_overlay_toggle() {
+    long n = g_overlay_toggles;
+    return n > 0 && InterlockedCompareExchange(&g_overlay_toggles, n - 1, n) == n;
+}
+
+bool window_take_overlay_panel_toggle() {
+    long n = g_overlay_panel_toggles;
+    return n > 0 && InterlockedCompareExchange(&g_overlay_panel_toggles, n - 1, n) == n;
+}
+
 static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_KEYDOWN:
@@ -83,6 +97,15 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (!repeat && wp == VK_F12) {
             InterlockedIncrement(&g_capture_requests);
+            return 0;
+        }
+        // Overlay hotkeys are ours even while the panel is open (handled before any forwarding).
+        if (!repeat && wp == VK_INSERT) {
+            InterlockedIncrement(&g_overlay_toggles);
+            return 0;
+        }
+        if (!repeat && wp == VK_HOME) {
+            InterlockedIncrement(&g_overlay_panel_toggles);
             return 0;
         }
         break;
@@ -109,6 +132,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             LOG_I("window", "main window destroyed, exiting");
             CallWindowProcA(g_window.title_proc, hwnd, msg, wp, lp);
             prof_dump_summary("window_destroy");
+            // Overlay resources are process-lifetime (gpu/overlay.cpp): exiting now is their teardown.
             log_shutdown();
             ExitProcess(0);
         }
@@ -116,6 +140,17 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     default:
         break;
     }
+    // Panel open: mouse input is the overlay's (bounded handoff, gpu/overlay.h); the title must
+    // not also react to it. Everything else, keys included, still goes to the title.
+    if (msg == WM_SETCURSOR && overlay_panel_open()) {
+        static HCURSOR arrow; // POD static, lazily set on this (the window) thread only
+        if (!arrow)
+            arrow = LoadCursorW(nullptr, IDC_ARROW);
+        SetCursor(arrow);
+        return TRUE;
+    }
+    if (overlay_panel_open() && overlay_window_message(hwnd, msg, wp, lp))
+        return 0;
     return CallWindowProcA(g_window.title_proc, hwnd, msg, wp, lp);
 }
 

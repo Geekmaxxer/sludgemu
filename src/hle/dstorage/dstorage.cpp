@@ -21,6 +21,7 @@
 #include "core/memory.h"
 #include "core/vfs.h"
 #include "gpu/gpu.h"
+#include "gpu/overlay_telemetry.h"
 #include "hle/dstorage/bcpack.h"
 #include "hle/hle.h"
 
@@ -185,6 +186,16 @@ static volatile long g_swizzle_count = 0;
 static volatile long g_page_count = 0;
 static volatile long g_scattered_count = 0; // page requests through a staging buffer (see Scatter)
 static volatile s64 g_request_bytes = 0;
+
+void dstorage_overlay_stats(OverlayStreamStats* out) {
+    out->requests = (u64)g_request_count;
+    out->bytes = (u64)g_request_bytes;
+    out->zlib = (u64)g_zlib_count;
+    out->bcpack = (u64)g_bcpack_count;
+    out->swizzle = (u64)g_swizzle_count;
+    out->pages = (u64)g_page_count;
+    out->scattered = (u64)g_scattered_count;
+}
 
 static void count_request(const ConsoleRequest& r) {
     long n = InterlockedIncrement(&g_request_count);

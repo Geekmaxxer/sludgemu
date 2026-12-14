@@ -176,6 +176,50 @@ FetchContent_MakeAvailable(streamline_sdk)
 add_library(streamline_headers INTERFACE)
 target_include_directories(streamline_headers INTERFACE ${streamline_sdk_SOURCE_DIR}/include)
 
+# Dear ImGui + ImPlot: the native in-game overlay (src/gpu/overlay.cpp). Official upstream D3D12
+# backend, fetched at configure time like libdeflate; only the core and the DX12 backend are
+# compiled (no Win32 backend and no demo code: see overlay.cpp's threading model).
+FetchContent_Declare(imgui
+    GIT_REPOSITORY https://github.com/ocornut/imgui.git
+    GIT_TAG v1.92.9b
+    GIT_SHALLOW TRUE)
+FetchContent_MakeAvailable(imgui)
+add_library(imgui STATIC
+    ${imgui_SOURCE_DIR}/imgui.cpp
+    ${imgui_SOURCE_DIR}/imgui_draw.cpp
+    ${imgui_SOURCE_DIR}/imgui_tables.cpp
+    ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+    ${imgui_SOURCE_DIR}/backends/imgui_impl_dx12.cpp)
+target_include_directories(imgui PUBLIC ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends)
+target_compile_options(imgui PRIVATE /w ${SLUDGE_ARCH} /Zc:threadSafeInit-) # /w: not our warnings to fix
+
+FetchContent_Declare(implot
+    GIT_REPOSITORY https://github.com/epezent/implot.git
+    GIT_TAG v1.1
+    GIT_SHALLOW TRUE)
+FetchContent_MakeAvailable(implot)
+add_library(implot STATIC
+    ${implot_SOURCE_DIR}/implot.cpp
+    ${implot_SOURCE_DIR}/implot_items.cpp)
+target_link_libraries(implot PUBLIC imgui)
+target_include_directories(implot PUBLIC ${implot_SOURCE_DIR})
+target_compile_options(implot PRIVATE /w ${SLUDGE_ARCH} /Zc:threadSafeInit-)
+
+# Inter fonts for the overlay: the static TrueType instances from the official v4.1 release zip
+# (extras/ttf; ImGui rasterises with stb_truetype, which cannot read the CFF .otf halves).
+# src/CMakeLists.txt copies them next to sludgemu.exe under assets/fonts/ with the OFL license text.
+FetchContent_Declare(inter
+    URL https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip
+    URL_HASH SHA256=9883fdd4a49d4fb66bd8177ba6625ef9a64aa45899767dde3d36aa425756b11e
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    SOURCE_SUBDIR sludgemu-no-subproject)
+FetchContent_MakeAvailable(inter)
+set(SLUDGE_INTER_FONTS
+    ${inter_SOURCE_DIR}/extras/ttf/Inter-Regular.ttf
+    ${inter_SOURCE_DIR}/extras/ttf/Inter-Medium.ttf
+    ${inter_SOURCE_DIR}/extras/ttf/Inter-SemiBold.ttf)
+set(SLUDGE_INTER_LICENSE ${inter_SOURCE_DIR}/LICENSE.txt)
+
 add_subdirectory(src)
 add_subdirectory(tools)
 

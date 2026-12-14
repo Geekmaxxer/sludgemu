@@ -184,6 +184,10 @@ add_executable(sludgemu WIN32
     gpu/streamline.cpp
     gpu/presenter.h
     gpu/presenter.cpp
+    gpu/overlay.h
+    gpu/overlay.cpp
+    gpu/overlay_telemetry.h
+    gpu/overlay_telemetry.cpp
     gpu/gpu.h
     gpu/gpu.cpp
     gpu/gpu_ring.h
@@ -326,7 +330,7 @@ add_custom_command(OUTPUT ${translator_hash}
     COMMENT "Hashing the shader translator sources")
 target_sources(sludgemu PRIVATE ${translator_hash})
 target_link_libraries(sludgemu PRIVATE sludge_shader agility sludge_options shell32 user32 winmm synchronization delayimp
-    dstorage libdeflate::libdeflate_static opus addrlib d3d12 dxgi dxc fidelityfx streamline_headers)
+    dstorage libdeflate::libdeflate_static opus addrlib d3d12 dxgi dxc fidelityfx streamline_headers imgui implot)
 
 # Loaded only when a title uses DirectStorage.
 target_link_options(sludgemu PRIVATE /DELAYLOAD:dstorage.dll)
@@ -339,6 +343,12 @@ add_custom_command(TARGET sludgemu POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${SLUDGE_DXC_DLLS} $<TARGET_FILE_DIR:sludgemu>
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${SLUDGE_FIDELITYFX_DLLS} $<TARGET_FILE_DIR:sludgemu>
     COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:sludgemu>/D3D12
+    COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:sludgemu>/assets/fonts
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${SLUDGE_INTER_FONTS} $<TARGET_FILE_DIR:sludgemu>/assets/fonts
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${SLUDGE_INTER_LICENSE} $<TARGET_FILE_DIR:sludgemu>/assets/fonts/LICENSE.txt
+    COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:sludgemu>/assets/licenses
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${imgui_SOURCE_DIR}/LICENSE.txt $<TARGET_FILE_DIR:sludgemu>/assets/licenses/imgui-LICENSE.txt
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${implot_SOURCE_DIR}/LICENSE $<TARGET_FILE_DIR:sludgemu>/assets/licenses/implot-LICENSE.txt
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${SLUDGE_AGILITY_DLLS} $<TARGET_FILE_DIR:sludgemu>/D3D12)
 
 # sludgemu.exe's implicit TLS slot (index 0) belongs to the title exe (see loader/tls_reserve.h),

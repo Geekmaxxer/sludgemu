@@ -7,6 +7,7 @@
 #include "common/log.h"
 #include "common/str.h"
 #include "gpu/gpu.h"
+#include "gpu/overlay.h"
 #include "gpu/shader_programs.h"
 #include "gpu/streamline.h"
 #include "platform/window.h"
@@ -570,6 +571,10 @@ static void capture_write(u64 index) {
     g_capture.readback->Unmap(0, &none);
 }
 
+u32 presenter_frame_count() {
+    return FRAME_COUNT;
+}
+
 u64 presenter_completed() {
     // Created once with the swap chain and kept, so it can be read without the lock.
     ID3D12Fence* fence = g_presenter.fence;
@@ -602,6 +607,8 @@ u64 presenter_present(ID3D12CommandQueue* queue, u32 slot, u64 number, const Pre
     g_last_present_us = shader_wait_now_us();
     Presenter* p = &g_presenter;
     AcquireSRWLockExclusive(&p->lock);
+    // Two volatile reads while the overlay was never activated (see gpu/overlay.h).
+    overlay_poll_toggles();
     if (!p->swap_chain && !p->failed && !setup(p, queue)) {
         LOG_E("present", "presentation unavailable; frames are dropped");
         p->failed = true;
@@ -611,8 +618,10 @@ u64 presenter_present(ID3D12CommandQueue* queue, u32 slot, u64 number, const Pre
         ReleaseSRWLockExclusive(&p->lock);
         return 0;
     }
-    if (queue != p->queue)
+    if (queue != p->queue) {
+        overlay_second_queue_seen();
         LOG_W_ONCE("present", "presents from a second queue go through the first one's swap chain");
+    }
 
     // The presenter never waits for the GPU: the present comes from a title's submission path, and the
     // GPU may be waiting for title work submitted after it. While the GPU is a whole swap chain of
@@ -656,6 +665,10 @@ u64 presenter_present(ID3D12CommandQueue* queue, u32 slot, u64 number, const Pre
     for (u32 i = 0; i < count && i < PRESENT_MAX_PLANES; i++)
         if (planes[i].texture)
             draw_plane(p, frame, i, planes[i], display);
+    // On top of the planes, before the optional capture copy below (so captures show the HUD).
+    // Same list and queue slot: the presenter's fence signal after Close covers the overlay too.
+    if (overlay_active())
+        overlay_draw(p->list, queue, BACK_FORMAT, p->width, p->height, g_last_present_us);
     u64 capture_index = g_capture.presented;
     bool capture = capture_this_frame(buffer);
     if (capture)

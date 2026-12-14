@@ -3732,6 +3732,7 @@ void test_static_samplers();
 void test_dlss_params();
 void test_command_fixups();
 void test_profile();
+void test_overlay();
 void test_root_deserializer();
 void test_pixel_link();
 void test_pad_script();
@@ -3826,6 +3827,7 @@ int main(int argc, char** argv) {
     test_view_records();
     test_game_save();
     test_profile();
+    test_overlay();
     test_placed_targets();
     test_sync_span_index();
     if (!cpu_only) {

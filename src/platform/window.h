@@ -19,3 +19,7 @@ void window_toggle_fullscreen();
 void window_ensure_visible();
 // F12 presses not taken yet (graphics debugger captures): true once per press.
 bool window_take_capture_request();
+// Insert (overlay HUD) and Home (overlay panel) presses not taken yet: true once per press.
+// The presenter consumes them (gpu/overlay.h); before the first press nothing is polled.
+bool window_take_overlay_toggle();
+bool window_take_overlay_panel_toggle();

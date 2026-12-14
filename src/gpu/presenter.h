@@ -30,6 +30,9 @@ u64 presenter_present(ID3D12CommandQueue* queue, u32 slot, u64 number, const Pre
 
 // How far the GPU has got through presents (see presenter_present); UINT64_MAX before the first.
 u64 presenter_completed();
+// The swap chain's frame count. The overlay's backend ring is sized from this (its slot reuse
+// safety rests on the presenter's per-frame fence gate, see gpu/overlay.cpp).
+u32 presenter_frame_count();
 // When the title last presented (shader_wait_now_us), 0 before its first present: waits that stall the title
 // are bounded from it, under the watchdogs titles keep on frame progress.
 u64 presenter_last_present_us();

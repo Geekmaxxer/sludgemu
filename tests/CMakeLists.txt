@@ -51,6 +51,8 @@ add_executable(sludgemu_tests
     game_save_test.cpp
     profile_test.cpp
     clzero_test.cpp
+    overlay_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/gpu/overlay_telemetry.cpp
     ${PROJECT_SOURCE_DIR}/src/common/log.cpp
     ${PROJECT_SOURCE_DIR}/src/common/profile.cpp
     ${PROJECT_SOURCE_DIR}/src/common/str.cpp
