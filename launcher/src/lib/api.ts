@@ -1,0 +1,78 @@
+import { invoke } from "@tauri-apps/api/core";
+import type { Diagnostics, LauncherState, Profile, TitleEntry } from "./types";
+
+/**
+ * IPC boundary to the Rust commands. Every command is keyed by title id;
+ * the frontend never sends a path back to Rust (the picker commands in Rust
+ * own path handling), so ids only cross this boundary after import.
+ */
+type Args = { [key: string]: unknown };
+
+function call(cmd: string, args?: Args) {
+  return invoke(cmd, args);
+}
+
+export interface TitleStatus {
+  exists: boolean;
+  exeExists: boolean;
+}
+
+export interface Artwork {
+  mime: string;
+  dataBase64: string;
+}
+
+export function getState(): Promise<LauncherState> {
+  return call("get_state") as Promise<LauncherState>;
+}
+
+export function addTitleFromPicker(kind: "exe" | "folder"): Promise<TitleEntry | null> {
+  return call("add_title_from_picker", { kind }) as Promise<TitleEntry | null>;
+}
+
+export function removeTitle(id: string): Promise<void> {
+  return call("remove_title", { id }) as Promise<void>;
+}
+
+export function saveProfile(id: string, profile: Profile): Promise<void> {
+  return call("save_profile", { id, profile }) as Promise<void>;
+}
+
+export function saveDefaults(profile: Profile): Promise<void> {
+  return call("save_defaults", { profile }) as Promise<void>;
+}
+
+export interface LaunchPreview {
+  exeLabel: string;
+  titlePathLabel: string;
+  args: string[];
+  env: { [key: string]: string };
+}
+
+export function previewLaunch(id: string, profile: Profile): Promise<LaunchPreview> {
+  return call("preview_launch", { id, profile }) as Promise<LaunchPreview>;
+}
+
+export function launchTitle(id: string): Promise<{ pid: number }> {
+  return call("launch_title", { id }) as Promise<{ pid: number }>;
+}
+
+export function getArtwork(id: string): Promise<Artwork | null> {
+  return call("get_artwork", { id }) as Promise<Artwork | null>;
+}
+
+export function checkTitle(id: string): Promise<TitleStatus> {
+  return call("check_title", { id }) as Promise<TitleStatus>;
+}
+
+export function getDiagnostics(): Promise<Diagnostics> {
+  return call("get_diagnostics") as Promise<Diagnostics>;
+}
+
+export function openLogFolder(): Promise<void> {
+  return call("open_log_folder") as Promise<void>;
+}
+
+export function revealTitle(id: string): Promise<void> {
+  return call("reveal_title", { id }) as Promise<void>;
+}

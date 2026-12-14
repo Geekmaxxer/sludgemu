@@ -1,0 +1,95 @@
+export type ConsoleModel = "auto" | "series-x" | "series-s";
+export type Upscaler = "fsr" | "dlss";
+export type LogLevel = "trace" | "debug" | "info" | "warn" | "error";
+export type TriState = "inherit" | "on" | "off";
+export type ShaderBackend = "inherit" | "dxil" | "hlsl";
+
+export interface Profile {
+  model: ConsoleModel;
+  upscaler: Upscaler;
+  logLevel: LogLevel;
+  console: boolean;
+  gpuDebug: boolean;
+  gpuDred: boolean;
+  gpuSerialize: boolean;
+  gpuWarp: boolean;
+  frameStats: boolean;
+  noWarmPipelines: boolean;
+  overlay: TriState;
+  shaderCache: TriState;
+  shaderBackend: ShaderBackend;
+  dxilValidate: boolean;
+  frameDump: boolean;
+  frameDumpAt: number;
+  breakOnStub: boolean;
+  profile: boolean;
+  dumpThreadsAfter: number;
+  watchWrite: string;
+  traceExec: string;
+  titleArgs: string;
+}
+
+export const DEFAULT_PROFILE: Profile = {
+  model: "auto",
+  upscaler: "fsr",
+  logLevel: "info",
+  console: false,
+  gpuDebug: false,
+  gpuDred: false,
+  gpuSerialize: false,
+  gpuWarp: false,
+  frameStats: false,
+  noWarmPipelines: false,
+  overlay: "inherit",
+  shaderCache: "inherit",
+  shaderBackend: "inherit",
+  dxilValidate: false,
+  frameDump: false,
+  frameDumpAt: 0,
+  breakOnStub: false,
+  profile: false,
+  dumpThreadsAfter: 0,
+  watchWrite: "",
+  traceExec: "",
+  titleArgs: "",
+};
+
+export type TitleKind = "package" | "exe";
+
+export interface TitleEntry {
+  id: string;
+  /** Display-only copy of the stored path. Rust commands never accept paths back from JS. */
+  pathLabel: string;
+  kind: TitleKind;
+  displayName: string;
+  titleId: string;
+  storeId: string;
+  publisher: string;
+  description: string;
+  version: string;
+  exeName: string;
+  addedAt: number;
+}
+
+export interface LauncherState {
+  titles: TitleEntry[];
+  defaults: Profile;
+  profiles: { [id: string]: Profile };
+}
+
+export interface Diagnostics {
+  sludgemuFound: boolean;
+  sludgemuPathLabel: string;
+  logPathLabel: string;
+  logExists: boolean;
+  logSize: number;
+  logModifiedUnix: number;
+  logTail: string;
+  crashDumpExists: boolean;
+  crashDumpSize: number;
+  configPathLabel: string;
+}
+
+export interface LaunchResult {
+  pid: number;
+}

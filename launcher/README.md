@@ -1,0 +1,153 @@
+# sludgemu launcher
+
+A separate desktop launcher for sludgemu (`sludgemu-launcher.exe`, Tauri 2 +
+React + TypeScript + Vite + Tailwind CSS v4). It is fully independent of the
+native runtime: it only starts `sludgemu.exe` as a child process.
+
+## Run modes
+
+- `sludgemu.exe` with **no arguments** opens this launcher and exits.
+- `sludgemu.exe` with **any argument** has the original direct behavior,
+  unchanged: same option parsing, environment, logging, profiling, helper
+  processes and exit codes. Automation is unaffected.
+- The launcher always invokes `sludgemu.exe` with a title path first, so it
+  can never recurse into the launcher branch.
+
+## What it does
+
+- Library of titles (executable or package folder with
+  `MicrosoftGame.Config`). Title folders are read-only for the launcher:
+  metadata is parsed in memory, artwork is copied to the app cache, and
+  nothing is written into the package.
+- Per-game profiles plus a global default profile built only from options
+  the native runtime already accepts (console model, upscaler, log level,
+  `--console`, GPU debug/DRED/serialize/WARP, frame stats, warm-up skip,
+  frame dump, break-on-stub, `--profile`, thread dump, watch-write,
+  trace-exec, title arguments).
+- Overlay startup activation is an environment setting only: per game you
+  can choose Inherit / On / Off. On sets `SLUDGE_OVERLAY=1`, Off sets
+  `SLUDGE_OVERLAY=0`, Inherit leaves the environment untouched. There is
+  no overlay command-line flag.
+- Shader cache/backend and DXIL validation map to the existing
+  `SLUDGE_SHADER_CACHE`, `SLUDGE_SHADER_BACKEND` and `SLUDGE_DXIL_VALIDATE`
+  variables. No other environment variables are ever set by the launcher.
+- Diagnostics tab: whether `sludgemu.exe` sits beside the launcher,
+  `sludgemu.log` size and tail, crash dump presence. Manual refresh only;
+  no polling anywhere in the UI.
+- Play re-validates the canonical title executable at launch time (the
+  package config may have changed since import), spawns `sludgemu.exe`
+  with the runtime folder as working directory, and the launcher closes
+  on successful spawn. The game profile pane shows a Rust-computed
+  launch preview (command line and environment), so the mapping between
+  profile fields and native flags exists exactly once, in Rust.
+
+## Security model
+
+- The frontend holds title **ids** only. Rust commands never accept a path
+  from JavaScript after import; the file/folder pickers run in Rust
+  (`add_title_from_picker`) and return the stored entry.
+- Paths are canonicalized (symlinks resolved) and the Windows verbatim
+  prefix is stripped before the native 260 UTF-16 code-unit `MAX_PATH`
+  limit is checked for both the title path and the executable path built
+  from it.
+- `MicrosoftGame.Config` is read-only input. The executable name it lists
+  must be a plain file name, and the canonical executable must stay inside
+  the package folder.
+- Artwork candidates are fixed file names in the package root (plus
+  root-level `*Logo*` images). Each candidate is canonicalized and must
+  remain inside the package directory; symlinks escaping it are skipped.
+  Cache files are named by title id only, under the app cache directory.
+- Tauri capabilities grant only the custom titlebar window controls and
+  resize events. There are no fs, shell, http, opener or dialog plugin
+  permissions, and the content security policy allows only local assets
+  plus `data:` images and the Tauri IPC endpoints
+  (`ipc:` and `ipc.localhost`) that `invoke()` uses on Windows.
+
+## Performance notes
+
+- The library list is virtualized (fixed row height, overscan); artwork
+  loads lazily through an intersection observer and is cached per session
+  and on disk.
+- Production bundle budget is enforced on every build by
+  `scripts/check-bundle.mjs` (raw bytes): JS total 600 kB, largest JS
+  chunk 450 kB, CSS 120 kB, fonts 700 kB. It also fails the build if the
+  bundle references a remote URL. The measured build is roughly
+  559 kB JS, 25 kB CSS and 510 kB of embedded Inter WOFF2 across the
+  three weights; no CDN is used at runtime.
+- Inter is bundled locally as WOFF2 instances (Regular, Medium,
+  SemiBold) generated from the official Inter variable font with
+  fonttools; OFL license in `src/assets/fonts/LICENSE.txt`. The
+  package separately ships the whole runtime `assets/fonts` TTF set.
+
+## Build and test
+
+From this directory:
+
+    npm install
+    npm run typecheck
+    npm test
+    npm run build
+
+`npm run build` runs `tsc`, Vite and the bundle budget check.
+Rust unit tests (launch argument/env builders, path guards, config
+parsing, base64):
+
+    cargo test --manifest-path src-tauri/Cargo.toml
+
+## Packaging
+
+`scripts/package.ps1` is standalone (it does not use CMake). It installs
+dependencies reproducibly with `npm ci` from the committed lockfile,
+builds the launcher with `tauri build --no-bundle`, and assembles one
+folder containing `sludgemu-launcher.exe`, `sludgemu.exe`, an explicit
+allowlist of required runtime DLLs (`dstorage.dll`, `dstoragecore.dll`,
+`dxcompiler.dll`, `dxil.dll`, `amd_fidelityfx_loader_dx12.dll`,
+`amd_fidelityfx_upscaler_dx12.dll`, `D3D12/D3D12Core.dll`,
+`D3D12/d3d12SDKLayers.dll` — any missing file fails the package; no
+wildcard scans and no Streamline `sl*.dll` files are redistributed),
+the whole runtime `assets/fonts` directory (Inter TTF files and their
+`LICENSE.txt`, required), the whole runtime `assets/licenses` directory
+(imgui/implot licenses, required), the repo `LICENSE`/`THIRD_PARTY.md`,
+`THIRD_PARTY_LAUNCHER.md`, and a generated
+`launcher-dependency-inventory.txt` built from the exact lockfiles.
+
+    powershell -File scripts/package.ps1
+    powershell -File scripts/package.ps1 -NativeDir C:\path\to\native\bin
+    powershell -File scripts/package.ps1 -OverlayAssetsDir C:\path\to\overlay-bin -OutputDir build\my-package
+
+With no parameters it auto-detects the native output under
+`build/ninja-release/bin` (then the vs2026 output; overlay assets take
+precedence for fonts/licenses) and writes to a fresh
+`build/launcher-package-<timestamp>` folder. The script never deletes
+an output directory: an explicitly given destination must be absent or
+empty, otherwise it refuses to run. It also never writes into the
+source tree — the launcher UI embeds the bundled Inter WOFF2 instances
+from `src/assets/fonts`, while the package ships the runtime TTF fonts
+verbatim for the native overlay.
+
+## Screenshots and automation
+
+Visual checks use OS-level capture instead of WebView2 CDP: with ways
+that resolve the window, `PrintWindow` with `PW_RENDERFULLCONTENT`
+captures the WebView2 surface correctly, and UI Automation can drive
+the interface (for example pressing Play in a scripted handoff). Note
+that `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=...`
+does NOT enable CDP here — verified against the packaged build, Wry
+sets the browser arguments explicitly (visible in the
+`msedgewebview2.exe` command line), which overrides the environment
+variable. No debugging port is opened by the shipped launcher.
+
+## Data locations
+
+- Library, profiles and defaults: `launcher.json` in the Tauri app data
+  directory for `dev.sludgemu.launcher` (written atomically by Rust).
+- Artwork cache: the Tauri app cache directory, `artwork/` subfolder,
+  files named by title id.
+
+## Dependency pinning
+
+Frontend dependencies are pinned exactly in `package.json` with a
+committed `package-lock.json`; Rust direct dependencies are pinned
+exactly in `src-tauri/Cargo.toml` with a committed `Cargo.lock`.
+The components in `src/components/ui/` are copied verbatim from the
+shadcn/ui registry (new-york style); see `THIRD_PARTY_LAUNCHER.md`.

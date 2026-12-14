@@ -53,6 +53,8 @@ Binaries are written to `build/ninja-<config>/bin/`. Keep the copied runtime DLL
 sludgemu.exe [options] <package directory | title exe> [-- title arguments]
 ```
 
+Running `sludgemu.exe` with **no arguments** opens the separate sludgemu launcher (`launcher/`, built by `launcher/scripts/package.ps1`) where titles can be added and launched with per-game profiles. Passing any argument keeps the direct invocation above unchanged.
+
 - **Fullscreen:** `F11` or `Alt+Enter`
 - **Console Model:** Defaults to **Series X** on systems with at least **24 GB RAM and 10 GB VRAM**, and **Series S** otherwise. Override with `--model=series-x` or `--model=series-s`.
 - **First Run:** Shaders are translated and compiled on first use, which may cause hitches or skipped draws. Compiled shaders are cached for subsequent runs.

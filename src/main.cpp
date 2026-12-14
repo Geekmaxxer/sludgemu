@@ -85,6 +85,34 @@ static void error_box(const wchar_t* fmt, const wchar_t* arg) {
     MessageBoxW(nullptr, msg, L"sludgemu", MB_OK | MB_ICONERROR);
 }
 
+// No arguments at all: open the separate launcher shipped beside this executable and return.
+// Any argument keeps the direct path below unchanged (including --warm-pipelines helpers,
+// environment, profiling flags and exit codes); the launcher in turn always invokes this
+// executable with a title path, so it can never recurse into here. The child inherits this
+// process's environment and handles nothing (handles are not inherited).
+static bool open_launcher() {
+    wchar_t self_path[MAX_PATH], self_dir[MAX_PATH], launcher_path[MAX_PATH], cmdline[MAX_PATH + 3];
+    GetModuleFileNameW(nullptr, self_path, ARRAY_COUNT(self_path));
+    path_dir_w(self_dir, ARRAY_COUNT(self_dir), self_path);
+    _snwprintf(launcher_path, ARRAY_COUNT(launcher_path), L"%s\\sludgemu-launcher.exe", self_dir);
+    if (GetFileAttributesW(launcher_path) == INVALID_FILE_ATTRIBUTES) {
+        error_box(L"Launcher not found: %s\nPlace sludgemu-launcher.exe beside sludgemu.exe, "
+                  L"or pass a title path to launch directly.",
+                  launcher_path);
+        return false;
+    }
+    _snwprintf(cmdline, ARRAY_COUNT(cmdline), L"\"%s\"", launcher_path);
+    STARTUPINFOW startup = {sizeof(startup)};
+    PROCESS_INFORMATION proc = {};
+    if (!CreateProcessW(nullptr, cmdline, nullptr, nullptr, FALSE, 0, nullptr, self_dir, &startup, &proc)) {
+        error_box(L"Could not start the launcher: %s", launcher_path);
+        return false;
+    }
+    CloseHandle(proc.hThread);
+    CloseHandle(proc.hProcess);
+    return true;
+}
+
 static bool parse_options(int argc, wchar_t** argv, Options* opt) {
     memset(opt, 0, sizeof(*opt));
     opt->log_level = LOG_LEVEL_INFO;
@@ -239,6 +267,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
             return code;
         }
     }
+
+    if (argc == 1)
+        return open_launcher() ? 0 : 1;
 
     Options opt;
     if (!parse_options(argc, argv, &opt))
