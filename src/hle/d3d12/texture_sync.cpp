@@ -11,6 +11,7 @@
 #include "gpu/formats.h"
 #include "gpu/gpu.h"
 #include "gpu/gpu_window.h"
+#include "gpu/list_pool.h"
 #include "gpu/texture_untile.h"
 #include "gpu/tile_pool.h"
 #include "hle/d3d12/placed_targets.h"
@@ -46,6 +47,7 @@ struct SyncEntry {
     u32 no_direct_map_epoch; // g_sync.map_epoch when plan_copy_from_title_memory failed with df=7/8
     u32 no_direct_win_gen;   // gpu_window_generation() at that failure (required for df=8 closed chunk)
     u32 tiles_view_first_mip; // cached view_first_mip at last clean update_tiles()
+    u32 tiled_idx;            // index in g_sync.tiled_entries, or 0xFFFFFFFFu if absent
     u8 no_direct_fail;        // 7 (scattered frames) or 8 (closed physical chunk), else 0
     bool tiles_dirty;         // true when reserved tile mappings need re-checking in update_tiles()
     bool tiles_any_mapped;    // cached return value of last clean update_tiles()
@@ -328,6 +330,14 @@ static struct {
     u32 strip_entry_capacity;
     u64 max_strip_span;
     volatile long map_epoch; // incremented on every title mapping change (0 = uninitialized / invalid)
+    // Dense list of live reserved entries (e->tiles != nullptr) and state for lossless tile compaction.
+    SyncEntry** tiled_entries;
+    u32 tiled_count;
+    u32 tiled_capacity;
+    u32 compact_cursor;
+    u64 compact_last_ms;
+    u64 compact_check_ms;
+    GpuListPool compact_lists;
 } g_sync = {SRWLOCK_INIT};
 
 static MemWatchTakeOp* s_watch_ops; // under g_sync.lock
@@ -485,6 +495,34 @@ static void free_sync_entry_locked(SyncEntry* e) {
 
 static SyncEntry* find_entry_locked(ConsoleResource* r) {
     return r ? r->sync_entry : nullptr;
+}
+
+static void tiled_entries_add_locked(SyncEntry* e) {
+    if (!e || e->tiled_idx != 0xFFFFFFFFu)
+        return;
+    if (g_sync.tiled_count == g_sync.tiled_capacity) {
+        u32 cap = g_sync.tiled_capacity ? g_sync.tiled_capacity * 2 : 512;
+        SyncEntry** grown = (SyncEntry**)realloc(g_sync.tiled_entries, (usize)cap * sizeof(SyncEntry*));
+        if (!grown)
+            return;
+        g_sync.tiled_entries = grown;
+        g_sync.tiled_capacity = cap;
+    }
+    e->tiled_idx = g_sync.tiled_count;
+    g_sync.tiled_entries[g_sync.tiled_count++] = e;
+}
+
+static void tiled_entries_remove_locked(SyncEntry* e) {
+    if (!e || e->tiled_idx == 0xFFFFFFFFu)
+        return;
+    u32 idx = e->tiled_idx;
+    u32 last = --g_sync.tiled_count;
+    if (idx != last) {
+        SyncEntry* moved = g_sync.tiled_entries[last];
+        g_sync.tiled_entries[idx] = moved;
+        moved->tiled_idx = idx;
+    }
+    e->tiled_idx = 0xFFFFFFFFu;
 }
 
 static void dirty_list_push(ConsoleResource* r) {
@@ -923,6 +961,7 @@ static bool drain_inboxes_locked(u64* refused_base_out = nullptr, u64* refused_s
         e->dirty_strips = ~0ull;
         e->dirty_subs = ~0ull;
         e->tiles_view_first_mip = 0xFFFFFFFFu;
+        e->tiled_idx = 0xFFFFFFFFu;
         e->tiles_dirty = true;
         if (!sync_span_index_insert(&g_sync.span_index, item.start, item.end, e)) {
             free_sync_entry_locked(e);
@@ -1119,6 +1158,7 @@ void texture_sync_remove(ConsoleResource* r) {
             free(e->extents);
         }
         had_tiles = e->tiles != nullptr;
+        tiled_entries_remove_locked(e);
         retire_tiles(r->texture, e->tiles);
         start = e->start;
         size = e->end - start;
@@ -1395,6 +1435,8 @@ void texture_sync_init() {
     }
     g_sync.tile_queue = gpu_tile_queue(); // (logged if there is none: textures are whole then)
     g_sync.tile_slot = gpu_tile_queue_slot();
+    g_sync.compact_lists.type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    g_sync.compact_lists.name = "texture tile compaction";
     InterlockedExchange(&g_sync.map_epoch, 1);
     mem_add_mapping_listener(on_mapping_changed);
     mem_add_write_listener(on_written, 0);
@@ -2186,6 +2228,7 @@ struct TextureTiles {
     u32 group_count;
     u32 mips;
     u32 standard_mips; // the desktop texture's: the mips after them are packed
+    D3D12_TILE_SHAPE tile_shape;
     u32* tiles;        // per tile: the pool tile of a mapped group, GPU_NO_TILE otherwise
     u32* mapped;       // per subresource: how many of its groups are mapped
     void* coverage; // cached page bitmap after mapped[], compared bytewise (may be unaligned)
@@ -2267,6 +2310,7 @@ static TextureTiles* make_tiles(const SyncEntry& e, ID3D12Resource* texture) {
     t->group_count = group_count;
     t->mips = mips;
     t->standard_mips = standard;
+    t->tile_shape = shape;
     t->tiles = (u32*)&t->groups[group_count ? group_count : 1];
     t->mapped = t->tiles + total;
     t->coverage = t->mapped + subresources;
@@ -2814,6 +2858,248 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
                            DemotedStrip* demoted_out = nullptr, u32* demoted_count = nullptr,
                            u32 demoted_cap = 0);
 
+// --- lossless live GPU_TILE_TEXTURE compaction -------------------------------------------------------
+
+#define COMPACT_MAX_TEXTURES 16u
+#define COMPACT_MAX_TILES    128u
+#define COMPACT_CHECK_MS     250ull
+#define COMPACT_PACE_MS      32ull
+
+// Records CopyTextureRegion for one tile group (standard tile box or all packed mips of its slice) from
+// `src_tex` into `dst_tex` (both created with identical D3D12_RESOURCE_DESC in COMMON layout).
+static void compact_group_copy_record(ID3D12GraphicsCommandList8* list, ID3D12Resource* dst_tex,
+                                      ID3D12Resource* src_tex, const D3D12_RESOURCE_DESC& desc,
+                                      DXGI_FORMAT console_format, const TextureTiles* t, const TileGroup& g) {
+    bool packed = g.count > 1 || g.at.Subresource % t->mips >= t->standard_mips;
+    if (!packed) {
+        u32 mip = g.at.Subresource % t->mips;
+        FormatInfo fi = format_info(console_format);
+        u32 bw = fi.block_width ? fi.block_width : 1u;
+        u32 bh = fi.block_height ? fi.block_height : 1u;
+        u32 mip_w = (u32)(desc.Width >> mip);
+        if (!mip_w)
+            mip_w = 1;
+        u32 mip_h = desc.Height >> mip;
+        if (!mip_h)
+            mip_h = 1;
+        u32 mip_d = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+                        ? (desc.DepthOrArraySize >> mip ? (u32)(desc.DepthOrArraySize >> mip) : 1u)
+                        : 1u;
+        u32 lim_w = ALIGN_UP(mip_w, bw);
+        u32 lim_h = ALIGN_UP(mip_h, bh);
+        D3D12_BOX box = {};
+        box.left = g.at.X * t->tile_shape.WidthInTexels;
+        box.top = g.at.Y * t->tile_shape.HeightInTexels;
+        box.front = g.at.Z * t->tile_shape.DepthInTexels;
+        box.right = box.left + t->tile_shape.WidthInTexels;
+        if (box.right > lim_w)
+            box.right = lim_w;
+        box.bottom = box.top + t->tile_shape.HeightInTexels;
+        if (box.bottom > lim_h)
+            box.bottom = lim_h;
+        box.back = box.front + t->tile_shape.DepthInTexels;
+        if (box.back > mip_d)
+            box.back = mip_d;
+        D3D12_TEXTURE_COPY_LOCATION dst = {dst_tex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        dst.SubresourceIndex = g.at.Subresource;
+        D3D12_TEXTURE_COPY_LOCATION src = {src_tex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        src.SubresourceIndex = g.at.Subresource;
+        list->CopyTextureRegion(&dst, box.left, box.top, box.front, &src, &box);
+        return;
+    }
+    u32 slice_start = g.at.Subresource - (g.at.Subresource % t->mips);
+    for (u32 m = t->standard_mips; m < t->mips; m++) {
+        D3D12_TEXTURE_COPY_LOCATION dst = {dst_tex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        dst.SubresourceIndex = slice_start + m;
+        D3D12_TEXTURE_COPY_LOCATION src = {src_tex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        src.SubresourceIndex = slice_start + m;
+        list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    }
+}
+
+// Moves a paced batch of live tiles off draining GPU_TILE_TEXTURE heaps into dense non-draining heaps via
+// CopyTextureRegion into a temporary reserved clone followed by atomic UpdateTileMappings swap on tile_queue.
+// Returns the remap submission number on tile_queue, or 0 if nothing was compacted. Sync lock held.
+static u64 compact_draining_tiles_locked() {
+    if (!g_sync.tile_queue || !g_sync.tiled_count)
+        return 0;
+    u64 now_ms = GetTickCount64();
+    if (now_ms - g_sync.compact_check_ms >= COMPACT_CHECK_MS) {
+        g_sync.compact_check_ms = now_ms;
+        gpu_tiles_update_compaction();
+    }
+    if (!gpu_tile_pool_has_draining())
+        return 0;
+    if (now_ms - g_sync.compact_last_ms < COMPACT_PACE_MS)
+        return 0;
+    g_sync.compact_last_ms = now_ms;
+
+    struct MovedGroup {
+        u32 group_idx;
+        u32 tile_offset; // index into new_tiles_buf
+        u32 count;
+    };
+    struct CompactedTex {
+        SyncEntry* entry;
+        ID3D12Resource* tex; // AddRef'd until remap_num retires
+        ID3D12Resource* tmp; // temporary reserved clone, retired after remap_num
+        u32 first_group;
+        u32 group_count;
+    };
+
+    CompactedTex batch[COMPACT_MAX_TEXTURES];
+    MovedGroup moved_groups[COMPACT_MAX_TILES];
+    u32 new_tiles_buf[COMPACT_MAX_TILES];
+    u32 old_tiles_buf[COMPACT_MAX_TILES];
+    u32 batch_n = 0, moved_n = 0, new_tiles_n = 0;
+
+    ID3D12GraphicsCommandList8* compact_list = nullptr;
+    u32 compact_entry = 0;
+
+    u32 count = g_sync.tiled_count;
+    if (g_sync.compact_cursor >= count)
+        g_sync.compact_cursor = 0;
+    bool stop_alloc = false;
+    for (u32 scanned = 0;
+         scanned < count && batch_n < COMPACT_MAX_TEXTURES && new_tiles_n < COMPACT_MAX_TILES && !stop_alloc;
+         scanned++) {
+        u32 idx = g_sync.compact_cursor;
+        g_sync.compact_cursor = (idx + 1 < count) ? (idx + 1) : 0;
+        SyncEntry* e = g_sync.tiled_entries[idx];
+        if (!e || !e->tiles || e->dirty || !e->loaded)
+            continue;
+        ID3D12Resource* tex = *(ID3D12Resource* const volatile*)&e->resource->texture;
+        if (!tex)
+            continue;
+        const TextureTiles* t = e->tiles;
+        bool has_draining = false;
+        for (u32 g = 0; g < t->group_count; g++) {
+            const TileGroup& tg = t->groups[g];
+            if (tg.mapped && !tg.unmap_pending && tg.count <= TILE_BATCH &&
+                gpu_tile_is_draining(t->tiles[tg.first])) {
+                has_draining = true;
+                break;
+            }
+        }
+        if (!has_draining)
+            continue;
+        if (!compact_list) {
+            compact_list = gpu_list_pool_begin(&g_sync.compact_lists, gpu_queue_completed(g_sync.tile_slot),
+                                               &compact_entry);
+            if (!compact_list)
+                break;
+        }
+        u32 first_group = moved_n;
+        u32 first_tile = new_tiles_n;
+        for (u32 g = 0; g < t->group_count && moved_n < COMPACT_MAX_TILES; g++) {
+            const TileGroup& tg = t->groups[g];
+            if (!tg.mapped || tg.unmap_pending || tg.count > TILE_BATCH ||
+                !gpu_tile_is_draining(t->tiles[tg.first]))
+                continue;
+            if (new_tiles_n + tg.count > COMPACT_MAX_TILES)
+                break;
+            if (!gpu_tiles_alloc_compact(tg.count, &new_tiles_buf[new_tiles_n])) {
+                stop_alloc = true;
+                break;
+            }
+            moved_groups[moved_n++] = {g, new_tiles_n, tg.count};
+            new_tiles_n += tg.count;
+        }
+        if (moved_n == first_group)
+            continue;
+        D3D12_RESOURCE_DESC desc = tex->GetDesc();
+        ID3D12Resource* tmp = nullptr;
+        HRESULT hr = gpu_device()->CreateReservedResource2(&desc, D3D12_BARRIER_LAYOUT_COMMON, nullptr,
+                                                           nullptr, 0, nullptr, IID_PPV_ARGS(&tmp));
+        if (FAILED(hr) || !tmp) {
+            gpu_tiles_free(new_tiles_n - first_tile, &new_tiles_buf[first_tile]);
+            moved_n = first_group;
+            new_tiles_n = first_tile;
+            break;
+        }
+        tex->AddRef();
+        for (u32 m = first_group; m < moved_n; m++) {
+            const MovedGroup& mg = moved_groups[m];
+            const TileGroup& tg = t->groups[mg.group_idx];
+            const u32* nt = &new_tiles_buf[mg.tile_offset];
+            add_group(tmp, &s_map_batch, gpu_tile_heap(nt[0]), tg, nt);
+        }
+        flush_tiles(tmp, &s_map_batch);
+        for (u32 m = first_group; m < moved_n; m++) {
+            const MovedGroup& mg = moved_groups[m];
+            compact_group_copy_record(compact_list, tmp, tex, desc, e->resource->desc.Format, t,
+                                      t->groups[mg.group_idx]);
+        }
+        D3D12_TEXTURE_BARRIER b = {};
+        b.SyncBefore = D3D12_BARRIER_SYNC_COPY;
+        b.SyncAfter = D3D12_BARRIER_SYNC_NONE;
+        b.AccessBefore = D3D12_BARRIER_ACCESS_COPY_DEST;
+        b.AccessAfter = D3D12_BARRIER_ACCESS_NO_ACCESS;
+        b.LayoutBefore = D3D12_BARRIER_LAYOUT_COMMON;
+        b.LayoutAfter = D3D12_BARRIER_LAYOUT_COMMON;
+        b.pResource = tmp;
+        b.Subresources.IndexOrFirstMipLevel = 0xFFFFFFFF;
+        D3D12_BARRIER_GROUP bg = {D3D12_BARRIER_TYPE_TEXTURE, 1};
+        bg.pTextureBarriers = &b;
+        compact_list->Barrier(1, &bg);
+
+        batch[batch_n++] = {e, tex, tmp, first_group, moved_n - first_group};
+    }
+
+    if (!batch_n) {
+        if (compact_list)
+            compact_list->Close();
+        gpu_tiles_reclaim();
+        return 0;
+    }
+
+    HRESULT hr = compact_list->Close();
+    if (FAILED(hr)) {
+        for (u32 i = 0; i < batch_n; i++) {
+            gpu_retire(batch[i].tmp);
+            gpu_retire(batch[i].tex);
+        }
+        gpu_tiles_free(new_tiles_n, new_tiles_buf);
+        return 0;
+    }
+    ID3D12CommandList* cl = compact_list;
+    u64 copy_num = gpu_queue_execute(g_sync.tile_queue, g_sync.tile_slot, 1, &cl);
+    gpu_list_pool_submitted(&g_sync.compact_lists, compact_entry, copy_num);
+
+    u32 old_tiles_n = 0;
+    for (u32 i = 0; i < batch_n; i++) {
+        CompactedTex& c = batch[i];
+        TextureTiles* t = c.entry->tiles;
+        for (u32 m = c.first_group; m < c.first_group + c.group_count; m++) {
+            const MovedGroup& mg = moved_groups[m];
+            add_group(c.tmp, &s_unmap_batch, nullptr, t->groups[mg.group_idx], nullptr);
+        }
+        flush_tiles(c.tmp, &s_unmap_batch);
+        for (u32 m = c.first_group; m < c.first_group + c.group_count; m++) {
+            const MovedGroup& mg = moved_groups[m];
+            const TileGroup& tg = t->groups[mg.group_idx];
+            const u32* nt = &new_tiles_buf[mg.tile_offset];
+            add_group(c.tex, &s_map_batch, gpu_tile_heap(nt[0]), tg, nt);
+            for (u32 k = 0; k < tg.count; k++) {
+                old_tiles_buf[old_tiles_n++] = t->tiles[tg.first + k];
+                t->tiles[tg.first + k] = nt[k];
+            }
+        }
+        flush_tiles(c.tex, &s_map_batch);
+    }
+
+    u64 remap_num = gpu_queue_execute(g_sync.tile_queue, g_sync.tile_slot, 0, nullptr);
+    g_sync.tiles_changed = false;
+    for (u32 i = 0; i < batch_n; i++) {
+        gpu_retire(batch[i].tmp);
+        gpu_retire(batch[i].tex);
+    }
+    if (old_tiles_n)
+        gpu_tiles_free(old_tiles_n, old_tiles_buf);
+    gpu_tiles_reclaim();
+    return remap_num;
+}
+
 bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list,
                          TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging) {
     report_refused();
@@ -2863,8 +3149,12 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D1
     u64 ts1 = prof ? prof_now_qpc() : 0;
     if (prof)
         prof_record(PROF_TS_POLL_DEV, prof_qpc_to_us(ts1 - ts0));
+    bool compact_due =
+        queue == g_sync.tile_queue &&
+        (gpu_tile_pool_has_draining() ||
+         (g_sync.tiled_count && GetTickCount64() - g_sync.compact_check_ms >= COMPACT_CHECK_MS));
     if (!g_sync.removed_count && !g_sync.dirty && !g_sync.pending_count && !g_add_inbox.pending &&
-        !g_mark_res_inbox.pending && !g_watch_inbox.pending && !g_strip_watch_inbox.pending) {
+        !g_mark_res_inbox.pending && !g_watch_inbox.pending && !g_strip_watch_inbox.pending && !compact_due) {
         if (all_drained)
             *all_drained = true;
         list->Close(); // taken again by the pool's next begin
@@ -2908,6 +3198,11 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D1
         }
         ID3D12CommandList* lists[1] = {list};
         *number = gpu_queue_execute(queue, slot, recorded ? 1 : 0, lists);
+    }
+    if (queue == g_sync.tile_queue) {
+        u64 compact_num = compact_draining_tiles_locked();
+        if (compact_num > *number)
+            *number = compact_num;
     }
     SyncReportSnapshot snap;
     bool do_report = snapshot_sync_stats_locked(&snap);
@@ -3179,6 +3474,8 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
             bool tiles_ok = false;
             if (!e.tiles) {
                 e.tiles = make_tiles(e, texture);
+                if (e.tiles)
+                    tiled_entries_add_locked(&e);
                 e.tiles_dirty = true;
             }
             if (e.tiles) {

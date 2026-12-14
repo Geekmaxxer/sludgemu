@@ -27,6 +27,63 @@ bool gpu_tiles_alloc_class(u32 count, u32* tiles, GpuTileClass kind);
 // Seals pending freed tiles and reclaims completed batches, releasing empty heaps beyond spares.
 void gpu_tiles_reclaim();
 
+// Live GPU_TILE_TEXTURE heap compaction policy:
+// - Only mark a heap draining when its used tiles are <= MAX_USED (guaranteed >= 2x return per MiB copied),
+// - Keep at least HEADROOM_TILES (2 x 64 MiB = 128 MiB) of free tiles across the remaining non-draining
+//   heaps after absorbing all draining heaps' tiles, so compaction never forces a new heap allocation.
+#define GPU_TEX_COMPACT_MAX_DRAINING   4u
+#define GPU_TEX_COMPACT_MAX_USED       (GPU_TILE_HEAP_TILES / 2u) // <= 512 tiles (32 MiB)
+#define GPU_TEX_COMPACT_HEADROOM_TILES (2u * GPU_TILE_HEAP_TILES) // 128 MiB headroom
+
+// Pure selector for the next GPU_TILE_TEXTURE heap to mark draining. `used[i]` is used tiles (0..heap_tiles),
+// `eligible[i]` is true iff slot `i` is a live, non-retiring, non-draining GPU_TILE_TEXTURE heap.
+// `draining_used` is total live tiles across already-draining heaps. Returns slot index, or `count` if none
+// should be marked draining (picks sparsest `used > 0 && used <= max_used`, tie-breaking by lowest slot).
+inline u32 gpu_tile_pick_draining_heap(const u32* used, const bool* eligible, u32 count, u32 heap_tiles,
+                                       u32 draining_used, u32 max_used, u32 headroom_tiles) {
+    u64 non_draining_free = 0;
+    u32 live_eligible = 0;
+    for (u32 i = 0; i < count; i++) {
+        if (!eligible[i])
+            continue;
+        live_eligible++;
+        non_draining_free += (heap_tiles - used[i]);
+    }
+    if (live_eligible <= 2)
+        return count;
+    u32 best = count;
+    u32 best_used = max_used + 1;
+    for (u32 i = 0; i < count; i++) {
+        if (!eligible[i])
+            continue;
+        u32 u = used[i];
+        if (!u || u > max_used)
+            continue;
+        if (u < best_used) {
+            best_used = u;
+            best = i;
+        }
+    }
+    if (best == count)
+        return count;
+    u64 other_free = non_draining_free - (heap_tiles - best_used);
+    if (other_free < (u64)draining_used + best_used + headroom_tiles)
+        return count;
+    return best;
+}
+
+// Allocates `count` GPU_TILE_TEXTURE tiles strictly from existing non-draining heaps (never creates a new
+// heap and never allocates from a draining heap). Used by live texture tile compaction.
+bool gpu_tiles_alloc_compact(u32 count, u32* tiles);
+
+// Evaluates GPU_TILE_TEXTURE heap fragmentation, marking sparse heaps draining when slack exceeds headroom
+// (and cancelling draining if headroom drops). Returns whether any GPU_TILE_TEXTURE heap is draining.
+bool gpu_tiles_update_compaction();
+
+// Lock-free fast checks for live compaction.
+bool gpu_tile_pool_has_draining();
+bool gpu_tile_is_draining(u32 tile);
+
 // Tiles a reserved resource stopped using; handed out again once the GPU finished the work submitted
 // before this call. Unmap them first on a queue that work counted later waits for (textures: the tile
 // queue, see gpu_tile_queue), and free them once that unmapping is counted: work recorded earlier and
