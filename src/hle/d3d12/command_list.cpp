@@ -140,9 +140,8 @@ ID3D12Resource* list_buffer_range(ConsoleCommandList* self, void* console_resour
     u64 bytes = (!size || size > rem) ? rem : size;
     GpuAddress a;
     bool reads_window = (r->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
-    // Baked into the recording: sticky-route the range (mixed/raw pages keep armed behaviour).
-    if (!gpu_translate(r->gpu_address + at, bytes, access, &a, nullptr, false, reads_window, false,
-                       nullptr, true))
+    // Baked into the recording: allocator owns any page-table pin for the lifetime of the recording.
+    if (!list_translate_gpu(self, r->gpu_address + at, bytes, access, &a, false, reads_window))
         return nullptr;
     *out_offset = a.offset;
     if (!a.permanent && a.buffer) {
@@ -233,6 +232,63 @@ static bool list_window_address(ConsoleCommandList* self, u64 address, u64 size,
     return false;
 }
 
+static void list_bundle_note_pt_pin(ConsoleCommandList* self, u64 page_base, u64 page_bytes) {
+    if (!self || !page_bytes)
+        return;
+    for (u32 i = 0; i < self->bundle_pt_pin_count; i++) {
+        if (pt_pin_span_contains(self->bundle_pt_pins[i], page_base, page_bytes))
+            return;
+    }
+    if (self->bundle_pt_pin_count == self->bundle_pt_pin_capacity) {
+        u32 capacity = self->bundle_pt_pin_capacity ? self->bundle_pt_pin_capacity * 2 : 16;
+        PtPinSpan* grown = (PtPinSpan*)realloc(self->bundle_pt_pins, capacity * sizeof(PtPinSpan));
+        if (!grown)
+            FATAL("out of memory tracking bundle page-table pins");
+        self->bundle_pt_pins = grown;
+        self->bundle_pt_pin_capacity = capacity;
+    }
+    self->bundle_pt_pins[self->bundle_pt_pin_count++] = {page_base, page_bytes};
+}
+
+bool list_translate_gpu(ConsoleCommandList* self, u64 address, u64 size, GpuAccess access, GpuAddress* out,
+                        bool escape_window, bool reads_window) {
+    u64 need = size ? size : 1;
+    ConsoleCommandAllocator* alloc = self ? self->allocator : nullptr;
+    if (!alloc) {
+        // Defensive fallback without an allocator: keep sticky route pin.
+        return gpu_translate(address, need, access, out, nullptr, escape_window, reads_window, false, nullptr,
+                             true);
+    }
+    bool already = console_allocator_has_pt_pin(alloc, address, need);
+    bool was_pt = false;
+    bool pt_pinned = false;
+    if (!gpu_translate(address, need, access, out, &was_pt, escape_window, reads_window, !already, &pt_pinned,
+                       false))
+        return false;
+    if (pt_pinned) {
+        u64 page_base = ALIGN_DOWN(address, MEM_PAGE_SIZE);
+        u64 page_bytes = ALIGN_UP(address + need, MEM_PAGE_SIZE) - page_base;
+        console_allocator_add_pt_pin(alloc, page_base, page_bytes);
+    }
+    if (was_pt && self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE) {
+        u64 page_base = ALIGN_DOWN(address, MEM_PAGE_SIZE);
+        u64 page_bytes = ALIGN_UP(address + need, MEM_PAGE_SIZE) - page_base;
+        list_bundle_note_pt_pin(self, page_base, page_bytes);
+    }
+    return true;
+}
+
+bool list_translate_gpu_address(ConsoleCommandList* self, u64 address, u64 size, GpuAccess access,
+                                u64* desktop_address) {
+    GpuAddress a;
+    if (!list_translate_gpu(self, address, size, access, &a, true, false))
+        return false;
+    *desktop_address = a.desktop_address;
+    if (!a.permanent && a.buffer)
+        a.buffer->Release();
+    return true;
+}
+
 // Root descriptors and buffer views: title GPU addresses become desktop ones. Address 0 stays 0.
 u64 list_translate_address(ConsoleCommandList* self, u64 address, u64 size, GpuAccess access) {
     if (!address)
@@ -240,7 +296,7 @@ u64 list_translate_address(ConsoleCommandList* self, u64 address, u64 size, GpuA
     u64 out = 0;
     if (list_window_address(self, address, size, &out))
         return out;
-    if (!console_translate_gpu_address(address, size ? size : 1, access, &out, true))
+    if (!list_translate_gpu_address(self, address, size ? size : 1, access, &out))
         LOG_W_ONCE("d3d12", "GPU address 0x%llx is outside GPU-visible memory", address);
     return out;
 }
@@ -255,15 +311,27 @@ u64 list_translate_address(ConsoleCommandList* self, u64 address, u64 size, GpuA
 #define ROOT_CBV_REACH  KiB(64)
 #define ROOT_VIEW_REACH MiB(4)
 
-// Root views resolved lately. Once resolved, pages stay served (the page tables resolve stale ones again
-// at their next flush, writable ones staying writable), so binding a view again only needs its first
-// page translated instead of a walk over the whole reach. An entry is one word: the view's page, the
-// epoch it was resolved in and whether for writing; read and written without locks (a torn or lost
-// entry only costs a full resolution). Any list reset starts a new epoch, so ranges released and
-// allocated again meanwhile are resolved again soon.
+// Root views resolved lately. Once resolved, pages stay served while pinned, so a later binding in the
+// same epoch avoids walking mem_query_range / prefers_window: the entry records the exact page count
+// pinned for that reach, allowing the same allocator to reuse its pin or a new allocator to acquire one
+// lock-free via gpu_page_tables_try_pin (falling back to full gpu_translate_reach on any change).
+// Entry layout (64 bits, read and written without locks):
+//   [63:39] page (25 bits: address >> MEM_PAGE_SHIFT)
+//   [38:10] epoch (29 bits)
+//   [ 9: 3] pin_pages (7 bits: 1..65 pages)
+//   [ 2: 0] flags (bit 0: write, bit 1: wide > ROOT_CBV_REACH, bit 2: unaligned start offset)
 #define ROOT_VIEW_CACHE_BITS 12
-#define ROOT_VIEW_EPOCH_BITS 26
-static_assert(ROOT_VIEW_EPOCH_BITS + 2 + 32 <= 64, "root view cache entry layout");
+#define ROOT_VIEW_FLAG_BITS  3
+#define ROOT_VIEW_PAGES_BITS 7
+#define ROOT_VIEW_EPOCH_BITS 29
+#define ROOT_VIEW_PAGE_BITS  25
+static_assert(ROOT_VIEW_FLAG_BITS + ROOT_VIEW_PAGES_BITS + ROOT_VIEW_EPOCH_BITS + ROOT_VIEW_PAGE_BITS == 64,
+              "root view cache entry layout");
+static_assert(((u64)(PT_MAX_SEGMENTS + 1) << (PT_SEGMENT_SHIFT - MEM_PAGE_SHIFT)) <=
+                  (1ull << ROOT_VIEW_PAGE_BITS),
+              "root view cache page bits");
+static_assert((ROOT_VIEW_REACH >> MEM_PAGE_SHIFT) + 2 <= (1u << ROOT_VIEW_PAGES_BITS),
+              "root view cache pin_pages bits");
 static volatile u64 g_root_views[1u << ROOT_VIEW_CACHE_BITS];
 static volatile long g_root_view_epoch;
 static volatile long g_root_view_listener_added;
@@ -279,39 +347,85 @@ static u64 root_address(ConsoleCommandList* self, u64 address, u64 reach, GpuAcc
     u64 desk = 0;
     if (list_window_address(self, address, 1, &desk))
         return desk;
+    ConsoleCommandAllocator* alloc = self ? self->allocator : nullptr;
+    if (!alloc) {
+        // Defensive fallback without an allocator: sticky route pin.
+        if (!gpu_translate_reach(address, reach, access, &a, true, true, nullptr)) {
+            LOG_W_ONCE("d3d12", "GPU address 0x%llx is outside GPU-visible memory", address);
+            return 0;
+        }
+        u64 result = a.desktop_address;
+        if (!a.permanent && a.buffer)
+            a.buffer->Release();
+        return result;
+    }
     volatile u64* cached = nullptr;
     u64 base_key = 0;
     u64 need_flags = 0;
     u64 seen = 0;
+    u64 page_va = ALIGN_DOWN(address, MEM_PAGE_SIZE);
+    u64 page_idx = address >> MEM_PAGE_SHIFT;
+    const u64 key_mask = ~((1ull << (ROOT_VIEW_PAGES_BITS + ROOT_VIEW_FLAG_BITS)) - 1);
+    const u64 flag_mask = (1ull << ROOT_VIEW_FLAG_BITS) - 1;
+    const u32 pages_mask = (1u << ROOT_VIEW_PAGES_BITS) - 1;
     // Writes skip the cache: GPU-written pages are tracked by 4 KiB sub-page, and a view at another offset
     // in a cached page writes sub-pages the cached one didn't mark.
-    if (reach > 1 && access != GPU_WRITE) {
+    if (reach > 1 && access != GPU_WRITE && page_idx < (1ull << ROOT_VIEW_PAGE_BITS)) {
         u64 epoch = (u64)g_root_view_epoch & ((1ull << ROOT_VIEW_EPOCH_BITS) - 1);
-        base_key = ((address >> MEM_PAGE_SHIFT) << (ROOT_VIEW_EPOCH_BITS + 2)) | (epoch << 2);
-        need_flags = (reach > ROOT_CBV_REACH ? 2ull : 0ull) | (access == GPU_WRITE ? 1ull : 0ull);
-        u64 hash = (address >> MEM_PAGE_SHIFT) * 0x9E3779B97F4A7C15ull;
+        base_key = (page_idx << (ROOT_VIEW_EPOCH_BITS + ROOT_VIEW_PAGES_BITS + ROOT_VIEW_FLAG_BITS)) |
+                   (epoch << (ROOT_VIEW_PAGES_BITS + ROOT_VIEW_FLAG_BITS));
+        need_flags = (reach > ROOT_CBV_REACH ? 2ull : 0ull) | ((address & (MEM_PAGE_SIZE - 1)) ? 4ull : 0ull);
+        u64 hash = page_idx * 0x9E3779B97F4A7C15ull;
         cached = &g_root_views[hash >> (64 - ROOT_VIEW_CACHE_BITS)];
         seen = *cached;
-        // Resolved for writing serves reading; full reach (4 MiB) serves CBV reach (64 KiB).
-        if ((seen & ~3ull) == base_key && (seen & need_flags) == need_flags)
-            reach = 1;
+        if ((seen & key_mask) == base_key && (seen & need_flags) == need_flags) {
+            u32 pin_pages = (u32)((seen >> ROOT_VIEW_FLAG_BITS) & pages_mask);
+            if (pin_pages) {
+                u64 pin_bytes = (u64)pin_pages << MEM_PAGE_SHIFT;
+                if (console_allocator_has_pt_pin(alloc, page_va, pin_bytes)) {
+                    bool was_pt = false;
+                    if (gpu_translate(address, 1, access, &a, &was_pt, true, false, false, nullptr, false)) {
+                        if (was_pt && self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE)
+                            list_bundle_note_pt_pin(self, page_va, pin_bytes);
+                        u64 result = a.desktop_address;
+                        if (!a.permanent && a.buffer)
+                            a.buffer->Release();
+                        return result;
+                    }
+                } else if (gpu_page_tables_try_pin(page_va, pin_bytes, access, &a)) {
+                    console_allocator_add_pt_pin(alloc, page_va, pin_bytes);
+                    if (self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE)
+                        list_bundle_note_pt_pin(self, page_va, pin_bytes);
+                    return a.desktop_address + (address - page_va);
+                }
+            }
+        }
     }
     // Reach-served window VAs are not segment-registered (the reach may resolve a window this call
     // creates): take the escaped disposition atomically with the exact translation returned.
-    // Route-pin the full reach: this VA is baked into recordings (incl. deferred/bundle captures of
-    // the stored desktop address), so its pages stay sticky-armed like raw consumers.
+    // Page-table reaches acquire an allocator-owned view_refs pin over the exact translated span.
     bool was_pt = false;
-    if (!gpu_translate_reach(address, reach, access, &a, true, true, &was_pt)) {
+    u64 pin_base = 0;
+    u64 pin_bytes = 0;
+    if (!gpu_translate_reach(address, reach, access, &a, true, false, &was_pt, true, &pin_base, &pin_bytes)) {
         LOG_W_ONCE("d3d12", "GPU address 0x%llx is outside GPU-visible memory", address);
         return 0;
     }
-    // Cache only page-table-served reaches: the storing translation route-pinned every page it
-    // translated (the reach contract stops at the first window/prefer-window page, which stays
-    // unpinned as before reclaim), and the bit is sticky (preserved across window service/
-    // demotion, cleared only with the entry on a mapping change, which the cache epoch keys). A
-    // later hit therefore needs no full-span re-scan: reach=1 still re-translates the first page.
-    if (cached && reach > 1 && was_pt)
-        *cached = ((seen & ~3ull) == base_key) ? (base_key | (seen & 3ull) | need_flags) : (base_key | need_flags);
+    if (pin_bytes) {
+        console_allocator_add_pt_pin(alloc, pin_base, pin_bytes);
+        if (self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE)
+            list_bundle_note_pt_pin(self, pin_base, pin_bytes);
+    }
+    if (cached && reach > 1 && was_pt && pin_bytes && pin_base == page_va) {
+        u64 pin_pages = pin_bytes >> MEM_PAGE_SHIFT;
+        if (pin_pages < (1ull << ROOT_VIEW_PAGES_BITS)) {
+            bool same_key = (seen & key_mask) == base_key;
+            u64 prev_flags = same_key ? (seen & flag_mask) : 0;
+            u32 prev_pages = same_key ? (u32)((seen >> ROOT_VIEW_FLAG_BITS) & pages_mask) : 0;
+            if (!same_key || (need_flags & ~prev_flags) != 0 || pin_pages > prev_pages)
+                *cached = base_key | (pin_pages << ROOT_VIEW_FLAG_BITS) | need_flags;
+        }
+    }
     u64 result = a.desktop_address;
     if (!a.permanent && a.buffer)
         a.buffer->Release(); // lease consumed; the escaped baseline keeps the window mapped
@@ -960,6 +1074,7 @@ static void list_destroy(void* object) {
     free(self->segments);
     free(self->tables);
     free(self->built_structures);
+    free(self->bundle_pt_pins);
     list_targets_free(self);
 }
 
@@ -1073,6 +1188,7 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
     self->table_count = 0;
     release_built_leases(self);
     self->built_structure_count = 0;
+    self->bundle_pt_pin_count = 0;
     if (++self->table_seen_gen == 0) {
         memset(self->table_seen, 0, sizeof(self->table_seen));
         self->table_seen_gen = 1;
@@ -1643,6 +1759,14 @@ static void WINAPI list_execute_bundle(ConsoleCommandList* self, ConsoleCommandL
     list_segment_note_ref(self, bundle->segments[0].list);
     for (u32 r = 0; r < bundle->segments[0].ref_count; r++)
         list_segment_note_ref(self, bundle->segments[0].refs[r]);
+    if (self->allocator && bundle->bundle_pt_pin_count) {
+        for (u32 p = 0; p < bundle->bundle_pt_pin_count; p++) {
+            const PtPinSpan& pin = bundle->bundle_pt_pins[p];
+            if (!console_allocator_has_pt_pin(self->allocator, pin.base, pin.bytes) &&
+                gpu_page_tables_view_pin(pin.base, pin.bytes))
+                console_allocator_add_pt_pin(self->allocator, pin.base, pin.bytes);
+        }
+    }
     self->desktop->ExecuteBundle(bundle->segments[0].list);
     // Its descriptor tables are mirrored again when this list is submitted.
     for (u32 t = 0; t < bundle->table_count; t++) {

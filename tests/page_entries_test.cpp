@@ -533,12 +533,101 @@ static void test_view_ref_walk_and_same_span() {
     CHECK(!pt_same_page_span(seg1 + 0x100, PT_SEGMENT_SIZE, seg1 + 0x100, PT_SEGMENT_SIZE));
 }
 
+static void test_pt_pin_cache_and_segment_bounds() {
+    // Containment checks: aligned, unaligned, exact edges, zero size, overflow, and 2 GiB segment boundary.
+    PtPinSpan s0 = {GRANULE - PT_PAGE_SIZE,
+                    2 * PT_PAGE_SIZE}; // segment 0 covering [2 GiB - 64K, 2 GiB + 64K)
+    CHECK(pt_pin_span_contains(s0, GRANULE - PT_PAGE_SIZE, 1));
+    CHECK(pt_pin_span_contains(s0, GRANULE - PT_PAGE_SIZE + 0x1234, 0));
+    CHECK(pt_pin_span_contains(s0, GRANULE - PT_PAGE_SIZE, 2 * PT_PAGE_SIZE));
+    CHECK(!pt_pin_span_contains(s0, GRANULE - PT_PAGE_SIZE, 2 * PT_PAGE_SIZE + 1));
+    CHECK(!pt_pin_span_contains(s0, GRANULE - 2 * PT_PAGE_SIZE, PT_PAGE_SIZE));
+    // Segment-boundary trap: GRANULE itself hashes to segment 1, NOT segment 0!
+    CHECK(!pt_pin_span_contains(s0, GRANULE, PT_PAGE_SIZE));
+    CHECK(!pt_pin_span_contains(s0, GRANULE + 0x100, 64));
+    // Overflow & empty-span guards.
+    PtPinSpan empty = {GRANULE, 0};
+    CHECK(!pt_pin_span_contains(empty, GRANULE, 1));
+    CHECK(!pt_pin_span_contains(s0, ~0ull - 16, 64));
+    CHECK(!pt_pin_span_contains(s0, ~0ull - 16, 16));
+
+    // Same-segment sub-range containment.
+    PtPinSpan wide = {GRANULE + 16 * PT_PAGE_SIZE, 64 * PT_PAGE_SIZE};
+    CHECK(pt_pin_span_contains(wide, GRANULE + 16 * PT_PAGE_SIZE, 64 * PT_PAGE_SIZE));
+    CHECK(pt_pin_span_contains(wide, GRANULE + 20 * PT_PAGE_SIZE + 0x40, 3 * PT_PAGE_SIZE));
+    CHECK(!pt_pin_span_contains(wide, GRANULE + 79 * PT_PAGE_SIZE + 0x100, PT_PAGE_SIZE));
+
+    // 4-way MRU cache: 4 spans colliding into the same bucket are all retained; a 5th evicts the oldest.
+    u32 hash[PT_PIN_HASH_SLOTS] = {};
+    PtPinSpan colliding[5] = {};
+    u32 found = 0;
+    u32 target_bucket = pt_pin_hash_bucket(GRANULE + PT_PAGE_SIZE);
+    for (u64 p = 1; found < 5 && p < 4096; p++) {
+        u64 va = GRANULE + p * PT_PAGE_SIZE;
+        if (pt_pin_hash_bucket(va) == target_bucket) {
+            colliding[found] = {va, PT_PAGE_SIZE};
+            found++;
+        }
+    }
+    CHECK(found == 5);
+    for (u32 i = 0; i < 4; i++)
+        pt_pin_cache_insert(hash, colliding[i].base, i + 1);
+    for (u32 i = 0; i < 4; i++)
+        CHECK(pt_pin_cache_contains(colliding, 4, hash, colliding[i].base + 0x200, 128));
+    // Insert 5th into the same bucket -> oldest (index 0) evicted, indices 1..4 all hit.
+    pt_pin_cache_insert(hash, colliding[4].base, 5);
+    CHECK(!pt_pin_cache_contains(colliding, 5, hash, colliding[0].base, PT_PAGE_SIZE));
+    for (u32 i = 1; i < 5; i++)
+        CHECK(pt_pin_cache_contains(colliding, 5, hash, colliding[i].base, PT_PAGE_SIZE));
+    // Zeroing hash clears all hits.
+    memset(hash, 0, sizeof(hash));
+    for (u32 i = 0; i < 5; i++)
+        CHECK(!pt_pin_cache_contains(colliding, 5, hash, colliding[i].base, PT_PAGE_SIZE));
+
+    // Hierarchical view_refs balance: exact pin + unpin across single, L1, L2, and mixed spans returns to 0.
+    s32* l0 = (s32*)calloc(PT_SEGMENT_PAGES, sizeof(s32));
+    s32* l1 = (s32*)calloc(PT_VIEW_REF_L1_COUNT, sizeof(s32));
+    s32* l2 = (s32*)calloc(PT_VIEW_REF_L2_COUNT, sizeof(s32));
+    CHECK(l0 && l1 && l2);
+    if (l0 && l1 && l2) {
+        auto add_span = [&](u32 first, u32 last, s32 delta) {
+            pt_view_ref_walk(first, last, [&](u32 level, u32 idx) {
+                s32* slot = level == 2 ? &l2[idx] : (level == 1 ? &l1[idx] : &l0[idx]);
+                *slot += delta;
+                CHECK(*slot >= 0);
+            });
+        };
+        auto is_pinned = [&](u32 page) {
+            return l0[page] > 0 || l1[page >> PT_VIEW_REF_L1_SHIFT] > 0 ||
+                   l2[page >> PT_VIEW_REF_L2_SHIFT] > 0;
+        };
+        const u32 spans[][2] = {{5, 5}, {0, 15}, {16, 271}, {13, 300}, {65280, PT_SEGMENT_PAGES - 1}};
+        for (u32 s = 0; s < ARRAY_COUNT(spans); s++)
+            add_span(spans[s][0], spans[s][1], 1);
+        CHECK(is_pinned(5) && is_pinned(0) && is_pinned(15) && is_pinned(256) && is_pinned(300) &&
+              is_pinned(PT_SEGMENT_PAGES - 1));
+        CHECK(!is_pinned(301) && !is_pinned(65279));
+        for (u32 s = 0; s < ARRAY_COUNT(spans); s++)
+            add_span(spans[s][0], spans[s][1], -1);
+        for (u32 p = 0; p < PT_SEGMENT_PAGES; p++)
+            CHECK(l0[p] == 0);
+        for (u32 i = 0; i < PT_VIEW_REF_L1_COUNT; i++)
+            CHECK(l1[i] == 0);
+        for (u32 i = 0; i < PT_VIEW_REF_L2_COUNT; i++)
+            CHECK(l2[i] == 0);
+    }
+    free(l0);
+    free(l1);
+    free(l2);
+}
+
 void test_page_entries() {
     test_copyback_source();
     test_page_diff();
     test_entry_encoding();
     test_route_pin_and_clear_to_zero();
     test_view_ref_walk_and_same_span();
+    test_pt_pin_cache_and_segment_bounds();
     test_counts_across_segments_and_aliases();
     test_moves_and_replacements();
     test_visit_geometry();

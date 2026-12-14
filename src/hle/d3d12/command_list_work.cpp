@@ -21,11 +21,10 @@
 #include "hle/d3d12/target_tiles.h"
 #include "hle/d3d12/texture_sync.h"
 
-static D3D12_GPU_VIRTUAL_ADDRESS translate(u64 address, u64 size, GpuAccess access, GpuAddress* out,
-                                           bool escape_window = false) {
-    // Every caller bakes the returned VA into a recording (copies, fills, counters): sticky-route it.
-    if (!gpu_translate(address, size ? size : 1, access, out, nullptr, escape_window, false, false,
-                       nullptr, true)) {
+static D3D12_GPU_VIRTUAL_ADDRESS translate(ConsoleCommandList* self, u64 address, u64 size, GpuAccess access,
+                                           GpuAddress* out, bool escape_window = false) {
+    // Every caller bakes the returned VA into a recording (copies, fills, counters): allocator owns PT pins.
+    if (!list_translate_gpu(self, address, size ? size : 1, access, out, escape_window, false)) {
         LOG_W_ONCE("d3d12", "GPU address 0x%llx (+%llu) is outside GPU-visible memory", address, size);
         return 0;
     }
@@ -942,8 +941,8 @@ static void WINAPI list_copy_memory_to_memory_x(ConsoleCommandList* self, UINT64
     ClBucketScope prof_scope(self, CL_PROF_OTHER_CMD);
     list_end_indirect_batch(self);
     GpuAddress d, s;
-    bool dok = translate(dst, size, GPU_WRITE, &d) != 0;
-    bool sok = dok && translate(src, size, GPU_READ, &s) != 0;
+    bool dok = translate(self, dst, size, GPU_WRITE, &d) != 0;
+    bool sok = dok && translate(self, src, size, GPU_READ, &s) != 0;
     if (dok && !sok && !d.permanent && d.buffer)
         d.buffer->Release();
     if (sok) {
@@ -1075,7 +1074,7 @@ static void write_values(ConsoleCommandList* self, u64 address, const u32* value
         return;
     }
     // Baked immediate-write VA: escaped disposition atomically with the exact window (see gpu_window.h).
-    if (!translate(address, bytes, GPU_WRITE, &a, true)) {
+    if (!translate(self, address, bytes, GPU_WRITE, &a, true)) {
         LOG_W_ONCE("d3d12", "immediate write of %u values at 0x%llx isn't GPU-visible; dropped", count,
                    address);
         return;
@@ -1126,7 +1125,7 @@ static bool write_timestamp(ConsoleCommandList* self, u64 dst, bool system) {
         return false;
     }
     GpuAddress a, w;
-    if (!translate(dst, 8, GPU_WRITE, &a, true))
+    if (!translate(self, dst, 8, GPU_WRITE, &a, true))
         return false;
     bool w_ok = gpu_window_translate_escaped(dst, 8, true, &w);
     bool both = w_ok && w.desktop_address != a.desktop_address;
@@ -1240,7 +1239,8 @@ static void fill(ConsoleCommandList* self, u64 dst, u64 size, const u32* pattern
         return;
     }
     GpuAddress d;
-    if (!translate(dst, size, GPU_WRITE, &d, true)) // fill VA baked into recorded copies: escaped disposition
+    if (!translate(self, dst, size, GPU_WRITE, &d,
+                   true)) // fill VA baked into recorded copies: escaped disposition
         return;
     D3D12_WRITEBUFFERIMMEDIATE_PARAMETER params[ARRAY_COUNT(values)];
     for (u32 i = 0; i < ARRAY_COUNT(values); i++)

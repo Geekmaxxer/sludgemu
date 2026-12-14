@@ -8,6 +8,7 @@
 #include "gpu/graphics_pipeline.h"
 #include "gpu/gpu_window.h"
 #include "gpu/list_pool.h"
+#include "gpu/page_entries.h"
 #include "gpu/rt_structures.h"
 #include "gpu/tile_pool.h"
 #include "hle/d3d12/allocator_spill.h"
@@ -159,6 +160,11 @@ struct ConsoleCommandAllocator {
     ID3D12CommandAllocator* spills[ALLOCATOR_SPILL_TIERS];
     bool spill_failed; // spill creation hit OOM: record on the primary until the next successful Reset
     u32 segments_recorded;
+    // Page-table spans pinned for recordings on this allocator, released on Reset/Destroy.
+    PtPinSpan* pt_pins;
+    u32 pt_pin_count;
+    u32 pt_pin_capacity;
+    u32 pt_pin_hash[PT_PIN_HASH_SLOTS];
 };
 
 // Returns the allocator's desktop ID3D12CommandAllocator, creating it lazily on first recording use.
@@ -189,6 +195,11 @@ bool console_allocator_upload(ConsoleCommandAllocator* allocator, u32 size, u32 
 // Bytes of upload memory left right after the last console_allocator_upload, in the same buffer: as many
 // further allocations at that size's alignment come out contiguous.
 u32 console_allocator_upload_room(const ConsoleCommandAllocator* allocator);
+
+// Lifetime-scoped page-table pins owned by `allocator` until Reset or Destroy.
+bool console_allocator_has_pt_pin(const ConsoleCommandAllocator* allocator, u64 address, u64 size);
+void console_allocator_add_pt_pin(ConsoleCommandAllocator* allocator, u64 page_base, u64 page_bytes);
+void console_allocator_release_pt_pins(ConsoleCommandAllocator* allocator);
 
 // The command buffer write cursor of a console command list. Inlined title code writes packets only
 // while current < limit_draw / limit_api; we keep them null.
@@ -502,6 +513,11 @@ struct ConsoleCommandList {
     u32 target_layout_capacity;
     ListTailTrimState tail_trim;
     u32 live_tail_lists;
+    // Bundles only: non-owning record of page-table spans pinned on the bundle's allocator so parent
+    // direct lists executing the bundle can acquire their own independent pins.
+    PtPinSpan* bundle_pt_pins;
+    u32 bundle_pt_pin_count;
+    u32 bundle_pt_pin_capacity;
 };
 
 struct ConsoleCommandListDesc {
@@ -613,6 +629,7 @@ struct ConsoleResource {
     bool buf_cache_writable;
     bool buf_cache_page_table;
     bool buf_cache_leased; // buf_cache_res is a private window buffer whose lease the cache owns
+    bool pt_pinned;        // buffer holds one view_refs pin over [gpu_address, desc.Width) until destroy
 };
 
 void console_resource_init();

@@ -939,11 +939,21 @@ ID3D12Resource* console_resource_desktop(ConsoleResource* r, u64* offset, GpuAcc
         bool cache_took = false;
         GpuAddress a;
         bool rw = reads_window || (r->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
-        // Resource ranges are baked into recordings: sticky-route the width at store time. A later
-        // buf_cache hit (map-epoch gated) needs no re-marking: the bit survives remap/demotion.
-        if (!gpu_translate(r->gpu_address, r->desc.Width, access, &a, &page_table, true, rw, false,
-                           nullptr, true))
+        // Buffer resource owns a single lifetime-scoped view_refs pin over [gpu_address, desc.Width)
+        // when served by page tables, released in resource_destroy().
+        bool want_pin = !*(const volatile bool*)&r->pt_pinned;
+        bool pt_pinned_now = false;
+        if (!gpu_translate(r->gpu_address, r->desc.Width, access, &a, &page_table, true, rw, want_pin,
+                           &pt_pinned_now, false))
             return nullptr;
+        if (pt_pinned_now) {
+            AcquireSRWLockExclusive(&r->lock);
+            bool dup = r->pt_pinned;
+            r->pt_pinned = true;
+            ReleaseSRWLockExclusive(&r->lock);
+            if (dup)
+                gpu_page_tables_view_unpin(r->gpu_address, r->desc.Width);
+        }
         if (map_before == (u32) * (const volatile long*)&g_buf_map_epoch &&
             (page_table || (win_before == gpu_window_generation() &&
                             demote_before == gpu_page_tables_demote_generation()))) {
@@ -1013,6 +1023,8 @@ static void resource_destroy(void* object) {
     gpu_retire(r->stencil_twin);
     if (r->buf_cache_leased && r->buf_cache_res)
         gpu_retire(r->buf_cache_res); // the cache's lease on a private window buffer
+    if (r->pt_pinned)
+        gpu_page_tables_view_unpin(r->gpu_address, r->desc.Width);
     gpu_retire(r->twin_through);
     gpu_slots_free(r->slots); // handed out again once the GPU is done with the texture
     if (r->owned_memory)

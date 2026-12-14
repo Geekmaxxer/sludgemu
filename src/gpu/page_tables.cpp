@@ -924,6 +924,23 @@ bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, boo
                      out_pt_pinned, route_pin);
 }
 
+bool gpu_page_tables_view_pin(u64 address, u64 size) {
+    if (!g_pt.live)
+        return false;
+    size = size ? size : 1;
+    u64 index = address >> PT_SEGMENT_SHIFT;
+    u64 segment_base = index << PT_SEGMENT_SHIFT;
+    if (index >= PT_MAX_SEGMENTS || address + size < address ||
+        address + size > segment_base + PT_SEGMENT_SIZE)
+        return false;
+    if (!*(ID3D12Resource* const volatile*)&g_pt.segments[index].buffer)
+        return false;
+    u32 first = (u32)((address - segment_base) >> MEM_PAGE_SHIFT);
+    u32 last = (u32)((address + size - 1 - segment_base) >> MEM_PAGE_SHIFT);
+    view_refs_add(g_pt.view_refs[index], (u32)index, first, last, 1);
+    return true;
+}
+
 void gpu_page_tables_view_unpin(u64 address, u64 size) {
     if (!g_pt.live)
         return;
@@ -940,7 +957,7 @@ void gpu_page_tables_view_unpin(u64 address, u64 size) {
     view_refs_add(g_pt.view_refs[index], (u32)index, first, last, -1);
 }
 
-bool gpu_page_tables_try_pin(u64 address, u64 size, GpuAccess access) {
+bool gpu_page_tables_try_pin(u64 address, u64 size, GpuAccess access, GpuAddress* out) {
     if (!g_pt.live)
         return false;
     size = size ? size : 1;
@@ -949,7 +966,9 @@ bool gpu_page_tables_try_pin(u64 address, u64 size, GpuAccess access) {
     if (index >= PT_MAX_SEGMENTS || address + size < address ||
         address + size > segment_base + PT_SEGMENT_SIZE)
         return false;
-    if (!*(ID3D12Resource* const volatile*)&g_pt.segments[index].buffer)
+    Segment& s = g_pt.segments[index];
+    ID3D12Resource* seg_buf = *(ID3D12Resource* const volatile*)&s.buffer;
+    if (!seg_buf)
         return false;
     SegmentViewRefs* vr = g_pt.view_refs[index];
     u32 first = (u32)((address - segment_base) >> MEM_PAGE_SHIFT);
@@ -961,6 +980,14 @@ bool gpu_page_tables_try_pin(u64 address, u64 size, GpuAccess access) {
             view_refs_add(vr, (u32)index, first, last, -1);
             return false;
         }
+    }
+    if (out) {
+        u64 offset = address - segment_base;
+        out->buffer = seg_buf;
+        out->offset = offset;
+        out->desktop_address = s.desktop_address + offset;
+        out->available = PT_SEGMENT_SIZE - offset;
+        out->permanent = true;
     }
     return true;
 }
@@ -1196,19 +1223,33 @@ static bool translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, 
 }
 
 bool gpu_translate_reach(u64 address, u64 reach, GpuAccess access, GpuAddress* out, bool escape_window,
-                         bool route_pin, bool* out_page_table) {
+                         bool route_pin, bool* out_page_table, bool pin_view, u64* out_pin_base,
+                         u64* out_pin_bytes) {
     if (out_page_table)
         *out_page_table = false;
+    if (out_pin_base)
+        *out_pin_base = 0;
+    if (out_pin_bytes)
+        *out_pin_bytes = 0;
+    u64 first_page_va = ALIGN_DOWN(address, MEM_PAGE_SIZE);
     bool initial_pt = false;
-    if (!gpu_translate(address, 1, access, out, &initial_pt, escape_window, false, false, nullptr,
-                       route_pin))
+    bool initial_pinned = false;
+    if (!gpu_translate(address, 1, access, out, &initial_pt, escape_window, false, pin_view && reach <= 1,
+                       &initial_pinned, route_pin))
         return false;
     if (out_page_table)
         *out_page_table = initial_pt;
     GpuAddress initial = *out; // possible escaped lease, released if a wider translate replaces it
     u64 index = address >> PT_SEGMENT_SHIFT;
-    if (reach <= 1 || out->buffer != g_pt.segments[index].buffer)
+    if (reach <= 1 || out->buffer != g_pt.segments[index].buffer) {
+        if (initial_pinned) {
+            if (out_pin_base)
+                *out_pin_base = first_page_va;
+            if (out_pin_bytes)
+                *out_pin_bytes = MEM_PAGE_SIZE;
+        }
         return true; // a window reaches the rest of its block
+    }
     u64 segment_base = index << PT_SEGMENT_SHIFT;
     u64 segment_end = segment_base + PT_SEGMENT_SIZE;
     u64 want_end = address + reach;
@@ -1221,18 +1262,62 @@ bool gpu_translate_reach(u64 address, u64 reach, GpuAccess access, GpuAddress* o
     // ready for `access`, no page needs resolving and `out` already covers the segment tail without
     // acquiring g_mem.range_lock (mem_query_range / prefers_window) or g_pt.lock.
     bool all_ready = access == GPU_READ || page_ready_fast(entries[first], access);
+    u32 ready_last = first;
     for (u32 p = first + 1; all_ready && p <= last; p++) {
         u32 entry = entries[p];
         if ((entry & PT_ENTRY_VALUE) == PT_ENTRY_WINDOW)
             break;
         if (!page_ready_fast(entry, access) || (route_pin && !pt_entry_route_satisfied(entry)))
             all_ready = false;
+        else
+            ready_last = p;
     }
-    if (all_ready)
-        return true;
+    if (all_ready) {
+        if (!pin_view)
+            return true;
+        SegmentViewRefs* vr = g_pt.view_refs[index];
+        view_refs_add(vr, (u32)index, first, ready_last, 1);
+        // Dekker barrier against stale_page clearing an unreferenced PT_ENTRY_EMPTY to 0:
+        // verify every page in [first, ready_last] after the atomic increment, rolling back on change.
+        bool fast_ok = true;
+        for (u32 p = first; p <= ready_last; p++) {
+            u32 entry = entries[p];
+            if (!page_ready_fast(entry, access) || (route_pin && !pt_entry_route_satisfied(entry))) {
+                fast_ok = false;
+                break;
+            }
+        }
+        if (fast_ok) {
+            if (out_pin_base)
+                *out_pin_base = first_page_va;
+            if (out_pin_bytes)
+                *out_pin_bytes = (u64)(ready_last - first + 1) << MEM_PAGE_SHIFT;
+            return true;
+        }
+        view_refs_add(vr, (u32)index, first, ready_last, -1);
+    }
     MemRange range;
-    if (!mem_query_range((const void*)address, &range))
+    if (!mem_query_range((const void*)address, &range)) {
+        if (!pin_view)
+            return true;
+        if (!gpu_translate(address, 1, access, out, &initial_pt, escape_window, false, true, &initial_pinned,
+                           route_pin)) {
+            if (escape_window && !initial.permanent && initial.buffer)
+                initial.buffer->Release();
+            return false;
+        }
+        if (escape_window && !initial.permanent && initial.buffer != out->buffer && initial.buffer)
+            initial.buffer->Release();
+        if (out_page_table)
+            *out_page_table = initial_pt;
+        if (initial_pinned) {
+            if (out_pin_base)
+                *out_pin_base = first_page_va;
+            if (out_pin_bytes)
+                *out_pin_bytes = MEM_PAGE_SIZE;
+        }
         return true;
+    }
     u64 end = want_end;
     u64 range_end = (u64)range.base + range.size;
     end = end < range_end ? end : range_end;
@@ -1242,7 +1327,7 @@ bool gpu_translate_reach(u64 address, u64 reach, GpuAccess access, GpuAddress* o
     // CPU access after a GPU write copying the page back.
     // `out->buffer == g_pt.segments[index].buffer` above guarantees segment `index` exists and its entry
     // array was published before `s.buffer` (never freed). `prefers_window` touches no `g_pt` state.
-    for (u64 va = ALIGN_DOWN(address, MEM_PAGE_SIZE) + MEM_PAGE_SIZE; va < end; va += MEM_PAGE_SIZE) {
+    for (u64 va = first_page_va + MEM_PAGE_SIZE; va < end; va += MEM_PAGE_SIZE) {
         u32 page = (u32)((va - (index << PT_SEGMENT_SHIFT)) >> MEM_PAGE_SHIFT);
         u32 entry = entries[page];
         u32 val = entry & PT_ENTRY_VALUE;
@@ -1267,15 +1352,18 @@ bool gpu_translate_reach(u64 address, u64 reach, GpuAccess access, GpuAddress* o
     }
     GpuAddress wide;
     bool wide_pt = false;
-    bool wide_ok = end > address + 1 &&
-                   (end > ALIGN_DOWN(address, MEM_PAGE_SIZE) + MEM_PAGE_SIZE || access == GPU_WRITE) &&
-                   gpu_translate(address, end - address, access, &wide, &wide_pt, escape_window, false,
-                                 false, nullptr, route_pin);
-    if (!wide_ok && access == GPU_WRITE) {
-        // At least the rest of the view's first page.
-        u64 first_end = ALIGN_DOWN(address, MEM_PAGE_SIZE) + MEM_PAGE_SIZE;
-        wide_ok = gpu_translate(address, first_end - address, access, &wide, &wide_pt, escape_window,
-                                false, false, nullptr, route_pin);
+    bool wide_pinned = false;
+    u64 wide_bytes = end > address ? (end - address) : 1;
+    bool try_wide =
+        (end > address + 1 && (end > first_page_va + MEM_PAGE_SIZE || access == GPU_WRITE)) || pin_view;
+    bool wide_ok = try_wide && gpu_translate(address, wide_bytes, access, &wide, &wide_pt, escape_window,
+                                             false, pin_view, &wide_pinned, route_pin);
+    if (!wide_ok && (access == GPU_WRITE || pin_view)) {
+        // At least the rest of the view's first page (or byte 0 for a read pin).
+        u64 first_end = first_page_va + MEM_PAGE_SIZE;
+        wide_bytes = access == GPU_WRITE ? (first_end - address) : 1;
+        wide_ok = gpu_translate(address, wide_bytes, access, &wide, &wide_pt, escape_window, false, pin_view,
+                                &wide_pinned, route_pin);
     }
     if (wide_ok) {
         if (escape_window && !initial.permanent && initial.buffer != wide.buffer && initial.buffer)
@@ -1283,6 +1371,19 @@ bool gpu_translate_reach(u64 address, u64 reach, GpuAccess access, GpuAddress* o
         *out = wide;
         if (out_page_table)
             *out_page_table = wide_pt;
+        if (wide_pinned) {
+            u64 pin_end = ALIGN_UP(address + wide_bytes, MEM_PAGE_SIZE);
+            if (out_pin_base)
+                *out_pin_base = first_page_va;
+            if (out_pin_bytes)
+                *out_pin_bytes = pin_end - first_page_va;
+        }
+        return true;
+    }
+    if (pin_view) {
+        if (escape_window && !initial.permanent && initial.buffer)
+            initial.buffer->Release();
+        return false;
     }
     return true;
 }

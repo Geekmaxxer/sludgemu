@@ -9,6 +9,7 @@
 #include "gpu/page_tables.h"
 #include "gpu/gpu_window.h"
 #include "gpu/texture_untile.h"
+#include "hle/d3d12/command_list.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/target_tiles.h"
 
@@ -227,40 +228,41 @@ static void texture_barrier(ID3D12GraphicsCommandList7* list, ID3D12Resource* te
     list->Barrier(1, &g);
 }
 
-bool target_readback_record(ID3D12GraphicsCommandList7* list, const ConsoleResource* r, ID3D12Resource* texture,
+bool target_readback_record(ConsoleCommandList* list, const ConsoleResource* r, ID3D12Resource* texture,
                             D3D12_BARRIER_LAYOUT layout) {
     const TargetReadback* rb = r->readback;
-    if (!rb || !texture || layout == D3D12_BARRIER_LAYOUT_UNDEFINED ||
+    if (!rb || !list || !list->desktop || !texture || layout == D3D12_BARRIER_LAYOUT_UNDEFINED ||
         layout == D3D12_BARRIER_LAYOUT_RENDER_TARGET || layout == D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE)
         return false;
     GpuAddress to;
-    // Retile destination VA baked into the recording list (replayable like any segment): escaped
-    // disposition atomically with the window, and sticky-route-pin the extent for page-table service.
-    if (!gpu_translate(r->gpu_address, rb->extent_end, GPU_WRITE, &to, nullptr, true, false, false,
-                       nullptr, true)) {
+    // Retile destination VA baked into the recording list: allocator owns any page-table pin,
+    // windows keep escaped disposition.
+    if (!list_translate_gpu(list, r->gpu_address, rb->extent_end, GPU_WRITE, &to, true, false)) {
         LOG_W_ONCE("d3d12", "a texture write-back's title memory (0x%llx+0x%llx) isn't GPU memory",
                    (unsigned long long)r->gpu_address, (unsigned long long)rb->extent_end);
         return false;
     }
+    ID3D12GraphicsCommandList7* desktop = list->desktop;
     D3D12_GPU_DESCRIPTOR_HANDLE view = g_rb.heap->GetGPUDescriptorHandleForHeapStart();
     view.ptr += (u64)rb->slot * g_rb.descriptor_size;
     // Into a layout shaders read (unless the texture is in one), the pass, and back: after the title's
     // barrier, so whatever wrote the texture is done, and before whatever the title records next.
     D3D12_BARRIER_LAYOUT read_layout = shader_readable(layout) ? layout : D3D12_BARRIER_LAYOUT_SHADER_RESOURCE;
-    texture_barrier(list, texture, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON, layout,
+    texture_barrier(desktop, texture, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON, layout,
                     D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, read_layout);
     ID3D12DescriptorHeap* heaps[1] = {g_rb.heap};
-    list->SetDescriptorHeaps(1, heaps);
-    if (!gpu_retile(list, view, rb->format, rb->a, to.desktop_address))
+    desktop->SetDescriptorHeaps(1, heaps);
+    if (!gpu_retile(desktop, view, rb->format, rb->a, to.desktop_address))
         LOG_W_ONCE("d3d12", "a texture write-back couldn't be recorded (the retiling pipeline is missing)");
-    texture_barrier(list, texture, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-                    read_layout, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON, layout);
+    texture_barrier(desktop, texture, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE, read_layout, D3D12_BARRIER_SYNC_ALL,
+                    D3D12_BARRIER_ACCESS_COMMON, layout);
     // Title work after it that reads the memory (or writes it) comes after the pass's stores.
     D3D12_GLOBAL_BARRIER g = {D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL,
                               D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_COMMON};
     D3D12_BARRIER_GROUP group = {D3D12_BARRIER_TYPE_GLOBAL, 1};
     group.pGlobalBarriers = &g;
-    list->Barrier(1, &group);
+    desktop->Barrier(1, &group);
     if (!to.permanent && to.buffer)
         to.buffer->Release(); // lease consumed; the escaped baseline keeps the window mapped
     return true; // (the heaps were set either way)

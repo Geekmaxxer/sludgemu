@@ -493,7 +493,7 @@ static void record_snapshot(ConsoleCommandList* self, const DumpCandidate& d) {
     source.read_count = self->dump_read_count;
     source.reads_more = self->dump_reads_more;
     bool recorded = frame_dump_armed() && frame_dump_snapshot(self->desktop, d.texture, d.layout, source);
-    recorded |= target_readback_record(self->desktop, d.r, d.texture, d.layout);
+    recorded |= target_readback_record(self, d.r, d.texture, d.layout);
     if (recorded)
         list_restore_state(self);
 }

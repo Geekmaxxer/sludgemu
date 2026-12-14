@@ -31,10 +31,11 @@
 // that views writing the page are served as it is (the title made it GPU read-only: they read it).
 // PARTIAL_WRITE marks a writable tile whose GPU write views cover only a subset of its 4 KiB host sub-pages,
 // so subsequent GPU writes check whether they widen the unit's write sub-page mask.
-// ROUTE_PIN marks pages a non-descriptor consumer baked a desktop address for (raw 64-bit GPU pointers
-// via gpu_page_tables_route, root/copy/vertex/indirect/resource translations): they have no explicit
-// view lifetime and stay armed (EMPTY/STALE) across unmap/remap cycles, as before reclaim existed.
-// Pages only descriptor views (pin_view) ever reached carry no ROUTE_PIN and clear to 0 once unpinned.
+// ROUTE_PIN marks pages an unbounded non-owned consumer baked a desktop address for (raw 64-bit GPU
+// pointers via gpu_page_tables_route, or allocator-less fallbacks): they have no explicit lifetime and
+// stay armed (EMPTY/STALE) across unmap/remap cycles. Pages reached only by descriptor views, command
+// allocator recordings, or buffer resources carry lifetime-scoped view_refs pins and clear to 0 once
+// unpinned.
 #define PT_ENTRY_PREFER_WINDOW 0x1FFFFFFCu
 #define PT_ENTRY_WINDOW        0x1FFFFFFDu
 #define PT_ENTRY_EMPTY         0x1FFFFFFEu
@@ -182,4 +183,55 @@ inline bool pt_same_page_span(u64 base_a, u64 bytes_a, u64 base_b, u64 bytes_b) 
     u32 first_b = (u32)((base_b - seg_base) >> PT_PAGE_SHIFT);
     u32 last_b = (u32)((base_b + bytes_b - 1 - seg_base) >> PT_PAGE_SHIFT);
     return first_a == first_b && last_a == last_b;
+}
+
+// A single-segment page-aligned title span pinned via view_refs (exact unpin span match required for the
+// hierarchical l0/l1/l2 refcount tree: never merge or split stored spans).
+struct PtPinSpan {
+    u64 base;  // page-aligned title VA
+    u64 bytes; // page-aligned non-zero byte span inside segment (base >> PT_SEGMENT_SHIFT)
+};
+
+#define PT_PIN_HASH_BUCKETS 32u
+#define PT_PIN_HASH_WAYS    4u
+#define PT_PIN_HASH_SLOTS   (PT_PIN_HASH_BUCKETS * PT_PIN_HASH_WAYS)
+
+// Whether `outer` covers every 64 KiB page of [address, address + size) in the same page-table segment.
+inline bool pt_pin_span_contains(const PtPinSpan& outer, u64 address, u64 size) {
+    u64 need = size ? size : 1;
+    if (!outer.bytes || address + need < address)
+        return false;
+    u64 page_base = address & ~(PT_PAGE_SIZE - 1);
+    u64 end_raw = address + need;
+    if (end_raw > ~0ull - (PT_PAGE_SIZE - 1))
+        return false;
+    u64 page_end = (end_raw + PT_PAGE_SIZE - 1) & ~(PT_PAGE_SIZE - 1);
+    if ((outer.base >> PT_SEGMENT_SHIFT) != (page_base >> PT_SEGMENT_SHIFT))
+        return false;
+    return outer.base <= page_base && page_end <= outer.base + outer.bytes;
+}
+
+inline u32 pt_pin_hash_bucket(u64 page_base) {
+    return (u32)(((page_base >> PT_PAGE_SHIFT) * 0x9E3779B97F4A7C15ull) >> 59) & (PT_PIN_HASH_BUCKETS - 1);
+}
+
+inline bool pt_pin_cache_contains(const PtPinSpan* spans, u32 count, const u32 hash[PT_PIN_HASH_SLOTS],
+                                  u64 address, u64 size) {
+    if (!count)
+        return false;
+    u64 page_base = address & ~(PT_PAGE_SIZE - 1);
+    u32 base_slot = pt_pin_hash_bucket(page_base) * PT_PIN_HASH_WAYS;
+    for (u32 w = 0; w < PT_PIN_HASH_WAYS; w++) {
+        u32 idx = hash[base_slot + w];
+        if (idx && idx <= count && pt_pin_span_contains(spans[idx - 1], address, size))
+            return true;
+    }
+    return false;
+}
+
+inline void pt_pin_cache_insert(u32 hash[PT_PIN_HASH_SLOTS], u64 page_base, u32 one_based_idx) {
+    u32 base_slot = pt_pin_hash_bucket(page_base) * PT_PIN_HASH_WAYS;
+    for (u32 w = PT_PIN_HASH_WAYS - 1; w > 0; w--)
+        hash[base_slot + w] = hash[base_slot + w - 1];
+    hash[base_slot] = one_based_idx;
 }

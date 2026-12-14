@@ -5,6 +5,7 @@
 
 #include "common/log.h"
 #include "gpu/gpu.h"
+#include "gpu/page_tables.h"
 #include "gpu/upload_attempt.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/d3d12_tables.h"
@@ -241,6 +242,10 @@ static void allocator_destroy(void* object) {
     free(self->upload);
     console_allocator_release_relocations(self);
     free(self->relocation_runs);
+    console_allocator_release_pt_pins(self);
+    free(self->pt_pins);
+    self->pt_pins = nullptr;
+    self->pt_pin_capacity = 0;
     for (u32 t = 0; t < ALLOCATOR_SPILL_TIERS; t++) {
         if (self->spills[t]) {
             InterlockedDecrement(&g_allocator_desktop_live);
@@ -568,6 +573,42 @@ u32 console_allocator_upload_room(const ConsoleCommandAllocator* self) {
     return self->upload[self->upload_current].size - self->upload_used;
 }
 
+bool console_allocator_has_pt_pin(const ConsoleCommandAllocator* allocator, u64 address, u64 size) {
+    if (!allocator || !allocator->pt_pin_count)
+        return false;
+    return pt_pin_cache_contains(allocator->pt_pins, allocator->pt_pin_count, allocator->pt_pin_hash, address,
+                                 size);
+}
+
+void console_allocator_add_pt_pin(ConsoleCommandAllocator* allocator, u64 page_base, u64 page_bytes) {
+    if (!allocator || !page_bytes)
+        return;
+    if (pt_pin_cache_contains(allocator->pt_pins, allocator->pt_pin_count, allocator->pt_pin_hash, page_base,
+                              page_bytes)) {
+        gpu_page_tables_view_unpin(page_base, page_bytes);
+        return;
+    }
+    if (allocator->pt_pin_count == allocator->pt_pin_capacity) {
+        u32 capacity = allocator->pt_pin_capacity ? allocator->pt_pin_capacity * 2 : 32;
+        PtPinSpan* grown = (PtPinSpan*)realloc(allocator->pt_pins, capacity * sizeof(PtPinSpan));
+        if (!grown)
+            FATAL("out of memory tracking allocator page-table pins");
+        allocator->pt_pins = grown;
+        allocator->pt_pin_capacity = capacity;
+    }
+    allocator->pt_pins[allocator->pt_pin_count++] = {page_base, page_bytes};
+    pt_pin_cache_insert(allocator->pt_pin_hash, page_base, allocator->pt_pin_count);
+}
+
+void console_allocator_release_pt_pins(ConsoleCommandAllocator* allocator) {
+    if (!allocator || !allocator->pt_pin_count)
+        return;
+    for (u32 i = 0; i < allocator->pt_pin_count; i++)
+        gpu_page_tables_view_unpin(allocator->pt_pins[i].base, allocator->pt_pins[i].bytes);
+    allocator->pt_pin_count = 0;
+    memset(allocator->pt_pin_hash, 0, sizeof(allocator->pt_pin_hash));
+}
+
 // --- entries -----------------------------------------------------------------------------------------
 
 static HRESULT WINAPI allocator_reset(ConsoleCommandAllocator* self) {
@@ -636,6 +677,7 @@ static HRESULT WINAPI allocator_reset(ConsoleCommandAllocator* self) {
     self->upload_current = 0;
     self->upload_used = 0;
     console_allocator_release_relocations(self); // the GPU is done with the tables placed there too
+    console_allocator_release_pt_pins(self);
     self->segments_recorded = 0;
     self->spill_failed = false;
     bool parked = false;

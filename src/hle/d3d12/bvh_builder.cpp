@@ -95,11 +95,11 @@ static u32 vertex_bytes(DXGI_FORMAT format) {
 
 // Title memory a build reads, as the desktop address of `bytes` at `address`; false (logged once) if it
 // isn't GPU-visible.
-static bool input_address(u64* address, u64 bytes) {
+static bool input_address(ConsoleCommandList* list, u64* address, u64 bytes) {
     if (!*address || !bytes)
         return true;
     u64 desktop;
-    if (!console_translate_gpu_address(*address, bytes, GPU_READ, &desktop, true)) {
+    if (!list_translate_gpu_address(list, *address, bytes, GPU_READ, &desktop)) {
         LOG_W_ONCE("d3d12",
                    "acceleration structure build input at 0x%llx (%llu bytes) is not GPU-visible; the "
                    "structure is not built",
@@ -123,6 +123,7 @@ console_geometry(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS& inp
 // vertex buffers' covering their header. `out`'s geometries are malloc'd (free them). False if an address
 // can't be translated or without memory.
 static bool desktop_inputs(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS* inputs, bool translate,
+                           ConsoleCommandList* list,
                            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS* out,
                            D3D12_RAYTRACING_GEOMETRY_DESC** geometries) {
     *out = *inputs;
@@ -155,8 +156,8 @@ static bool desktop_inputs(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_I
                                      : (u64)t.IndexCount * (t.IndexFormat == DXGI_FORMAT_R16_UINT ? 2 : 4);
             if (vertices && t.VertexBuffer.StartAddress)
                 t.VertexBuffer.StartAddress -= header;
-            ok = input_address(&t.VertexBuffer.StartAddress, vertices) &&
-                 input_address(&t.IndexBuffer, indices) && input_address(&t.Transform3x4, 48);
+            ok = input_address(list, &t.VertexBuffer.StartAddress, vertices) &&
+                 input_address(list, &t.IndexBuffer, indices) && input_address(list, &t.Transform3x4, 48);
             if (vertices && t.VertexBuffer.StartAddress)
                 t.VertexBuffer.StartAddress += header;
         } else if (translate) {
@@ -164,7 +165,7 @@ static bool desktop_inputs(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_I
             u64 bytes = a.AABBCount
                             ? (u64)(a.AABBCount - 1) * a.AABBs.StrideInBytes + sizeof(D3D12_RAYTRACING_AABB)
                             : 0;
-            ok = input_address(&a.AABBs.StartAddress, bytes);
+            ok = input_address(list, &a.AABBs.StartAddress, bytes);
         }
     }
     if (!ok) {
@@ -222,7 +223,7 @@ static void prebuild_info(const BvhBuilder* self,
     }
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS d;
     D3D12_RAYTRACING_GEOMETRY_DESC* geometries;
-    if (!desktop_inputs(inputs, false, &d, &geometries)) {
+    if (!desktop_inputs(inputs, false, nullptr, &d, &geometries)) {
         *info = {};
         return;
     }
@@ -252,7 +253,7 @@ static void bvh_get_prebuild_info(BvhBuilder* self,
 static void write_u64(ConsoleCommandList* list, u64 address, u64 value) {
     list_end_indirect_batch(list); // a write like the list's own (see list_execute_indirect)
     u64 desktop, coherent = 0;
-    if (!console_translate_gpu_address(address, sizeof(u64), GPU_WRITE, &desktop, true)) {
+    if (!list_translate_gpu_address(list, address, sizeof(u64), GPU_WRITE, &desktop)) {
         LOG_W_ONCE("d3d12", "acceleration structure postbuild info at 0x%llx is not GPU-visible; dropped",
                    address);
         return;
@@ -403,7 +404,7 @@ static bool prepare_build(BvhBuilder* self, ConsoleCommandList* list,
     }
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC& d = out->desc;
     memset(&d, 0, sizeof(d));
-    if (!desktop_inputs(&in, true, &d.Inputs, &out->geometries))
+    if (!desktop_inputs(&in, true, list, &d.Inputs, &out->geometries))
         return false;
     // Index buffers go through the index pass: what the build reads stays inside the vertex buffers.
     for (u32 g = 0; !top && g < d.Inputs.NumDescs; g++) {
@@ -521,8 +522,8 @@ static bool prepare_build(BvhBuilder* self, ConsoleCommandList* list,
                    (unsigned long long)b.DestAccelerationStructureData,
                    (unsigned long long)told.ResultDataMaxSizeInBytes, (unsigned long long)nodes_bytes);
     } else if (top && nodes_bytes &&
-               !console_translate_gpu_address(b.DestAccelerationStructureData, nodes_bytes, GPU_WRITE,
-                                              &nodes, true)) {
+               !list_translate_gpu_address(list, b.DestAccelerationStructureData, nodes_bytes, GPU_WRITE,
+                                           &nodes)) {
         LOG_W_ONCE("d3d12",
                    "acceleration structure 0x%llx is not GPU-writable title memory; title code finds no "
                    "hit data in it",
@@ -578,7 +579,7 @@ static bool prepare_build(BvhBuilder* self, ConsoleCommandList* list,
     if (top && in.NumDescs) {
         u64 bytes = (u64)in.NumDescs * INSTANCE_DESC_BYTES;
         u64 src = in.InstanceDescs, copy, instance_nodes = nodes;
-        if (!input_address(&src, bytes) ||
+        if (!input_address(list, &src, bytes) ||
             !scratch(list, bytes, D3D12_RAYTRACING_INSTANCE_DESCS_BYTE_ALIGNMENT, &copy) ||
             (!instance_nodes && !scratch(list, nodes_bytes, 16, &instance_nodes)) ||
             !rt_instances_record(list->desktop, src, copy, instance_nodes, in.NumDescs)) {
@@ -753,8 +754,8 @@ static void bvh_copy(BvhBuilder* self, ConsoleCommandList* list, u64 dest, u64 s
     u64 nodes_bytes = source_nodes.bytes < nodes.bytes ? source_nodes.bytes : nodes.bytes;
     if (top) {
         nodes_bytes = title_bytes;
-        if (!console_translate_gpu_address(source, title_bytes, GPU_READ, &nodes_from, true) ||
-            !console_translate_gpu_address(dest, title_bytes, GPU_WRITE, &nodes_to, true))
+        if (!list_translate_gpu_address(list, source, title_bytes, GPU_READ, &nodes_from) ||
+            !list_translate_gpu_address(list, dest, title_bytes, GPU_WRITE, &nodes_to))
             nodes_bytes = 0;
     }
     if (nodes_bytes && rt_nodes_copy_record(list->desktop, nodes_from, nodes_to, nodes_bytes))

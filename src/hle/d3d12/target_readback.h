@@ -5,6 +5,7 @@
 
 #include "common/types.h"
 
+struct ConsoleCommandList;
 struct ConsoleResource;
 
 // CPU reads of textures the GPU writes.
@@ -31,5 +32,5 @@ void target_readback_forget(ConsoleResource* r);
 // Records the write-back of `r` into `list` if it is registered, its desktop texture `texture` being in
 // `layout` (after the title's barrier, which stays its layout). True if recorded: the list's root
 // signature, pipeline and descriptor heaps were changed, and the caller sets its own again.
-bool target_readback_record(ID3D12GraphicsCommandList7* list, const ConsoleResource* r, ID3D12Resource* texture,
+bool target_readback_record(ConsoleCommandList* list, const ConsoleResource* r, ID3D12Resource* texture,
                             D3D12_BARRIER_LAYOUT layout);

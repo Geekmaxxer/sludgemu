@@ -240,13 +240,12 @@ static void WINAPI list_so_set_targets(ConsoleCommandList* self, UINT start, UIN
         if (!views || !views[i].BufferLocation)
             continue;
         GpuAddress buffer, filled;
-        // SO target VAs bake into recorded state: escaped disposition atomically with each window.
-        bool buffer_ok = gpu_translate(views[i].BufferLocation,
-                                       views[i].SizeInBytes ? views[i].SizeInBytes : 1, GPU_WRITE, &buffer,
-                                       nullptr, true, false, false, nullptr, true);
-        bool filled_ok = buffer_ok && gpu_translate(views[i].BufferFilledSizeLocation, sizeof(u64),
-                                                    GPU_WRITE, &filled, nullptr, true, false, false,
-                                                    nullptr, true);
+        // SO target VAs bake into recorded state: allocator owns PT pins, windows keep escaped disposition.
+        bool buffer_ok =
+            list_translate_gpu(self, views[i].BufferLocation, views[i].SizeInBytes ? views[i].SizeInBytes : 1,
+                               GPU_WRITE, &buffer, true, false);
+        bool filled_ok = buffer_ok && list_translate_gpu(self, views[i].BufferFilledSizeLocation, sizeof(u64),
+                                                         GPU_WRITE, &filled, true, false);
         if (!filled_ok) {
             if (buffer_ok && !buffer.permanent && buffer.buffer)
                 buffer.buffer->Release();
