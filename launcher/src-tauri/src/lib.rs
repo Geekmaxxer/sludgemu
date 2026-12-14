@@ -1,0 +1,252 @@
+mod artwork;
+mod config;
+mod diag;
+mod launch;
+mod paths;
+mod title;
+
+use config::{find_title, generate_id, validate_id, validate_profile, Profile};
+use serde::Serialize;
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+/// All filesystem and config work runs in spawn_blocking: sync Tauri
+/// commands execute on the main thread, and parsing the whole config or
+/// scanning a package directory must never block the UI.
+#[tauri::command]
+async fn get_state(app: tauri::AppHandle) -> Result<config::LauncherState, String> {
+    tauri::async_runtime::spawn_blocking(move || config::load_state(&app))
+        .await
+        .map_err(|e| format!("Load failed: {}", e))?
+}
+
+fn add_title_with_path(
+    app: &tauri::AppHandle,
+    input: &std::path::Path,
+) -> Result<Option<config::TitleEntry>, String> {
+    let resolved = title::resolve_for_add(input)?;
+    let stored_for_entry = if resolved.kind == "package" {
+        resolved.dir.clone()
+    } else {
+        resolved.exe_path.clone()
+    };
+    let stored_label = stored_for_entry.display().to_string();
+    let entry = config::with_config(app, true, |cfg| {
+        if let Some(existing) = cfg.titles.iter().find(|t| t.path_label == stored_label) {
+            return Ok(Some(existing.clone()));
+        }
+        let existing_ids: BTreeSet<String> = cfg.titles.iter().map(|t| t.id.clone()).collect();
+        let id = generate_id(&stored_for_entry, &existing_ids);
+        let entry = config::TitleEntry {
+            id: id.clone(),
+            path_label: stored_label.clone(),
+            kind: resolved.kind.clone(),
+            display_name: resolved.meta.display_name.clone(),
+            title_id: resolved.meta.title_id.clone(),
+            store_id: resolved.meta.store_id.clone(),
+            publisher: resolved.meta.publisher.clone(),
+            description: resolved.meta.description.clone(),
+            version: resolved.meta.version.clone(),
+            exe_name: resolved.exe_name.clone(),
+            added_at: config::now_unix(),
+        };
+        cfg.profiles.insert(id, cfg.defaults.clone());
+        cfg.titles.push(entry.clone());
+        Ok(Some(entry))
+    })?;
+    Ok(entry)
+}
+
+#[tauri::command]
+async fn add_title_from_picker(
+    app: tauri::AppHandle,
+    kind: String,
+) -> Result<Option<config::TitleEntry>, String> {
+    if kind != "exe" && kind != "folder" {
+        return Err("Unknown picker kind.".to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let picked: Option<PathBuf> = if kind == "exe" {
+            rfd::FileDialog::new()
+                .set_title("Choose title executable")
+                .add_filter("Executable", &["exe"])
+                .pick_file()
+        } else {
+            rfd::FileDialog::new()
+                .set_title("Choose title package folder")
+                .pick_folder()
+        };
+        match picked {
+            Some(path) => add_title_with_path(&app, &path),
+            None => Ok(None),
+        }
+    })
+    .await
+    .map_err(|e| format!("Title picker failed: {}", e))?
+}
+
+#[tauri::command]
+async fn remove_title(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    validate_id(&id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        config::with_config(&app, true, |cfg| {
+            find_title(cfg, &id)?;
+            cfg.titles.retain(|t| t.id != id);
+            cfg.profiles.remove(&id);
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|e| format!("Remove failed: {}", e))?
+}
+
+#[tauri::command]
+async fn save_profile(app: tauri::AppHandle, id: String, profile: Profile) -> Result<(), String> {
+    validate_id(&id)?;
+    validate_profile(&profile)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        config::with_config(&app, true, |cfg| {
+            find_title(cfg, &id)?;
+            cfg.profiles.insert(id, profile);
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|e| format!("Save failed: {}", e))?
+}
+
+#[tauri::command]
+async fn save_defaults(app: tauri::AppHandle, profile: Profile) -> Result<(), String> {
+    validate_profile(&profile)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        config::with_config(&app, true, |cfg| {
+            cfg.defaults = profile;
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|e| format!("Save failed: {}", e))?
+}
+
+/// Rust-owned launch preview (args + env) for the UI; the frontend has no
+/// second copy of the CLI mapping.
+#[tauri::command]
+async fn preview_launch(
+    app: tauri::AppHandle,
+    id: String,
+    profile: Profile,
+) -> Result<launch::LaunchPreview, String> {
+    validate_id(&id)?;
+    validate_profile(&profile)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let entry = config::with_config(&app, false, |cfg| Ok(find_title(cfg, &id)?.clone()))?;
+        launch::preview(&entry, &profile)
+    })
+    .await
+    .map_err(|e| format!("Preview failed: {}", e))?
+}
+
+#[tauri::command]
+async fn launch_title(app: tauri::AppHandle, id: String) -> Result<LaunchOut, String> {
+    validate_id(&id)?;
+    let pid = tauri::async_runtime::spawn_blocking(move || {
+        let (entry, profile) = config::with_config(&app, false, |cfg| {
+            let entry = find_title(cfg, &id)?.clone();
+            let profile = cfg
+                .profiles
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| cfg.defaults.clone());
+            Ok((entry, profile))
+        })?;
+        launch::launch_blocking(&entry, &profile)
+    })
+    .await
+    .map_err(|e| format!("Launch failed: {}", e))??;
+    Ok(LaunchOut { pid })
+}
+
+#[tauri::command]
+async fn get_artwork(
+    app: tauri::AppHandle,
+    id: String,
+) -> Result<Option<artwork::ArtworkOut>, String> {
+    validate_id(&id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let entry = config::with_config(&app, false, |cfg| Ok(find_title(cfg, &id)?.clone()))?;
+        artwork::load_artwork(&app, &entry)
+    })
+    .await
+    .map_err(|e| format!("Artwork load failed: {}", e))?
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TitleStatusOut {
+    pub exists: bool,
+    pub exe_exists: bool,
+}
+
+#[tauri::command]
+async fn check_title(app: tauri::AppHandle, id: String) -> Result<TitleStatusOut, String> {
+    validate_id(&id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let entry = config::with_config(&app, false, |cfg| Ok(find_title(cfg, &id)?.clone()))?;
+        let (exists, exe_exists) = title::recheck(&entry);
+        Ok::<TitleStatusOut, String>(TitleStatusOut { exists, exe_exists })
+    })
+    .await
+    .map_err(|e| format!("Check failed: {}", e))?
+}
+
+#[tauri::command]
+async fn get_diagnostics(app: tauri::AppHandle) -> Result<diag::DiagnosticsOut, String> {
+    tauri::async_runtime::spawn_blocking(move || diag::diagnostics(&app))
+        .await
+        .map_err(|e| format!("Diagnostics failed: {}", e))?
+}
+
+#[tauri::command]
+async fn open_log_folder() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(diag::open_log_folder)
+        .await
+        .map_err(|e| format!("Open folder failed: {}", e))?
+}
+
+#[tauri::command]
+async fn reveal_title(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    validate_id(&id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let entry = config::with_config(&app, false, |cfg| Ok(find_title(cfg, &id)?.clone()))?;
+        let target = title::exe_path_for(&entry);
+        diag::reveal_exe(&target)
+    })
+    .await
+    .map_err(|e| format!("Reveal failed: {}", e))?
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LaunchOut {
+    pub pid: u32,
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![
+            get_state,
+            add_title_from_picker,
+            remove_title,
+            save_profile,
+            save_defaults,
+            preview_launch,
+            launch_title,
+            get_artwork,
+            check_title,
+            get_diagnostics,
+            open_log_folder,
+            reveal_title
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running sludgemu launcher");
+}

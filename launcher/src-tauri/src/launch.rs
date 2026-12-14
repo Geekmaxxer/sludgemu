@@ -1,0 +1,264 @@
+use crate::config::{validate_profile, Profile, TitleEntry};
+use crate::paths::{canonical_stripped, check_max_path};
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Mirrors the single authoritative mapping in this module; the frontend
+/// renders previews from Rust (preview_launch) instead of duplicating it.
+/// Option order matters to the native parser in src/main.cpp: all
+/// sludgemu options first, the title path as first positional, then
+/// "--" and the title's own arguments. Defaults the native side already
+/// applies (auto model, fsr, info log level) are omitted, so a default
+/// profile invokes sludgemu with only the title path.
+pub fn build_args(p: &Profile, title_path: &str) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    if p.model != "auto" {
+        args.push(format!("--model={}", p.model));
+    }
+    if p.upscaler == "dlss" {
+        args.push("--upscaler=dlss".to_string());
+    }
+    if p.log_level != "info" {
+        args.push(format!("--log-level={}", p.log_level));
+    }
+    if p.console {
+        args.push("--console".to_string());
+    }
+    if p.gpu_debug {
+        args.push("--gpu-debug".to_string());
+    }
+    if p.gpu_dred {
+        args.push("--gpu-dred".to_string());
+    }
+    if p.gpu_serialize {
+        args.push("--gpu-serialize".to_string());
+    }
+    if p.gpu_warp {
+        args.push("--gpu-warp".to_string());
+    }
+    if p.frame_stats {
+        args.push("--frame-stats".to_string());
+    }
+    if p.no_warm_pipelines {
+        args.push("--no-warm-pipelines".to_string());
+    }
+    if p.frame_dump_at > 0 {
+        args.push(format!("--frame-dump-at={}", p.frame_dump_at));
+    } else if p.frame_dump {
+        args.push("--frame-dump".to_string());
+    }
+    if p.break_on_stub {
+        args.push("--break-on-stub".to_string());
+    }
+    if p.profile {
+        args.push("--profile".to_string());
+    }
+    if p.dump_threads_after > 0 {
+        args.push(format!("--dump-threads-after={}", p.dump_threads_after));
+    }
+    let watch = p.watch_write.trim();
+    if !watch.is_empty() {
+        args.push(format!("--watch-write={}", watch));
+    }
+    let trace = p.trace_exec.trim();
+    if !trace.is_empty() {
+        args.push(format!("--trace-exec={}", trace));
+    }
+    args.push(title_path.to_string());
+    let extra: Vec<String> = p
+        .title_args
+        .split_whitespace()
+        .map(|s| s.to_string())
+        .collect();
+    if !extra.is_empty() {
+        args.push("--".to_string());
+        args.extend(extra);
+    }
+    args
+}
+
+/// Only environment variables the native runtime already reads, verified
+/// against src/gpu/shader_programs.cpp and src/gpu/overlay.cpp:
+/// SLUDGE_OVERLAY (any value not starting with '0' enables the overlay),
+/// SLUDGE_SHADER_CACHE ('0' disables the persistent cache),
+/// SLUDGE_SHADER_BACKEND (dxil|hlsl), SLUDGE_DXIL_VALIDATE ('1' loads
+/// dxil.dll from beside sludgemu.exe and validates every container).
+/// "inherit" sets nothing, so the launcher's inherited environment
+/// (including a preset SLUDGE_OVERLAY=1 from the invoking shell) passes
+/// through unchanged. There is deliberately no CLI flag for overlay.
+pub fn build_env(p: &Profile) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = Vec::new();
+    match p.overlay.as_str() {
+        "on" => env.push(("SLUDGE_OVERLAY".to_string(), "1".to_string())),
+        "off" => env.push(("SLUDGE_OVERLAY".to_string(), "0".to_string())),
+        _ => {}
+    }
+    match p.shader_cache.as_str() {
+        "on" => env.push(("SLUDGE_SHADER_CACHE".to_string(), "1".to_string())),
+        "off" => env.push(("SLUDGE_SHADER_CACHE".to_string(), "0".to_string())),
+        _ => {}
+    }
+    if p.shader_backend != "inherit" {
+        env.push((
+            "SLUDGE_SHADER_BACKEND".to_string(),
+            p.shader_backend.clone(),
+        ));
+    }
+    if p.dxil_validate {
+        env.push(("SLUDGE_DXIL_VALIDATE".to_string(), "1".to_string()));
+    }
+    env
+}
+
+fn exe_candidate() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("Cannot locate the launcher executable: {}", e))?;
+    let dir = exe
+        .parent()
+        .ok_or_else(|| "Launcher executable has no parent folder.".to_string())?;
+    Ok(dir.join("sludgemu.exe"))
+}
+
+pub fn sludgemu_exe() -> Result<PathBuf, String> {
+    let candidate = exe_candidate()?;
+    let canonical = canonical_stripped(&candidate).map_err(|_| {
+        format!(
+            "sludgemu.exe not found beside the launcher (expected: {})",
+            candidate.display()
+        )
+    })?;
+    if !canonical.is_file() {
+        return Err(format!(
+            "sludgemu.exe not found beside the launcher (expected: {})",
+            candidate.display()
+        ));
+    }
+    Ok(canonical)
+}
+
+/// Re-validates the title at launch time: the package configuration may
+/// have changed since the title was added, so the canonical package and
+/// executable are resolved fresh (plain executable name, containment,
+/// MAX_PATH) and the resolved executable is what gets launched.
+fn resolve_launch_target(entry: &TitleEntry) -> Result<PathBuf, String> {
+    let resolved = crate::title::resolve_for_add(Path::new(&entry.path_label))?;
+    check_max_path(&resolved.dir, "Title")?;
+    check_max_path(&resolved.exe_path, "Title executable")?;
+    Ok(resolved.exe_path)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchPreview {
+    pub exe_label: String,
+    pub title_path_label: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+}
+
+/// What launch_blocking would run for this entry and (possibly unsaved)
+/// profile, computed on the Rust side so the UI never duplicates the
+/// CLI/environment mapping.
+pub fn preview(entry: &TitleEntry, profile: &Profile) -> Result<LaunchPreview, String> {
+    validate_profile(profile)?;
+    let title_exe = resolve_launch_target(entry)?;
+    let title_label = title_exe.display().to_string();
+    Ok(LaunchPreview {
+        exe_label: exe_candidate()?.display().to_string(),
+        title_path_label: title_label.clone(),
+        args: build_args(profile, &title_label),
+        env: build_env(profile).into_iter().collect(),
+    })
+}
+
+/// Spawns the native runtime beside the launcher and returns its pid as
+/// soon as the process exists; the caller closes the launcher on that
+/// success. No grace-period sleep: an immediate native exit is the
+/// title's own error path (it shows its own dialog and logs), exactly as
+/// with a direct invocation. The child inherits this process's
+/// environment; only the allowlisted overrides above are added. The
+/// working directory is the runtime folder, never the title folder, so
+/// relative paths the native side resolves at startup behave as they do
+/// for a direct launch from the runtime folder (the native side moves
+/// into the title directory itself once the title is resolved).
+pub fn launch_blocking(entry: &TitleEntry, profile: &Profile) -> Result<u32, String> {
+    validate_profile(profile)?;
+    let exe = sludgemu_exe()?;
+    let title_exe = resolve_launch_target(entry)?;
+    let args = build_args(profile, &title_exe.display().to_string());
+    let mut command = Command::new(&exe);
+    command.args(&args);
+    for (key, value) in build_env(profile) {
+        command.env(key, value);
+    }
+    if let Some(dir) = exe.parent() {
+        if dir.is_dir() {
+            command.current_dir(dir);
+        }
+    }
+    let child = command
+        .spawn()
+        .map_err(|e| format!("Cannot start sludgemu.exe: {}", e))?;
+    Ok(child.id())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_profile_passes_only_the_title() {
+        let args = build_args(&Profile::default(), r"C:\games\title.exe");
+        assert_eq!(args, vec![r"C:\games\title.exe".to_string()]);
+    }
+
+    #[test]
+    fn full_profile_order_matches_native_parser() {
+        let mut p = Profile::default();
+        p.model = "series-s".to_string();
+        p.upscaler = "dlss".to_string();
+        p.log_level = "debug".to_string();
+        p.console = true;
+        p.gpu_debug = true;
+        p.frame_dump_at = 30;
+        p.dump_threads_after = 10;
+        p.watch_write = "game.exe+0x1000".to_string();
+        p.title_args = "-windowed  extra".to_string();
+        let args = build_args(&p, r"C:\games\pkg");
+        assert_eq!(
+            args,
+            vec![
+                "--model=series-s",
+                "--upscaler=dlss",
+                "--log-level=debug",
+                "--console",
+                "--gpu-debug",
+                "--frame-dump-at=30",
+                "--dump-threads-after=10",
+                "--watch-write=game.exe+0x1000",
+                r"C:\games\pkg",
+                "--",
+                "-windowed",
+                "extra",
+            ]
+        );
+    }
+
+    #[test]
+    fn env_inherit_sets_nothing_and_overlay_maps_to_env_only() {
+        assert!(build_env(&Profile::default()).is_empty());
+        let mut p = Profile::default();
+        p.overlay = "on".to_string();
+        assert_eq!(
+            build_env(&p),
+            vec![("SLUDGE_OVERLAY".to_string(), "1".to_string())]
+        );
+        p.overlay = "off".to_string();
+        assert_eq!(
+            build_env(&p),
+            vec![("SLUDGE_OVERLAY".to_string(), "0".to_string())]
+        );
+    }
+}

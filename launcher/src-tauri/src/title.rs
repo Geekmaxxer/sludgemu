@@ -1,0 +1,439 @@
+use crate::config::TitleEntry;
+use crate::paths::{canonical_stripped, check_max_path, is_under};
+use std::path::{Path, PathBuf};
+
+const CONFIG_NAME: &str = "MicrosoftGame.Config";
+const CONFIG_MAX_BYTES: u64 = 1024 * 1024;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct TitleMeta {
+    pub display_name: String,
+    pub title_id: String,
+    pub store_id: String,
+    pub publisher: String,
+    pub description: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedTitle {
+    pub dir: PathBuf,
+    pub exe_path: PathBuf,
+    pub exe_name: String,
+    pub kind: String,
+    pub meta: TitleMeta,
+}
+
+fn find_tag_range(xml: &str, tag: &str) -> Option<(usize, usize)> {
+    // Mirrors xml_find_tag in src/core/title.cpp: the character after the
+    // tag name must be whitespace, '>' or '/', so <Executable does not
+    // match the <ExecutableList> container that precedes it.
+    let needle = format!("<{}", tag);
+    let mut from = 0usize;
+    loop {
+        let rel = xml[from..].find(&needle)?;
+        let tag_start = from + rel;
+        let after_name = tag_start + needle.len();
+        let boundary = xml[after_name..].chars().next();
+        if matches!(boundary, Some(' ' | '\t' | '\r' | '\n' | '>' | '/')) {
+            let gt = xml[after_name..].find('>')? + after_name;
+            return Some((tag_start, gt));
+        }
+        from = tag_start + 1;
+    }
+}
+
+fn find_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let (tag_start, gt) = find_tag_range(xml, tag)?;
+    let needle_len = tag.len() + 1;
+    Some(&xml[tag_start + needle_len..gt])
+}
+
+fn xml_attr<'a>(tag_text: &'a str, attr: &str) -> Option<&'a str> {
+    let mut search_from = 0usize;
+    while let Some(rel) = tag_text[search_from..].find(attr) {
+        let pos = search_from + rel;
+        let boundary_ok =
+            pos == 0 || matches!(tag_text.as_bytes()[pos - 1], b' ' | b'\t' | b'\n' | b'\r');
+        let after = &tag_text[pos + attr.len()..];
+        if boundary_ok {
+            if let Some(after_eq) = after.strip_prefix("=\"") {
+                if let Some(end) = after_eq.find('"') {
+                    return Some(&after_eq[..end]);
+                }
+            }
+        }
+        search_from = pos + attr.len();
+        if search_from >= tag_text.len() {
+            break;
+        }
+    }
+    None
+}
+
+fn xml_text<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let (_tag_start, gt) = find_tag_range(xml, tag)?;
+    let rest = &xml[gt + 1..];
+    let end = rest.find('<').unwrap_or(rest.len());
+    Some(rest[..end].trim())
+}
+
+/// Reads MicrosoftGame.Config strictly read-only (modeled on
+/// title_resolve in src/core/title.cpp). The title package may be on
+/// read-only media; the launcher never writes into it.
+fn read_meta(dir: &Path) -> TitleMeta {
+    let path = dir.join(CONFIG_NAME);
+    let mut meta = TitleMeta::default();
+    let Ok(metadata) = std::fs::metadata(&path) else {
+        return meta;
+    };
+    if !metadata.is_file() || metadata.len() > CONFIG_MAX_BYTES {
+        return meta;
+    }
+    let Ok(bytes) = std::fs::read(&path) else {
+        return meta;
+    };
+    let xml = String::from_utf8_lossy(&bytes);
+    if let Some(exe_tag) = find_tag(&xml, "Executable") {
+        if let Some(d) = xml_attr(exe_tag, "OverrideDisplayName") {
+            meta.display_name = d.to_string();
+        }
+    }
+    if let Some(sv) = find_tag(&xml, "ShellVisuals") {
+        if meta.display_name.is_empty() {
+            if let Some(d) = xml_attr(sv, "DefaultDisplayName") {
+                meta.display_name = d.to_string();
+            }
+        }
+        if let Some(d) = xml_attr(sv, "Description") {
+            meta.description = d.to_string();
+        }
+        if let Some(p) = xml_attr(sv, "PublisherDisplayName") {
+            meta.publisher = p.to_string();
+        }
+    }
+    if let Some(v) = xml_text(&xml, "TitleId") {
+        meta.title_id = v.to_string();
+    }
+    if let Some(v) = xml_text(&xml, "StoreId") {
+        meta.store_id = v.to_string();
+    }
+    if let Some(id_tag) = find_tag(&xml, "Identity") {
+        if let Some(v) = xml_attr(id_tag, "Version") {
+            meta.version = v.to_string();
+        }
+    }
+    meta
+}
+
+/// ShellVisuals artwork file names referenced by the package manifest,
+/// widest intent first. Attribute values are split out of the tag text;
+/// only values that look like image paths survive. Safety (relative
+/// path, containment) is enforced by the artwork loader.
+pub fn parse_shell_artwork(xml: &str) -> Vec<String> {
+    let Some((tag_start, gt)) = find_tag_range(xml, "ShellVisuals") else {
+        return Vec::new();
+    };
+    let tag_text = &xml[tag_start..gt];
+    let mut values: Vec<String> = Vec::new();
+    for (i, part) in tag_text.split('"').enumerate() {
+        if i % 2 == 1 {
+            let v = part.trim();
+            let lower = v.to_ascii_lowercase();
+            let is_image = lower.ends_with(".png")
+                || lower.ends_with(".jpg")
+                || lower.ends_with(".jpeg")
+                || lower.ends_with(".webp")
+                || lower.ends_with(".bmp")
+                || lower.ends_with(".ico");
+            if is_image && !v.contains(' ') {
+                values.push(v.to_string());
+            }
+        }
+    }
+    let (mut wide, rest): (Vec<String>, Vec<String>) = values.into_iter().partition(|v| {
+        let l = v.to_ascii_lowercase();
+        l.contains("wide") || l.contains("splash")
+    });
+    wide.extend(rest);
+    wide
+}
+
+pub fn shell_artwork_names(dir: &Path) -> Vec<String> {
+    let path = dir.join(CONFIG_NAME);
+    let Ok(metadata) = std::fs::metadata(&path) else {
+        return Vec::new();
+    };
+    if !metadata.is_file() || metadata.len() > CONFIG_MAX_BYTES {
+        return Vec::new();
+    }
+    let Ok(bytes) = std::fs::read(&path) else {
+        return Vec::new();
+    };
+    parse_shell_artwork(&String::from_utf8_lossy(&bytes))
+}
+
+fn config_exe_name(dir: &Path) -> Option<String> {
+    let path = dir.join(CONFIG_NAME);
+    let metadata = std::fs::metadata(&path).ok()?;
+    if !metadata.is_file() || metadata.len() > CONFIG_MAX_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    let xml = String::from_utf8_lossy(&bytes);
+    let exe_tag = find_tag(&xml, "Executable")?;
+    let name = xml_attr(exe_tag, "Name")?;
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+/// The executable name from MicrosoftGame.Config must be a plain file name:
+/// separators or a drive prefix would let a crafted config point the
+/// launcher outside the package (the native loader joins it the same way,
+/// so rejecting here is a hard guard, not a cosmetic one).
+fn plain_file_name(name: &str) -> Result<String, String> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(':')
+    {
+        return Err(format!(
+            "Executable name in MicrosoftGame.Config is not a plain file name: {}",
+            name
+        ));
+    }
+    Ok(name.to_string())
+}
+
+/// Validates a user-picked path for addition. Returns the canonical,
+/// verbatim-stripped stored form plus metadata. Symlinks are resolved by
+/// canonicalization, so the stored path and every later containment check
+/// operate on real locations.
+pub fn resolve_for_add(input: &Path) -> Result<ResolvedTitle, String> {
+    if input.as_os_str().is_empty() {
+        return Err("No path was selected.".to_string());
+    }
+    let canonical = canonical_stripped(input)?;
+    check_max_path(&canonical, "Title")?;
+    let metadata = std::fs::metadata(&canonical)
+        .map_err(|e| format!("Cannot stat {}: {}", canonical.display(), e))?;
+
+    if metadata.is_dir() {
+        let dir = canonical;
+        let exe_name = config_exe_name(&dir).ok_or_else(|| {
+            format!(
+                "No executable listed in MicrosoftGame.Config in: {}",
+                dir.display()
+            )
+        })?;
+        let exe_name = plain_file_name(&exe_name)?;
+        let exe_path = dir.join(&exe_name);
+        check_max_path(&exe_path, "Title executable")?;
+        if !exe_path.is_file() {
+            return Err(format!(
+                "Title executable not found: {}",
+                exe_path.display()
+            ));
+        }
+        let exe_canonical = canonical_stripped(&exe_path)?;
+        if !is_under(&exe_canonical, &dir) {
+            return Err("Title executable resolves outside the package folder.".to_string());
+        }
+        let mut meta = read_meta(&dir);
+        if meta.display_name.is_empty() {
+            meta.display_name = exe_name.clone();
+        }
+        Ok(ResolvedTitle {
+            dir,
+            exe_path,
+            exe_name,
+            kind: "package".to_string(),
+            meta,
+        })
+    } else if metadata.is_file() {
+        let is_exe = canonical
+            .extension()
+            .map(|e| e.eq_ignore_ascii_case("exe"))
+            .unwrap_or(false);
+        if !is_exe {
+            return Err("Choose a title executable (.exe) or a package folder.".to_string());
+        }
+        let exe_path = canonical;
+        let dir = exe_path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .ok_or_else(|| "Executable path has no parent folder.".to_string())?;
+        let exe_name = exe_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let mut meta = read_meta(&dir);
+        if meta.display_name.is_empty() {
+            meta.display_name = exe_path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| exe_name.clone());
+        }
+        Ok(ResolvedTitle {
+            dir,
+            exe_path,
+            exe_name,
+            kind: "exe".to_string(),
+            meta,
+        })
+    } else {
+        Err("Choose a title executable (.exe) or a package folder.".to_string())
+    }
+}
+
+/// The package directory for a stored entry, re-canonicalized at use time
+/// so artwork confinement always measures against the real location.
+pub fn package_dir(entry: &TitleEntry) -> Result<PathBuf, String> {
+    let stored = Path::new(&entry.path_label);
+    let canonical = canonical_stripped(stored)?;
+    if entry.kind == "package" {
+        Ok(canonical)
+    } else {
+        canonical
+            .parent()
+            .map(|p| p.to_path_buf())
+            .ok_or_else(|| "Stored title path has no parent folder.".to_string())
+    }
+}
+
+pub fn exe_path_for(entry: &TitleEntry) -> PathBuf {
+    let stored = Path::new(&entry.path_label);
+    if entry.kind == "package" {
+        stored.join(&entry.exe_name)
+    } else {
+        stored.to_path_buf()
+    }
+}
+
+pub fn recheck(entry: &TitleEntry) -> (bool, bool) {
+    let stored = Path::new(&entry.path_label);
+    let exists = stored.exists();
+    let exe_exists = if entry.kind == "package" {
+        stored.join(&entry.exe_name).is_file()
+    } else {
+        stored.is_file()
+    };
+    (exists, exe_exists)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static FIXTURE_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn fixture(config_xml: &str, exe_name: &str) -> PathBuf {
+        let n = FIXTURE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("sludge-launcher-test-{}-{}", std::process::id(), n));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("MicrosoftGame.Config"), config_xml).unwrap();
+        std::fs::write(dir.join(exe_name), b"MZ").unwrap();
+        dir
+    }
+
+    #[test]
+    fn resolves_package_with_executable_list_layout() {
+        let xml = "<Game><Identity Version=\"1.0.2.1\"/><ExecutableList><Executable Name=\"game.exe\" OverrideDisplayName=\"My Game\"/></ExecutableList><TitleId>ABCD1234</TitleId></Game>";
+        let dir = fixture(xml, "game.exe");
+        let resolved = resolve_for_add(&dir).unwrap();
+        assert_eq!(resolved.kind, "package");
+        assert_eq!(resolved.exe_name, "game.exe");
+        assert_eq!(resolved.meta.display_name, "My Game");
+        assert_eq!(resolved.meta.title_id, "ABCD1234");
+        assert_eq!(resolved.meta.version, "1.0.2.1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_plain_executable_file() {
+        let dir = fixture("<Game/>", "game.exe");
+        let exe = dir.join("game.exe");
+        let resolved = resolve_for_add(&exe).unwrap();
+        assert_eq!(resolved.kind, "exe");
+        assert_eq!(resolved.dir, canonical_stripped(&dir).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_config_with_traversal_executable_name() {
+        let xml =
+            "<Game><ExecutableList><Executable Name=\"..\\evil.exe\"/></ExecutableList></Game>";
+        let dir = fixture(xml, "game.exe");
+        assert!(resolve_for_add(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_non_executable_file() {
+        let dir = fixture("<Game/>", "game.exe");
+        let note = dir.join("notes.txt");
+        std::fs::write(&note, b"hi").unwrap();
+        assert!(resolve_for_add(&note).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_flat_config_like_native() {
+        let xml = "<Game><Identity Name=\"x\" Version=\"1.2.3.4\"/><Executable Name=\"game.exe\" OverrideDisplayName=\"My Game\"/><ShellVisuals DefaultDisplayName=\"Fallback\" Description=\"Desc\" PublisherDisplayName=\"Pub\"/><TitleId>ABCD1234</TitleId><StoreId>9XYZ</StoreId></Game>";
+        assert_eq!(
+            xml_attr(find_tag(xml, "Executable").unwrap(), "Name"),
+            Some("game.exe")
+        );
+        assert_eq!(xml_text(xml, "TitleId"), Some("ABCD1234"));
+        assert_eq!(
+            xml_attr(find_tag(xml, "Identity").unwrap(), "Version"),
+            Some("1.2.3.4")
+        );
+        assert_eq!(
+            xml_attr(
+                find_tag(xml, "ShellVisuals").unwrap(),
+                "PublisherDisplayName"
+            ),
+            Some("Pub")
+        );
+    }
+
+    #[test]
+    fn executable_list_container_does_not_shadow_executable() {
+        let xml = "<Game><ExecutableList><Executable Name=\"game.exe\"/></ExecutableList></Game>";
+        assert_eq!(
+            xml_attr(find_tag(xml, "Executable").unwrap(), "Name"),
+            Some("game.exe")
+        );
+    }
+
+    #[test]
+    fn shell_artwork_prefers_wide_over_small_logo() {
+        let xml = "<Game><ShellVisuals LogoImage=\"Images/Square.png\" WideLogoImage=\"Images/Wide310x150Logo.png\" DefaultDisplayName=\"x\"/></Game>";
+        assert_eq!(
+            parse_shell_artwork(xml),
+            vec![
+                "Images/Wide310x150Logo.png".to_string(),
+                "Images/Square.png".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_traversal_executable_names() {
+        assert!(plain_file_name("game.exe").is_ok());
+        assert!(plain_file_name("..\\evil.exe").is_err());
+        assert!(plain_file_name("sub/game.exe").is_err());
+        assert!(plain_file_name("C:evil.exe").is_err());
+        assert!(plain_file_name("..").is_err());
+        assert!(plain_file_name("").is_err());
+    }
+}
