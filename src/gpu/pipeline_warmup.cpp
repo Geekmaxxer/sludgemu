@@ -26,10 +26,11 @@
 #define WARM_STOP_DRAIN_MS    (25 * 1000)  // let in-flight helpers finish and flush caches on timeout stop
 #define WARM_STUB_MAX_BYTES   4096u        // small cache-key stubs dropped if a helper dies before flushing
 #define WARM_SHOW_AFTER_MS    1000
-// The longest the title waits for the warm-up. After a translator change every pipeline is new to the driver,
-// which takes about an hour on a laptop to make them all: past this the title starts, making what it needs
-// itself, and the next run's warm-up goes on with the rest. Dispatched compute pipelines go first, followed
-// immediately by drawn graphics recipes, then the compute pipelines no run has dispatched yet.
+// The longest the title waits for the warm-up once the dispatched compute pipelines are made. After a
+// translator change every pipeline is new to the driver, which takes about an hour on a laptop to make them
+// all: past this the title starts, making what it needs itself, and the next run's warm-up goes on with the
+// rest. Dispatched compute pipelines go first, followed immediately by drawn graphics recipes, then the
+// compute pipelines no run has dispatched yet.
 #define WARM_TITLE_WAIT_MS           (180 * 1000)
 #define WARM_COMMIT_HEADROOM         GiB(3) // keep 3 GiB RAM & commit free before starting another helper
 #define WARM_COMPILE_COMMIT_LIMIT GiB(3) // cap runaway driver shader compiles in a helper process
@@ -66,7 +67,8 @@ struct Warmup {
     HWND window;
     bool shown;
     bool closed;
-    bool out_of_time; // WARM_TITLE_WAIT_MS passed: the helpers are ended, the title starts
+    u32 cut_from_ms;    // when the phases that may be cut short began
+    bool out_of_time;   // WARM_TITLE_WAIT_MS passed since: the helpers are ended, the title starts
     u32 title_finished; // the progress the window shows (on_tick)
     const wchar_t* display_name;
     wchar_t list_path[MAX_PATH]; // the helpers' list of the pass running
@@ -269,9 +271,9 @@ static bool on_tick(void* context) {
     }
     // Translating compute programs and making dispatched compute pipelines aren't cut short: the title's
     // dispatches wait for them (and large ones can exceed title GPU watchdogs). The other phases are cut
-    // off at WARM_TITLE_WAIT_MS and continue next run.
-    bool must_finish = !cut_short(w) && (w->translating || w->counts[0].finished < w->counts[0].count);
-    if (!must_finish && !w->out_of_time && elapsed_ms(w) >= WARM_TITLE_WAIT_MS) {
+    // off WARM_TITLE_WAIT_MS after they began, whatever the first took (it would leave them no time on a cold
+    // cache, and the title's first draws all compile in play), and continue next run.
+    if (cut_short(w) && !w->out_of_time && elapsed_ms(w) - w->cut_from_ms >= WARM_TITLE_WAIT_MS) {
         w->out_of_time = true;
         LOG_I("gpu", "pipeline warm-up: the title starts after %u s; the rest waits for the next run",
               elapsed_ms(w) / 1000);
@@ -995,6 +997,7 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path) {
     bool open = true;
     if (ordered)
         open = run_phase(&w, device, exe_path, ordered, recorded_dispatched);
+    w.cut_from_ms = elapsed_ms(&w);
     // Graphics pipelines immediately after dispatched compute: what isn't made goes on in the next run.
     if (open && ordered_recipes && !w.out_of_time) {
         w.graphics = true;
