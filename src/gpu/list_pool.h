@@ -19,6 +19,8 @@ struct GpuListPool {
     ReuseOrder order;
     GpuPooledList* entries; // indexed like `order`
     u32 entries_capacity;
+    u64 last_grow_ms;
+    u64 last_trim_ms;
 };
 
 // A list recording on a reset allocator, or nullptr (logged). `completed` is the last submission of the

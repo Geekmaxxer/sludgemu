@@ -6,9 +6,47 @@
 #include "common/log.h"
 
 // More lists in flight than this means the GPU is far behind the queue (or blocked on later work).
-#define POOL_LARGE 16
+#define POOL_LARGE         16
+#define POOL_TRIM_MIN_KEEP 6u
+#define POOL_TRIM_HEADROOM 4u
+#define POOL_TRIM_GRACE_MS 30000u
+#define POOL_TRIM_STEP_MS  5000u
+
+// Retires idle completed list/allocator pairs after a transient backlog burst has stayed quiet for
+// POOL_TRIM_GRACE_MS, keeping at least max(in_flight + POOL_TRIM_HEADROOM, POOL_TRIM_MIN_KEEP).
+static void trim_idle(GpuListPool* pool, u64 completed) {
+    if (pool->order.count <= POOL_TRIM_MIN_KEEP)
+        return;
+    u64 now = GetTickCount64();
+    if (now < pool->last_grow_ms || now - pool->last_grow_ms < POOL_TRIM_GRACE_MS)
+        return;
+    if (pool->last_trim_ms && now >= pool->last_trim_ms && now - pool->last_trim_ms < POOL_TRIM_STEP_MS)
+        return;
+    pool->last_trim_ms = now;
+    u32 in_flight = 0;
+    for (u32 i = 0; i < pool->order.count; i++)
+        if (pool->order.submissions[i] > completed)
+            in_flight++;
+    u32 keep = in_flight + POOL_TRIM_HEADROOM;
+    if (keep < POOL_TRIM_MIN_KEEP)
+        keep = POOL_TRIM_MIN_KEEP;
+    if (pool->order.count <= keep)
+        return;
+    u32 dropped = 0, moved_from = 0;
+    while (pool->order.count > keep && reuse_drop_oldest(&pool->order, completed, &dropped, &moved_from)) {
+        gpu_retire(pool->entries[dropped].list);
+        gpu_retire(pool->entries[dropped].allocator);
+        if (moved_from != dropped) {
+            pool->entries[dropped] = pool->entries[moved_from];
+            memset(&pool->entries[moved_from], 0, sizeof(GpuPooledList));
+        } else {
+            memset(&pool->entries[dropped], 0, sizeof(GpuPooledList));
+        }
+    }
+}
 
 ID3D12GraphicsCommandList8* gpu_list_pool_begin(GpuListPool* pool, u64 completed, u32* entry) {
+    trim_idle(pool, completed);
     bool created = false;
     u32 e = reuse_take(&pool->order, completed, &created);
     if (e != ~0u && reuse_capacity(&pool->order) > pool->entries_capacity) {
@@ -27,8 +65,11 @@ ID3D12GraphicsCommandList8* gpu_list_pool_begin(GpuListPool* pool, u64 completed
         LOG_E("gpu", "%s: out of memory for another command list", pool->name);
         return nullptr;
     }
-    if (created && pool->order.count >= POOL_LARGE && !(pool->order.count & (pool->order.count - 1)))
-        LOG_W("gpu", "%s: %u lists in flight; the queue is far behind", pool->name, pool->order.count);
+    if (created) {
+        pool->last_grow_ms = GetTickCount64();
+        if (pool->order.count >= POOL_LARGE && !(pool->order.count & (pool->order.count - 1)))
+            LOG_W("gpu", "%s: %u lists in flight; the queue is far behind", pool->name, pool->order.count);
+    }
 
     GpuPooledList& l = pool->entries[e];
     HRESULT hr;
@@ -79,5 +120,7 @@ void gpu_list_pool_release(GpuListPool* pool) {
     free(pool->entries);
     pool->entries = nullptr;
     pool->entries_capacity = 0;
+    pool->last_grow_ms = 0;
+    pool->last_trim_ms = 0;
     reuse_free(&pool->order);
 }
