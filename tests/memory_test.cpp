@@ -2324,6 +2324,25 @@ static void test_device_writes() {
     CHECK(g_write_reports == 1 && g_write_base == 0x40 && g_write_size == 2 * PAGE);
     CHECK(!mem_device_writes_pending_frame(0x40));
 
+    // Auto-reset event: the exclusive pass waits and pops in the same lock hold, so the signal
+    // is consumed exactly once and a second poll reports nothing.
+    HANDLE ar_done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    MemSpan ar_span = {0x60000, PAGE, false};
+    mem_expect_device_writes(ar_done, &ar_span, 1);
+    CHECK(mem_device_writes_pending(0x60000, 0x10));
+    g_write_reports = 0;
+    mem_poll_device_writes();
+    CHECK(g_write_reports == 0);
+    CHECK(mem_device_writes_pending(0x60000, 0x10));
+    SetEvent(ar_done);
+    mem_poll_device_writes();
+    CHECK(g_write_reports == 1);
+    CHECK(g_write_base == 0x60000);
+    CHECK(g_write_size == PAGE);
+    CHECK(!mem_device_writes_outstanding());
+    mem_poll_device_writes();
+    CHECK(g_write_reports == 1);
+
     // Polled address-only group: unsorted, overlapping, adjacent, and disjoint spans coalesce for
     // binary-search queries while preserving original span count and order in notify_write.
     PolledDeviceMock mock = {};

@@ -2030,11 +2030,12 @@ static bool span_contains(const Span* iv, u32 n, u64 point) {
     return i < n && iv[i].start <= point;
 }
 
-static void device_recompute_bounds_locked() {
+// Recomputes global bounds over the first `count` groups (the survivors of a pop batch).
+static void device_recompute_bounds_locked(u32 count) {
     u32 addr_n = 0, frame_n = 0;
     u64 lo = UINT64_MAX, hi = 0;
     u64 flo = UINT64_MAX, fhi = 0;
-    for (u32 i = 0; i < g_device.count; i++) {
+    for (u32 i = 0; i < count; i++) {
         const DeviceWrites& g = g_device.groups[i];
         if (g.addr_count) {
             addr_n++;
@@ -2151,9 +2152,22 @@ static void expect_device_writes_impl(HANDLE done, MemDevicePollFn is_done, MemD
         g_device.groups = grown;
         g_device.capacity = capacity;
     }
-    g_device.groups[g_device.count++] = g;
-    device_recompute_bounds_locked();
-    *(volatile u32*)&g_device.count = g_device.count;
+    g_device.groups[g_device.count] = g;
+    if (g.addr_count) {
+        if (g.lo < g_device.all_lo)
+            g_device.all_lo = g.lo;
+        if (g.hi > g_device.all_hi)
+            g_device.all_hi = g.hi;
+        *(volatile u32*)&g_device.addr_groups = g_device.addr_groups + 1;
+    }
+    if (g.frame_count) {
+        if (g.frame_lo < g_device.all_frame_lo)
+            g_device.all_frame_lo = g.frame_lo;
+        if (g.frame_hi > g_device.all_frame_hi)
+            g_device.all_frame_hi = g.frame_hi;
+        *(volatile u32*)&g_device.frame_groups = g_device.frame_groups + 1;
+    }
+    *(volatile u32*)&g_device.count = g_device.count + 1;
     ReleaseSRWLockExclusive(&g_device.lock);
 }
 
@@ -2253,9 +2267,8 @@ void mem_poll_device_writes() {
         }
     }
     if (keep != g_device.count) {
-        g_device.count = keep;
-        device_recompute_bounds_locked();
-        *(volatile u32*)&g_device.count = g_device.count;
+        device_recompute_bounds_locked(keep);
+        *(volatile u32*)&g_device.count = keep;
     }
     ReleaseSRWLockExclusive(&g_device.lock);
 
