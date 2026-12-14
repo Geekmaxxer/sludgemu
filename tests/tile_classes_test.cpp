@@ -4,6 +4,7 @@
 
 #include "gpu/shared_tiles.h"
 #include "gpu/tile_classes.h"
+#include "hle/d3d12/target_tiles.h"
 #include "test.h"
 
 static D3D12_RESOURCE_DESC1 target_desc(DXGI_FORMAT format, u64 width, u32 height) {
@@ -110,8 +111,22 @@ static void test_owners() {
     tile_class_map_free(&m);
 }
 
+static void test_target_view_touches() {
+    // SRV reads of a target texture always need its tiles mapped, whatever layout shows the view.
+    CHECK(target_tiles_view_touches(VIEW_KEY_SRV, true, false));
+    CHECK(target_tiles_view_touches(VIEW_KEY_SRV, true, true));
+    // UAV writes need them too, except depth textures that lose UAV access (their views write twins).
+    CHECK(target_tiles_view_touches(VIEW_KEY_UAV, true, false));
+    CHECK(!target_tiles_view_touches(VIEW_KEY_UAV, true, true));
+    // No target texture behind the view, or another kind: nothing to map.
+    CHECK(!target_tiles_view_touches(VIEW_KEY_SRV, false, false));
+    CHECK(!target_tiles_view_touches(VIEW_KEY_UAV, false, false));
+    CHECK(!target_tiles_view_touches(VIEW_KEY_SAMPLER, true, false));
+}
+
 void test_tile_classes() {
     test_classes();
     test_holders();
     test_owners();
+    test_target_view_touches();
 }

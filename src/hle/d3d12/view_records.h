@@ -82,6 +82,7 @@ struct alignas(64) ViewRecord {
     volatile long listed;     // 1 while on the pending stack or the orphan list (see view_records_tick)
     u32 orphan_next;          // the pending stack's next record
     volatile u8 state;        // ViewRecordState
+    volatile u8 target_touched; // 1 once target-tile activation has been checked for this record
 };
 static_assert(
     sizeof(ViewRecord) == 192 && offsetof(ViewRecord, gen_refs) == 128,

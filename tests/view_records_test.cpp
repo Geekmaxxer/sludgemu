@@ -449,6 +449,33 @@ static void test_generation_aba_and_release_guard() {
     view_records_free(&t);
 }
 
+static void test_target_touched_reset_on_reuse() {
+    ViewRecords t;
+    view_records_init(&t);
+    u64 now = 1000;
+    CHECK(view_records_tick(&t, now));
+    u64 ia = make(&t, key_of(1));
+    u32 index = view_record_index(ia);
+    view_record_at(&t, index)->target_touched = 1;
+    view_records_release(&t, ia);
+    for (u32 e = 0; e != VIEW_RECORD_GRACE_EPOCHS + 6; e++) {
+        now += VIEW_RECORD_EPOCH_MS;
+        view_records_tick(&t, now);
+    }
+    CHECK(view_records_use(&t, ia) == nullptr);
+    now += VIEW_RECORD_EPOCH_MS;
+    CHECK(view_records_tick(&t, now));
+    u32 dead[4];
+    CHECK(view_records_take_dead(&t, dead, ARRAY_COUNT(dead)) == 1);
+    view_records_recycle(&t, dead, 1);
+    // The freed index handed to a new view starts with the touch guard cleared, whatever the dead
+    // record left in it: a shown view of the new record must be checked again.
+    u64 ib = make(&t, key_of(2));
+    CHECK(view_record_index(ib) == index);
+    CHECK(view_record_at(&t, index)->target_touched == 0);
+    view_records_free(&t);
+}
+
 void test_view_records() {
     test_key_descriptions();
     test_dedup_and_references();
@@ -458,5 +485,6 @@ void test_view_records() {
     test_taken_again_restarts_grace();
     test_listing();
     test_insert_race();
+    test_target_touched_reset_on_reuse();
     test_many();
 }

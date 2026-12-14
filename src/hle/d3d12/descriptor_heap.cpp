@@ -18,6 +18,7 @@
 #include "gpu/upload_attempt.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/d3d12_tables.h"
+#include "hle/d3d12/target_tiles.h"
 #include "hle/d3d12/view_records.h"
 #include "hle/d3d12/views.h"
 #include "hle/xmem/xmem.h"
@@ -1255,10 +1256,43 @@ static bool prepare_shown_slot(ConsoleDescriptorHeap* heap, u32 desktop_index, u
     return true;
 }
 
+// A target texture's tiles are mapped before the next submission once any actual GPU use shows its
+// view: an SRV/UAV descriptor mirrored into a shader-visible slot, written there directly, or copied
+// there by CopyDescriptors (which bypasses the mirror). No layout gate: textures created UNDEFINED
+// are made in COMMON, and any layout can be shown without a preceding barrier. UAV views of depth
+// textures that lose UAV access write whole-texture twins instead, so those shows don't touch.
+static void touch_target_view(const ViewKey& key) {
+    if (!(key.type_word & DESCRIPTOR_MARKER_IMAGE) || !key.keeper)
+        return;
+    ViewKeyKind kind = (ViewKeyKind)(key.view & ~VIEW_KEY_PERMANENT_RES);
+    if (kind != VIEW_KEY_SRV && kind != VIEW_KEY_UAV)
+        return;
+    const ConsoleResource* res = (const ConsoleResource*)key.keeper;
+    bool loses_uav = kind == VIEW_KEY_UAV && console_texture_loses_uav(res->desc);
+    if (target_tiles_view_touches(kind, res->target != nullptr, loses_uav))
+        target_tiles_touch(res);
+}
+
+static void touch_target_record(const ViewRecord* r) {
+    if (r->target_touched)
+        return;
+    touch_target_view(r->key);
+    ((ViewRecord*)r)->target_touched = 1;
+}
+
+// CopyDescriptors copies the desktop descriptor into a visible destination slot directly, bypassing
+// the mirror that would otherwise touch: touch here, when the destination slot is shader-visible.
+static void touch_copied_record(const DescriptorSlot& dest, u32 slot_index, const ViewRecord* r) {
+    if (!r || !dest.heap->visible || slot_index >= dest.heap->visible_count)
+        return;
+    touch_target_record(r);
+}
+
 // Notes that shader-visible slot `desktop_index` now shows the view of record `id` (0: something else),
 // keeping that record alive while it does (see ConsoleDescriptorHeap::shown). Returns false only if a
 // non-zero `id` could not be referenced (already dead), in which case `heap->shown[desktop_index]` is set
 // to 0 and the caller must write a null view.
+
 static bool show_record(ConsoleDescriptorHeap* heap, u32 desktop_index, u64 id,
                         RecordTable* known_t = nullptr, u64 known_raw_id = 0) {
     u64 cur;
@@ -1439,6 +1473,7 @@ void console_descriptor_copy_records(const DescriptorSlot& dest, const Descripto
         u32 type_word;
         u64 names;
         u64 id = 0;
+        const ViewRecord* copied_rec = nullptr;
         if (slot_marker(dest.heap, dest.console + (u64)i * dest.heap->stride, &type_word, &names) &&
             (type_word & DESCRIPTOR_MARKER_RECORD)) {
             // The copy takes the record the copied marker names, keeping it alive while this slot names it.
@@ -1447,11 +1482,18 @@ void console_descriptor_copy_records(const DescriptorSlot& dest, const Descripto
             u64 prev = dest.heap->records ? *(const volatile u64*)&dest.heap->records[dest.index + i] : 0;
             u64 raw_id;
             RecordTable* t = record_table_for_id(dest.type, names, &raw_id);
-            if (prev == names && names != 0 && view_records_use(&t->records, raw_id))
+            if (prev == names && names != 0)
+                copied_rec = view_records_use(&t->records, raw_id);
+            if (copied_rec) {
+                touch_copied_record(dest, dest.index + i, copied_rec);
                 continue;
+            }
             id = view_records_add_ref(&t->records, raw_id) ? names : 0;
+            if (id)
+                copied_rec = view_records_use(&t->records, raw_id);
         }
         set_record(dest.heap, dest.index + i, id);
+        touch_copied_record(dest, dest.index + i, copied_rec);
     }
 }
 
@@ -2215,6 +2257,7 @@ static bool mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 deskto
         seen->epoch = r ? rec_epoch : 0;
     }
     if (r) {
+        touch_target_record(r);
         u32 rec_idx = view_record_index(raw_id);
         u64 src_base = t->cpu[rec_idx >> VIEW_RECORD_CHUNK_SHIFT];
         push_copy_batch(batch, heap->desktop_type, dst, record_descriptor(t, rec_idx), seen, id, src_base);
@@ -2379,6 +2422,8 @@ void console_descriptor_write_record(const DescriptorSlot& slot, const ViewKey& 
                     if (!show_record(heap, index, shown_id, t, raw_id)) {
                         shown_id = 0;
                         src_desc = null_descriptor(slot.type, key.type_word);
+                    } else {
+                        touch_target_view(key);
                     }
                 } else {
                     show_record(heap, index, 0);

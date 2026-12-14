@@ -1,6 +1,7 @@
 #pragma once
 
 #include "hle/d3d12/d3d12_objects.h"
+#include "hle/d3d12/view_records.h"
 
 // Render target, depth and UAV textures share video memory where their title memory is the same.
 //
@@ -36,10 +37,30 @@ void target_tiles_init();
 bool target_tiles_eligible(const ConsoleResource* r);
 
 // Registers `texture`, a reserved texture just created for `r` from the desktop description `desc` in
-// `layout`; its tiles are mapped before the next title submission. Takes a reference of its own. False
-// (logged) if its tiles can't be followed: the caller makes a whole texture instead.
+// `layout`; its tiles stay unmapped (Tier 2+ reads return zeros) until first GPU use (`target_tiles_touch`)
+// or an active same-class sibling shares its memory, then are mapped before the next title submission.
+// Takes a reference of its own. False (logged) if its tiles can't be followed: the caller makes a whole
+// texture instead.
 bool target_tiles_add(ConsoleResource* r, ID3D12Resource* texture, const D3D12_RESOURCE_DESC1& desc,
                       D3D12_BARRIER_LAYOUT layout);
+
+// Marks `r` (or target texture `id`) as used so its tiles are resolved and mapped before the next
+// submission; also activates untouched same-class siblings at the same address. Lock-free once active.
+void target_tiles_touch(const ConsoleResource* r);
+void target_tiles_touch_id(u32 id);
+
+// Whether showing/mirroring an image view of a target texture activates its tiles: SRV reads always
+// need the tiles mapped; UAV writes need them except on depth textures that lose UAV access (their
+// UAV views write whole-texture twins, and barrier twin copies touch on their own). No layout gate:
+// a texture created UNDEFINED is made in COMMON (see resource.cpp), and any layout can be shown
+// without a preceding barrier, so every actual show/mirror touches.
+inline bool target_tiles_view_touches(ViewKeyKind kind, bool has_target, bool loses_uav) {
+    if (!has_target)
+        return false;
+    if (kind == VIEW_KEY_SRV)
+        return true;
+    return kind == VIEW_KEY_UAV && !loses_uav;
+}
 
 // Before the resource is destroyed: its tiles go back (once the GPU is done with them).
 void target_tiles_remove(ConsoleResource* r);
@@ -110,6 +131,7 @@ void target_tiles_count(TargetCounter counter, u32 n);
 
 struct TargetTileUsage {
     u32 textures;
+    u32 active;     // textures touched and resolved/scheduled for tile mapping
     u64 shared;     // bytes of tiles named by title memory, each counted once
     u64 own;        // bytes of tiles of one texture's own
     u64 referenced; // bytes the same tiles would take as textures of their own

@@ -36,6 +36,7 @@
 #include "hle/d3d12/d3d12_tables.h"
 #include "hle/d3d12/deferred_dispatch.h"
 #include "hle/d3d12/descriptor_shadow.h"
+#include "hle/d3d12/target_tiles.h"
 
 static_assert(offsetof(ConsoleCommandList, type) == 0x10, "command list layout");
 static_assert(offsetof(ConsoleCommandList, putter) == 0x18, "command list layout");
@@ -1490,6 +1491,8 @@ static void WINAPI list_om_set_render_targets(ConsoleCommandList* self, UINT cou
         u64 handle = single_range ? targets[0].ptr + i * CONSOLE_DESCRIPTOR_SIZE_RTV : targets[i].ptr;
         TargetViewInfo info;
         if (view_target_info(handle, &info)) {
+            if (info.target)
+                target_tiles_touch_id(info.target);
             o.render_target_formats[i] = (u8)info.format;
             o.sample_count = (u8)info.samples;
             s.bound_targets[i] = info.target;
@@ -1500,6 +1503,8 @@ static void WINAPI list_om_set_render_targets(ConsoleCommandList* self, UINT cou
     if (s.has_depth) {
         TargetViewInfo info;
         if (view_target_info(depth->ptr, &info)) {
+            if (info.target)
+                target_tiles_touch_id(info.target);
             o.depth_format = (u8)info.format;
             o.sample_count = (u8)info.samples;
             const u32 d = D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT;
