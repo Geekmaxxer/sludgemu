@@ -185,8 +185,10 @@ void test_clzero() {
             CHECK(ctx.Rip == (DWORD64)(k_pat2 + 7));
             CHECK(ctx.Rax == (DWORD64)(pages + 4096));
             CHECK(ctx.R10 == (DWORD64)(pages + 4096 + 64));
-            // Flags are the last completed compare's (r10 at compare = pages+4096 vs limit below).
-            CHECK((ctx.EFlags & CLZERO_ARITH_FLAGS) == (CLZERO_FLAG_CF | CLZERO_FLAG_PF | CLZERO_FLAG_SF));
+            // Flags are from the add r10, 64 immediately preceding the faulting clzero
+            // (pages+4096 + 64 = pages+4160): no carry, positive, low byte 0x40 has odd parity,
+            // so every arithmetic flag is clear -- unlike the previous compare (CF set).
+            CHECK((ctx.EFlags & CLZERO_ARITH_FLAGS) == 0);
             CHECK(all_bytes_eq(pages, 4096, 0x00));
             CHECK(all_bytes_eq(pages + 8192, 4096, 0x5A));
         }
@@ -482,6 +484,63 @@ void test_clzero() {
             CHECK(cpu_emulate_clzero(&ctx, code, 8192, &fault_addr));
             CHECK(ctx.Rip == (DWORD64)(code + 4107));
             CHECK(ctx.Rax == (DWORD64)(data + 128));
+            CHECK(all_bytes_eq(data, 128, 0x00));
+            CHECK(all_bytes_eq(data + 128, 64, 0x5A));
+            VirtualFree(code, 0, MEM_RELEASE);
+            VirtualFree(data, 0, MEM_RELEASE);
+        }
+    }
+
+    // Test 14: Pattern-2 partial fault flags come from the preceding add rP, 64, computed by
+    // hand here: first = data+1, one page completes (done = 4096), so at the faulting clzero
+    // rP goes data+4097 -> data+4161 (low byte 0x41: even parity -> PF; no carry/zero/sign).
+    // The previous compare (data+4097 vs data+12288) would give CF|SF instead.
+    {
+        u8* pages = (u8*)VirtualAlloc(nullptr, 3 * 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        CHECK(pages != nullptr);
+        if (pages) {
+            DWORD old = 0;
+            memset(pages, 0x5A, 3 * 4096);
+            CHECK(VirtualProtect(pages + 4096, 4096, PAGE_NOACCESS, &old) != 0);
+            CONTEXT ctx = {};
+            ctx.Rip = (DWORD64)(k_pat2 + 7);
+            ctx.Rax = (DWORD64)(pages + 1);
+            ctx.R10 = (DWORD64)(pages + 1 + 64);
+            ctx.R11 = (DWORD64)(pages + 12288);
+            u64 fault_addr = 0;
+            CHECK(!cpu_emulate_clzero(&ctx, k_pat2, sizeof(k_pat2), &fault_addr));
+            CHECK(fault_addr == (u64)(pages + 4096));
+            CHECK(ctx.Rip == (DWORD64)(k_pat2 + 7));
+            CHECK(ctx.Rax == (DWORD64)(pages + 4097));
+            CHECK(ctx.R10 == (DWORD64)(pages + 4161));
+            CHECK((ctx.EFlags & CLZERO_ARITH_FLAGS) == CLZERO_FLAG_PF);
+            CHECK(all_bytes_eq(pages, 4096, 0x00));
+            CHECK(all_bytes_eq(pages + 8192, 4096, 0x5A));
+            VirtualFree(pages, 0, MEM_RELEASE);
+        }
+    }
+
+    // Test 15: Bulk loop ending exactly on a page boundary before an inaccessible page: the
+    // chaining lookahead starts at the page-aligned ip and must not touch the next page.
+    {
+        u8* code = (u8*)VirtualAlloc(nullptr, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        u8* data = (u8*)VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        CHECK(code != nullptr && data != nullptr);
+        if (code && data) {
+            memset(code, 0xCC, 8192);
+            memcpy(code + 4096 - 12, k_pat1, 12); // the 12-byte pattern flush with the page end
+            DWORD old = 0;
+            CHECK(VirtualProtect(code + 4096, 4096, PAGE_NOACCESS, &old) != 0);
+            memset(data, 0x5A, 4096);
+            CONTEXT ctx = {};
+            ctx.Rip = (DWORD64)(code + 4096 - 12);
+            ctx.Rax = (DWORD64)data;
+            ctx.R10 = (DWORD64)(data + 128);
+            u64 fault_addr = 0;
+            CHECK(cpu_emulate_clzero(&ctx, code, 8192, &fault_addr));
+            CHECK(ctx.Rip == (DWORD64)(code + 4096));
+            CHECK(ctx.Rax == (DWORD64)(data + 128));
+            CHECK((ctx.EFlags & CLZERO_ARITH_FLAGS) == (CLZERO_FLAG_ZF | CLZERO_FLAG_PF));
             CHECK(all_bytes_eq(data, 128, 0x00));
             CHECK(all_bytes_eq(data + 128, 64, 0x5A));
             VirtualFree(code, 0, MEM_RELEASE);

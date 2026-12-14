@@ -230,8 +230,11 @@ static inline u32 clzero_nop_length(const u8* ip, const u8* end) {
 // that page, so it is readable, and reaching its end stops the scan (returns false) with the
 // caller resuming natively, where a following loop on the next page gets its own trap.
 static inline bool clzero_follows(const u8* ip, const u8* end) {
+    // Clamp by the page of the last decoded byte (ip - 1), not of ip: when a loop ends exactly
+    // on a page boundary ip is page-aligned and its own page is the next, possibly inaccessible
+    // one, which the scan must not touch; it returns false at the boundary instead.
     const u8* page_end =
-        (const u8*)(((uintptr_t)ip & ~(uintptr_t)(CLZERO_PAGE_SIZE - 1)) + CLZERO_PAGE_SIZE);
+        (const u8*)(((uintptr_t)(ip - 1) & ~(uintptr_t)(CLZERO_PAGE_SIZE - 1)) + CLZERO_PAGE_SIZE);
     const u8* scan_end = end < page_end ? end : page_end;
     for (u32 step = 0; step < CLZERO_MAX_SETUP_STEPS; step++) {
         if (ip >= scan_end)
@@ -366,12 +369,15 @@ static inline ClzeroBulkResult clzero_try_bulk_loop(const u8** io_ip, const u8* 
                                 }
                                 // Advance to the clzero of iteration `done / 64`: rax is that
                                 // iteration's pointer, rP one line ahead of it (its mov/add
-                                // already ran), flags from the previous iteration's compare.
+                                // already ran). Flags are from that add rP, 64, the instruction
+                                // immediately preceding this clzero -- not from the previous
+                                // iteration's compare, whose jb/mov/add sequence ends with the add.
                                 if (done) {
                                     regs[0] = first_addr + done;
                                     regs[rp] = first_addr + done + CLZERO_CACHE_LINE;
-                                    *io_flags = clzero_arith_flags(first_addr + done, limit,
-                                                                    first_addr + done - limit, true);
+                                    *io_flags = clzero_arith_flags(first_addr + done, CLZERO_CACHE_LINE,
+                                                                    first_addr + done + CLZERO_CACHE_LINE,
+                                                                    false);
                                     *io_executed += (u32)((done / CLZERO_CACHE_LINE) * 5);
                                 }
                                 return CLZERO_BULK_FAULT;
@@ -398,7 +404,10 @@ static inline bool cpu_emulate_clzero(CONTEXT* ctx, const u8* image_base, usize 
     const u8* image_end = image_base + image_size;
     const u8* ip = (const u8*)ctx->Rip;
     u32 flags = ctx->EFlags;
-    ClzeroPageCache page_cache = {};
+    // Seed the cache with the trap page: the CPU just fetched the clzero there to raise #UD, so
+    // it is readable without a query. A straddling instruction's next page is still checked by
+    // clzero_range_readable before any byte of it is read.
+    ClzeroPageCache page_cache = {(u64)(uintptr_t)ip & ~(u64)(CLZERO_PAGE_SIZE - 1), true};
     // First line base at which bulk zeroing may be attempted again. After a bulk fault the rest
     // of that page is finished line-by-line: retrying the bulk range per line would re-zero the
     // completed prefix of the page on every iteration.
