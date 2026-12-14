@@ -196,30 +196,6 @@ static IrVal write_miss_active(IrTranslator& x, bool whole_wave_call) {
     return ti_exec_cond(x);
 }
 
-// Per-lane predicate for election ballots: this lane's own bit of EXEC half `exec_reg` (the
-// uniform EXEC != 0 test ballots every lane alike and would elect an inactive lane 0).
-static IrVal write_miss_lane_pred(IrTranslator& x, IrVal read_only, u32 exec_reg) {
-    IrVal lane = x.t.wave_lanes > 32 ? x.band(x.lane, x.k(31)) : x.lane;
-    IrVal bit = x.band(ti_sgpr(x, exec_reg), x.shl(x.k(1), lane));
-    return x.land(read_only, x.ne(bit, x.k(0)));
-}
-
-// The lane that notes: the first ACTIVE lane (ballot of read_only and its own EXEC bit), never an
-// inactive lane 0. Whole-wave hoists in exact wave64 elect across both halves (the low half
-// first); per-half notes elect within their half, as do mesh subwaves (ti_ballot_for is
-// subwave-aware).
-static IrVal write_miss_first_active(IrTranslator& x, IrVal read_only, IrVal active,
-                                     bool whole_wave_call) {
-    if (whole_wave_call && x.t.exact && x.t.lanes == 2 && x.subwave_base == IR_NONE) {
-        IrVal lo = ti_ballot_for(x, write_miss_lane_pred(x, read_only, SRC_EXEC_LO));
-        IrVal hi = ti_ballot_for(x, write_miss_lane_pred(x, read_only, SRC_EXEC_HI));
-        return x.lor(ti_first_in_ballot(x, lo),
-                     x.land(x.eq(lo, x.k(0)), ti_first_in_ballot(x, hi)));
-    }
-    return ti_first_active_lane(
-        x, write_miss_lane_pred(x, read_only, SRC_EXEC_LO + lane_mask_part(x.t)));
-}
-
 // Before a store or atomic (at code offset `site`) through the heap buffer descriptor in `reg`: where the
 // slot's shadow record says the host registered the view's memory for GPU reads only
 // (SHADER_SHADOW_READ_ONLY) and any lane runs the instruction, the wave's first active lane notes the
@@ -232,12 +208,22 @@ static void note_read_only_store(IrTranslator& x, u32 reg, u32 site, bool whole_
     if (ir_const_value(x.m, active, &c) && !c)
         return;
     IrVal descriptor = ti_sgpr(x, reg);
-    // Dedup key: the whole-wave active in exact wave64, so a hoisted typed-run note (or an atomic
-    // in one half) and a per-half note for the same descriptor share one wave count. EXEC writes
-    // between stores change this SSA (and ti_emit_one flushes the cache), so no dedup spans them.
-    IrVal key_active = active;
-    if (x.t.exact && x.t.lanes == 2 && x.subwave_base == IR_NONE)
-        key_active = write_miss_active(x, true);
+    // Dedup key: outside exact 2-lane wave64, the EXEC register value itself, not the `active`
+    // predicate computed from it (its SSA id is rebuilt in every block a store's EXEC guard
+    // creates, which would miss the dedup and double-count single-lane stores). Exact 2-lane
+    // wave64 keeps the original whole-wave predicate key and its split per-half semantics: a
+    // stable (LO, HI) pair cached by one half's note could suppress the other half's note when
+    // this half is inactive at run time, and per-half loop bodies must each note. EXEC writes
+    // between stores change the key (and ti_emit_one flushes the cache), so no dedup spans them.
+    IrVal key_exec_lo;
+    IrVal key_exec_hi;
+    if (x.t.exact && x.t.lanes == 2 && x.subwave_base == IR_NONE) {
+        key_exec_lo = write_miss_active(x, true);
+        key_exec_hi = key_exec_lo;
+    } else {
+        key_exec_lo = ti_sgpr(x, SRC_EXEC_LO + lane_mask_part(x.t));
+        key_exec_hi = key_exec_lo;
+    }
     bool can_cache = !x.element_forced && !x.view_forced && x.guard_join == IR_NO_BLOCK;
     if (can_cache) {
         if (x.write_miss_cache_block != x.block + 1) {
@@ -246,17 +232,34 @@ static void note_read_only_store(IrTranslator& x, u32 reg, u32 site, bool whole_
         }
         for (u32 i = 0; i < x.write_miss_cache_count; i++)
             if (x.write_miss_cache_descriptor[i] == descriptor &&
-                x.write_miss_cache_exec[i] == key_active)
+                x.write_miss_cache_exec[i] == key_exec_lo && x.write_miss_cache_exec2[i] == key_exec_hi)
                 return;
         if (x.write_miss_cache_count < TI_MAX_WRITE_MISS_CACHE) {
             x.write_miss_cache_descriptor[x.write_miss_cache_count] = descriptor;
-            x.write_miss_cache_exec[x.write_miss_cache_count++] = key_active;
+            x.write_miss_cache_exec[x.write_miss_cache_count] = key_exec_lo;
+            x.write_miss_cache_exec2[x.write_miss_cache_count++] = key_exec_hi;
         }
     }
     IrVal read_only = x.ne(x.band(shadow_kind_dword(x, reg), x.k(SHADER_SHADOW_READ_ONLY)), x.k(0));
-    IrVal elected = write_miss_first_active(x, read_only, active, whole_wave_call);
-    ti_begin_guard(x, ti_wave_any(x, x.land(read_only, active)));
-    IrBlock first = ir_block(x.m), owned = ir_block(x.m), join = ir_block(x.m);
+    // One predicate serves both tests below: `active` is EXEC (both halves for a whole-wave
+    // hoist, this half's otherwise, see write_miss_active), held as a per-lane broadcast mask
+    // (0 or all ones, as ti_exec_cond tests), so a lane runs this store through a read-only
+    // view iff `pred` -- exactly the lanes the first-active election must choose among, never
+    // an inactive lane 0.
+    IrVal pred = x.land(read_only, active);
+    IrVal any = ti_wave_any(x, pred);
+    ti_flush_lazy_vgprs(x);
+    IrBlock hit = ir_block(x.m), first = ir_block(x.m), owned = ir_block(x.m), join = ir_block(x.m);
+    ir_cbr(x.m, any, hit, join);
+    ir_seal(x.m, hit);
+    ir_set_block(x.m, hit);
+    // `any` is wave-uniform (subwave-uniform under mesh_subwave, where each subwave elects its
+    // own lane), so every lane of the wave/subwave enters `hit` together and the election's
+    // ballot/prefix count there sees the whole wave. Sinking it into `hit` keeps
+    // WavePrefixBitCount (v_mbcnt) off the common read-write store path. This is not a
+    // ti_begin_guard guard (guard_join stays clear, so outside_guard does not reject the
+    // election); lazy VGPRs were flushed above, as ti_begin_guard would.
+    IrVal elected = ti_first_active_lane(x, pred);
     ir_cbr(x.m, elected, first, join);
     ir_seal(x.m, first);
     ir_set_block(x.m, first);
@@ -279,7 +282,6 @@ static void note_read_only_store(IrTranslator& x, u32 reg, u32 site, bool whole_
     ir_br(x.m, join);
     ir_seal(x.m, join);
     ir_set_block(x.m, join);
-    ti_end_guard(x);
 }
 
 // Every cube view is a cube array on desktop (see k_texture_types in translate_memory.cpp); read-write views

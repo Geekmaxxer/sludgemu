@@ -255,6 +255,7 @@ struct IrTranslator {
     u32 write_miss_cache_count;
     IrVal write_miss_cache_descriptor[TI_MAX_WRITE_MISS_CACHE];
     IrVal write_miss_cache_exec[TI_MAX_WRITE_MISS_CACHE];
+    IrVal write_miss_cache_exec2[TI_MAX_WRITE_MISS_CACHE];
     // Constant data in the code read at run-time offsets: a local array per pool (t.pc_pools), ~0u where
     // every read is at a known offset.
     IrArray pc_array[SHADER_MAX_PC_POOLS];

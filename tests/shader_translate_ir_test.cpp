@@ -11,6 +11,7 @@
 
 #include "dxil_test_gpu.h"
 #include "shader/dxil/dxil_from_ir.h"
+#include "shader/dxil_ops.h"
 #include "shader/rdna.h"
 #include "shader/text.h"
 #include "shader/translate_ir.h"
@@ -497,11 +498,12 @@ static const u32 k_mul_zero[] = {
 };
 
 static bool translate_with(IrModule* ir, const u32* code, u32 size, const ShaderInfo& info, bool stub_memory,
-                           IrShaderDesc* desc, TranslatedShader* out, Text* dump, bool precise = false) {
+                           IrShaderDesc* desc, TranslatedShader* out, Text* dump, bool precise = false,
+                           ShaderTarget target = {32, 32}) {
     IrTranslateOptions options = {};
     options.stub_memory = stub_memory;
     options.precise = precise;
-    bool ok = shader_translate_ir(code, size, info, {32, 32}, ir, desc, out, &options);
+    bool ok = shader_translate_ir(code, size, info, target, ir, desc, out, &options);
     if (!ok)
         return false;
     char error[256];
@@ -524,6 +526,31 @@ static u32 count(const Text& text, const char* what) {
     for (const char* p = text.data ? strstr(text.data, what) : nullptr; p; p = strstr(p + 1, what))
         n++;
     return n;
+}
+
+// Whether a block holding dx.op `want_op` is a conditional-branch successor of a (different) block
+// holding dx.op `from_op`: `want_op` then runs only behind that branch. Read off the IR blocks, so
+// dump text formatting cannot make the check brittle.
+static bool dxop_behind_branch(IrModule* ir, u32 from_op, u32 want_op) {
+    auto has_dxop = [&](IrBlock b, u32 op) {
+        for (u32 i = 0; i != ir_inst_count(ir, b); i++) {
+            IrInstView in = ir_inst(ir, b, i);
+            if (in.opcode == IR_OP_DXOP && in.aux == op)
+                return true;
+        }
+        return false;
+    };
+    for (u32 b = 0; b != ir_block_count(ir); b++) {
+        if (!has_dxop(b, from_op))
+            continue;
+        IrInstView term = ir_inst(ir, b, ir_inst_count(ir, b) - 1);
+        if (term.opcode != IR_OP_CBR)
+            continue;
+        for (u32 s = 0; s != term.block_count; s++)
+            if (term.blocks[s] != b && has_dxop(term.blocks[s], want_op))
+                return true;
+    }
+    return false;
 }
 
 static bool declares(const IrShaderDesc& desc, DxilResourceClass resource_class, u32 space) {
@@ -958,6 +985,12 @@ static void test_loop_caps(IrModule* ir, IrShaderDesc* desc, TranslatedShader* o
     CHECK(count(*dump, "i32 9)") == 1 && count(*dump, "i32 0x3010000)") == 1);
     CHECK(out->uses_miss_record && declares(*desc, DXIL_CLASS_UAV, SHADER_DIRECTORY_SPACE));
     CHECK(count(*dump, "ret void") == 2); // the program's end and the capped wave's
+    // Native wave64: the same cap note, its election by one prefix count across all 64 lanes.
+    CHECK(translate_with(ir, k_loop_data, sizeof(k_loop_data), wave64_info(), false, desc, out, dump, false,
+                         {32, 64}));
+    CHECK(count(*dump, "waveIsFirstLane") == 0 && count(*dump, "wavePrefixOp") == 1 &&
+          count(*dump, "atomicCompareExchange") == 3 && count(*dump, "atomicBinOp") == 1);
+    CHECK(count(*dump, ", 0x10000\n") == 1 && count(*dump, "ret void") == 2 && out->uses_miss_record);
     // The fixed loop runs its 10 times as the program says: no counter, no note, no miss record.
     CHECK(translate(ir, k_loop_fixed, sizeof(k_loop_fixed), false, desc, out, dump));
     CHECK(count(*dump, "icmp ult i32") == 1 && count(*dump, "waveIsFirstLane") == 0 &&
@@ -1429,6 +1462,39 @@ static void test_write_miss_hoist_and_dedup(IrModule* ir, IrShaderDesc& desc, Tr
     CHECK(count(dump, "atomicCompareExchange") == 3 && count(dump, "atomicBinOp") == 1 &&
           out.uses_miss_record);
     check_dxil("write_miss_exec_lo_zero");
+
+    // Native-only variant of k_exec_lo_zero with a second store through the same descriptor (case 7
+    // below): exact 2-lane mode keeps split per-half checks for such a pair, native dedup shares one.
+    static const u32 k_exec_lo_zero_two_stores[] = {
+        0xbe8c0302,             // s_mov_b32 s12, s2
+        0xbe8d0380,             // s_mov_b32 s13, 0
+        0xf4080406, 0xfa000000, // s_load_dwordx4 s[16:19], s[12:13], 0x0
+        0xd7650001, 0x020100c1, // v_mbcnt_lo_u32_b32 v1, -1, 0 (reads exec_lo: a wave64 program)
+        0xd7660001, 0x020202c1, // v_mbcnt_hi_u32_b32 v1, -1, v1 (reads exec_hi)
+        0x34040282,             // v_lshlrev_b32_e32 v2, 2, v1
+        0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+        0xbefe04c1,             // s_mov_b64 exec, -1 (a 64-bit EXEC operand: proves wave64)
+        0xbefe0380,             // s_mov_b32 exec_lo, 0
+        0xe0701000, 0x80040402, // buffer_store_dword v4, v2, s[16:19], 0 offen
+        0xe0701004, 0x80040402, // buffer_store_dword v4, v2, s[16:19], 0 offen offset:4
+        END,
+    };
+
+    // 7. Native wave64 ({32, 64}) with constant EXEC_LO=0 elects via WavePrefixBitCount rather than
+    // splitting a two-half ballot (which aliases lane 0/32 and triggers an RDNA 4 SCC miscompile).
+    // The two stores share one check (3 CAS + 1 ADD, not 6 + 2): native dedup keys on the EXEC
+    // values, so the first store's EXEC guard (which rebuilds the active predicate in a new block)
+    // cannot defeat it. Prefix counts are not asserted (the mbcnt instructions may add their own);
+    // placement behind the wave-any branch is checked structurally below.
+    ShaderTarget w64_target = {32, 64};
+    CHECK(translate_with(ir, k_exec_lo_zero_two_stores, sizeof(k_exec_lo_zero_two_stores), w64, false,
+                         &desc, &out, &dump, false, w64_target));
+    CHECK(count(dump, "atomicCompareExchange") == 3 && count(dump, "atomicBinOp") == 1 &&
+          count(dump, "waveIsFirstLane") == 0 && out.uses_miss_record);
+    // The prefix election sits behind the wave-any branch (the cold hit block), not on the entry
+    // path every read-write store pays for.
+    CHECK(dxop_behind_branch(ir, DXOP_WaveAnyTrue, DXOP_WavePrefixBitCount));
+    check_dxil("write_miss_exec_lo_zero_native_w64");
 
     if (validator)
         validator->Release();

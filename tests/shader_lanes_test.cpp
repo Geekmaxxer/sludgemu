@@ -2469,16 +2469,13 @@ static bool test_write_miss_gpu(GpuBench& b, ShaderInfo info) {
     ok &= write_miss_case(b, "write miss lane0 off", k_lane0_off, sizeof(k_lane0_off), info,
                           WRITE_MISS_RAW_SLOT, 2, 0x30);
     static const u32 k_half_lo_off[] = {
-        0xbe830380,
-        0xf4080301, 0xfa000000u | (WRITE_MISS_RAW_SLOT * 32u),
-        0xd7650001, 0x020100c1,
-        0xd7660001, 0x020202c1,
-        0x34040282,
-        0x7e080201,
+        0xbe830380, 0xf4080301, 0xfa000000u | (WRITE_MISS_RAW_SLOT * 32u),
+        0xd7650001, 0x020100c1, 0xd7660001,
+        0x020202c1, 0x34040282, 0x7e080201,
         0xbf8cc07f,
-        0x7d8802a8,                   // 0x28 v_cmp_gt_u32 vcc, 40, v1 (runtime mask: lanes 41+ only)
-        0xbe8a246a,                   // 0x2c s_and_saveexec_b64 s[10:11], vcc
-        0xe0701000, 0x80030402,       // 0x30 buffer_store_dword
+        0x7d8202a8,             // 0x28 v_cmp_lt_u32 vcc, 40, v1 (runtime mask: lanes 41+ only)
+        0xbe8a246a,             // 0x2c s_and_saveexec_b64 s[10:11], vcc
+        0xe0701000, 0x80030402, // 0x30 buffer_store_dword
         0xbf810000,
     };
     ok &= write_miss_case(b, "write miss half0 off", k_half_lo_off, sizeof(k_half_lo_off), info,
@@ -2619,9 +2616,11 @@ static bool test_write_miss_gpu(GpuBench& b, ShaderInfo info) {
         0xbf85fffb,                   // 0x3c s_cbranch_scc1 (to 0x2c)
         0xbf810000,
     };
-    // The loop body is emitted per half, so each half's copy notes once per iteration.
-    ok &= write_miss_case(b, "write miss loop x3", k_loop3, sizeof(k_loop3), info,
-                          WRITE_MISS_RAW_SLOT, 6, 0x2c);
+    // In 2-lane-per-thread wave64 (wave32 desktop) the loop body is emitted per half (2 * 3 = 6 notes);
+    // in native wave64 (1 lane per desktop thread) the single body notes once per iteration (3 notes).
+    bool native_w64 = b.target.wave_min != 0 && b.target.wave_max >= 64; // wave_min is 32 or 64
+    ok &= write_miss_case(b, "write miss loop x3", k_loop3, sizeof(k_loop3), info, WRITE_MISS_RAW_SLOT,
+                          native_w64 ? 3u : 6u, 0x2c);
     return ok;
 }
 
