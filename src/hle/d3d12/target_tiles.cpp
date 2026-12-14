@@ -38,6 +38,7 @@ struct TargetTexture {
     u32 standard_mips;           // mips with tiles of their own; the rest are packed per slice
     u32 slices;                  // array slices of the desktop texture (1 for 3D textures)
     D3D12_BARRIER_LAYOUT layout; // the desktop texture was created in
+    volatile long active;        // 1 once touched by GPU work or an active same-class sibling
     bool stale;                  // tiles to resolve before the next submission
     bool initialized;            // resolved once (render target and depth: fresh regions discarded)
     bool resolved;               // resolved once: its keys are known
@@ -59,6 +60,7 @@ static struct {
     bool enabled;
     TargetTexture** entries; // sorted by start
     u32 count;
+    u32 active_count;
     u32 capacity;
     u64 max_size;        // of any texture so far: how far before a change textures can reach it
     volatile long stale; // textures to resolve
@@ -112,6 +114,10 @@ static struct {
 } g_targets = {SRWLOCK_INIT};
 
 #define ALIAS_KNOWN (1ull << 63)
+
+// Lock-free fast-path bitset of activated target IDs (for target_tiles_touch_id).
+#define ACTIVE_ID_BITS 16384u
+static volatile long g_active_ids[ACTIVE_ID_BITS / 32];
 
 // --- tiles -------------------------------------------------------------------------------------------
 
@@ -623,7 +629,8 @@ static TargetTexture* make_texture(ConsoleResource* r, ID3D12Resource* texture, 
     t->mips = mips;
     t->standard_mips = standard;
     t->slices = slices;
-    t->stale = true;
+    t->active = 0;
+    t->stale = false;
     t->resolved = false;
     t->alias_state = 0;
     t->regions = (TargetRegion*)(t + 1);
@@ -658,6 +665,33 @@ static TargetTexture* make_texture(ConsoleResource* r, ID3D12Resource* texture, 
         return nullptr;
     }
     return t;
+}
+
+// Activates `t` (scheduling tile resolution before the next submission) along with any untouched
+// same-class siblings at the same title address so they share the same pool tiles (0 extra VRAM).
+// Lock held exclusively.
+static void activate_one_locked(TargetTexture* t) {
+    if (t->active)
+        return;
+    t->active = 1;
+    g_targets.active_count++;
+    if (t->id < ACTIVE_ID_BITS)
+        InterlockedOr(&g_active_ids[t->id / 32], 1L << (t->id % 32));
+    if (!t->stale) {
+        t->stale = true;
+        InterlockedIncrement(&g_targets.stale);
+    }
+}
+
+static void activate_locked(TargetTexture* t) {
+    if (t->active)
+        return;
+    activate_one_locked(t);
+    for (u32 i = lower_bound(t->start); i < g_targets.count && g_targets.entries[i]->start == t->start; i++) {
+        TargetTexture* s = g_targets.entries[i];
+        if (s != t && !s->active && s->klass == t->klass)
+            activate_one_locked(s);
+    }
 }
 
 bool target_tiles_add(ConsoleResource* r, ID3D12Resource* texture, const D3D12_RESOURCE_DESC1& desc,
@@ -704,9 +738,42 @@ bool target_tiles_add(ConsoleResource* r, ID3D12Resource* texture, const D3D12_R
     g_targets.count++;
     g_targets.max_size = info.SizeInBytes > g_targets.max_size ? info.SizeInBytes : g_targets.max_size;
     r->target = t;
-    InterlockedIncrement(&g_targets.stale);
+    // If an active sibling of the same class already exists at this address, activate immediately so
+    // `t` maps the class's live tiles (0 extra VRAM).
+    for (u32 i = lower_bound(t->start); i < g_targets.count && g_targets.entries[i]->start == t->start; i++) {
+        TargetTexture* s = g_targets.entries[i];
+        if (s != t && s->active && s->klass == t->klass) {
+            activate_one_locked(t);
+            break;
+        }
+    }
     ReleaseSRWLockExclusive(&g_targets.lock);
     return true;
+}
+
+void target_tiles_touch(const ConsoleResource* r) {
+    TargetTexture* t = r ? *(TargetTexture* const volatile*)&r->target : nullptr;
+    if (!t || *(const volatile long*)&t->active)
+        return;
+    AcquireSRWLockExclusive(&g_targets.lock);
+    t = r->target;
+    if (t && !t->active)
+        activate_locked(t);
+    ReleaseSRWLockExclusive(&g_targets.lock);
+}
+
+static TargetTexture* find_live(u32 id);
+
+void target_tiles_touch_id(u32 id) {
+    if (!id)
+        return;
+    if (id < ACTIVE_ID_BITS && (*(const volatile long*)&g_active_ids[id / 32] & (1L << (id % 32))))
+        return;
+    AcquireSRWLockExclusive(&g_targets.lock);
+    TargetTexture* t = find_live(id);
+    if (t && !t->active)
+        activate_locked(t);
+    ReleaseSRWLockExclusive(&g_targets.lock);
 }
 
 void target_tiles_remove(ConsoleResource* r) {
@@ -722,6 +789,8 @@ void target_tiles_remove(ConsoleResource* r) {
         g_targets.count--;
         break;
     }
+    if (t->active)
+        g_targets.active_count--;
     if (t->stale) {
         t->stale = false;
         InterlockedDecrement(&g_targets.stale);
@@ -777,7 +846,7 @@ static void on_mapping_changed(const u8* base, u64 size) {
         TargetTexture* t = g_targets.entries[i - 1];
         if (t->start + g_targets.max_size <= start)
             break; // nothing starting this early reaches the change
-        if (t->start + t->size <= start || t->stale)
+        if (!t->active || t->start + t->size <= start || t->stale)
             continue;
         t->stale = true;
         InterlockedIncrement(&g_targets.stale);
@@ -1119,6 +1188,7 @@ static void report_activations() {
 void target_tiles_usage(TargetTileUsage* out) {
     AcquireSRWLockShared(&g_targets.lock);
     out->textures = g_targets.count;
+    out->active = g_targets.active_count;
     out->shared = (u64)g_targets.shared.live * GPU_TILE_SIZE;
     out->own = g_targets.own_tiles * GPU_TILE_SIZE;
     out->referenced = g_targets.references * GPU_TILE_SIZE;

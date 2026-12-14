@@ -213,8 +213,10 @@ void list_targets_draw(ConsoleCommandList* self) {
 
 void list_targets_clear(ConsoleCommandList* self, u64 console_handle, bool depth) {
     TargetViewInfo info;
-    if (self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE || !view_target_info(console_handle, &info) ||
-        !info.target)
+    if (!view_target_info(console_handle, &info) || !info.target)
+        return;
+    target_tiles_touch_id(info.target);
+    if (self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE)
         return;
     // A clear writes even through a read-only depth view.
     PendingWrite w;
@@ -243,7 +245,10 @@ static u32 description_mips(const D3D12_RESOURCE_DESC1& d) {
 
 void list_targets_copy(ConsoleCommandList* self, void* dst, u32 subresource, TargetWriteKind kind) {
     const ConsoleResource* r = (const ConsoleResource*)dst;
-    if (!r || !r->target || self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE)
+    if (!r || !r->target)
+        return;
+    target_tiles_touch(r);
+    if (self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE)
         return;
     PendingWrite w;
     w.target = target_tiles_id(r);
@@ -277,7 +282,10 @@ void list_targets_copy(ConsoleCommandList* self, void* dst, u32 subresource, Tar
 
 void list_targets_layer_copy(ConsoleCommandList* self, const ConsoleResource* r, const TargetRange& range,
                              D3D12_BARRIER_LAYOUT layout) {
-    if (!r || !r->target || self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE)
+    if (!r || !r->target)
+        return;
+    target_tiles_touch(r);
+    if (self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE)
         return;
     PendingWrite w;
     w.target = target_tiles_id(r);

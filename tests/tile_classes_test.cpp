@@ -4,6 +4,7 @@
 
 #include "gpu/shared_tiles.h"
 #include "gpu/tile_classes.h"
+#include "hle/d3d12/target_tiles.h"
 #include "test.h"
 
 static D3D12_RESOURCE_DESC1 target_desc(DXGI_FORMAT format, u64 width, u32 height) {
@@ -110,8 +111,30 @@ static void test_owners() {
     tile_class_map_free(&m);
 }
 
+static void test_direct_uav_layouts() {
+    CHECK(target_tiles_layout_allows_uav(D3D12_BARRIER_LAYOUT_COMMON));
+    CHECK(target_tiles_layout_allows_uav(D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON));
+    CHECK(target_tiles_layout_allows_uav(D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON));
+    CHECK(target_tiles_layout_allows_uav(D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS));
+    CHECK(target_tiles_layout_allows_uav(D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS));
+    CHECK(target_tiles_layout_allows_uav(D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS));
+
+    CHECK(!target_tiles_layout_allows_uav(D3D12_BARRIER_LAYOUT_UNDEFINED));
+    CHECK(!target_tiles_layout_allows_uav(D3D12_BARRIER_LAYOUT_RENDER_TARGET));
+    CHECK(!target_tiles_layout_allows_uav(D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE));
+    CHECK(!target_tiles_layout_allows_uav(D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ));
+    CHECK(!target_tiles_layout_allows_uav(D3D12_BARRIER_LAYOUT_SHADER_RESOURCE));
+    CHECK(!target_tiles_layout_allows_uav(D3D12_BARRIER_LAYOUT_GENERIC_READ));
+    CHECK(!target_tiles_layout_allows_uav(D3D12_BARRIER_LAYOUT_COPY_DEST));
+    CHECK(!target_tiles_layout_allows_uav(D3D12_BARRIER_LAYOUT_COPY_SOURCE));
+    CHECK(!target_tiles_layout_allows_uav(D3D12_BARRIER_LAYOUT_RESOLVE_DEST));
+    CHECK(!target_tiles_layout_allows_uav(D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE));
+    CHECK(D3D12_BARRIER_LAYOUT_PRESENT == D3D12_BARRIER_LAYOUT_COMMON);
+}
+
 void test_tile_classes() {
     test_classes();
     test_holders();
     test_owners();
+    test_direct_uav_layouts();
 }

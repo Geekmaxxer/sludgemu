@@ -1928,9 +1928,9 @@ void console_memory_report(const char* why) {
               (unsigned long long)(tex_used >> 20), (unsigned long long)(tex_reserved >> 20), tex_reclaimed);
     }
     LOG_I("d3d12",
-          "memory:   render target tiles: %u textures; %llu MiB shared through title memory + %llu MiB their "
-          "own; %llu MiB as textures of their own; acceleration structures %llu MiB",
-          targets.textures, targets.shared >> 20, targets.own >> 20, targets.referenced >> 20,
+          "memory:   render target tiles: %u/%u active textures; %llu MiB shared through title memory + %llu "
+          "MiB their own; %llu MiB as textures of their own; acceleration structures %llu MiB",
+          targets.active, targets.textures, targets.shared >> 20, targets.own >> 20, targets.referenced >> 20,
           rt_structures_bytes() >> 20);
     LOG_I("d3d12",
           "memory:   views of placed memory at render target, depth and UAV textures (so far): %ld show the "

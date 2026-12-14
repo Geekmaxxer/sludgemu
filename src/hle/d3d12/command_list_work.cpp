@@ -18,6 +18,7 @@
 #include "hle/d3d12/command_list.h"
 #include "hle/d3d12/deferred_dispatch.h"
 #include "hle/d3d12/placed_targets.h"
+#include "hle/d3d12/target_tiles.h"
 #include "hle/d3d12/texture_sync.h"
 
 static D3D12_GPU_VIRTUAL_ADDRESS translate(u64 address, u64 size, GpuAccess access, GpuAddress* out,
@@ -782,8 +783,12 @@ static void WINAPI list_copy_texture_region(ConsoleCommandList* self, const D3D1
         LOG_W_ONCE("d3d12", "CopyTextureRegion with a resource without desktop backing skipped");
         return;
     }
-    if (dst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX)
+    if (dst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
+        target_tiles_touch((const ConsoleResource*)dst->pResource);
         list_targets_copy(self, dst->pResource, dst->SubresourceIndex, TARGET_WRITE_COPY);
+    }
+    if (src->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX)
+        target_tiles_touch((const ConsoleResource*)src->pResource);
     self->desktop->CopyTextureRegion(&d, x, y, z, &s, box);
     if (dst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
         PlacedCopy c = {PLACED_COPY_REGION, dst->SubresourceIndex, x, y, z, &s, box};
@@ -806,6 +811,8 @@ static void WINAPI list_copy_resource(ConsoleCommandList* self, void* dst, void*
     if (dr->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
         self->desktop->CopyBufferRegion(d, dst_base, s, src_base, dr->desc.Width);
     } else {
+        target_tiles_touch(dr);
+        target_tiles_touch((const ConsoleResource*)src);
         list_targets_copy(self, dst, ~0u, TARGET_WRITE_COPY);
         self->desktop->CopyResource(d, s);
         PlacedCopy c = {PLACED_COPY_RESOURCE};
@@ -846,6 +853,8 @@ static void WINAPI list_resolve_subresource(ConsoleCommandList* self, void* dst,
     ID3D12Resource* d = list_resource(dst, &base, GPU_WRITE);
     ID3D12Resource* s = list_resource(src, &base, GPU_READ);
     if (d && s && format_desktop(format) != DXGI_FORMAT_UNKNOWN) {
+        target_tiles_touch((const ConsoleResource*)dst);
+        target_tiles_touch((const ConsoleResource*)src);
         list_targets_copy(self, dst, dst_subresource, TARGET_WRITE_RESOLVE);
         self->desktop->ResolveSubresource(d, dst_subresource, s, src_subresource, format_desktop(format));
         PlacedCopy c = {PLACED_RESOLVE, dst_subresource};
@@ -868,6 +877,8 @@ static void WINAPI list_resolve_subresource_region(ConsoleCommandList* self, voi
         LOG_W_ONCE("d3d12", "ResolveSubresourceRegion without desktop textures or format %d skipped", format);
         return;
     }
+    target_tiles_touch((const ConsoleResource*)dst);
+    target_tiles_touch((const ConsoleResource*)src);
     list_targets_copy(self, dst, dst_subresource, TARGET_WRITE_RESOLVE);
     self->desktop->ResolveSubresourceRegion(d, dst_subresource, x, y, s, src_subresource, rect,
                                             format_desktop(format), mode);
@@ -992,6 +1003,9 @@ static bool uav_clear_args(ConsoleCommandList* self, D3D12_GPU_DESCRIPTOR_HANDLE
                            ID3D12Resource** out_resource) {
     u64 base;
     *out_resource = list_resource(resource, &base, GPU_WRITE);
+    if (*out_resource && resource &&
+        ((const ConsoleResource*)resource)->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+        target_tiles_touch((const ConsoleResource*)resource);
     // A depth texture's UAV views are its twin's (see depth_twins.h), so its clears are too.
     ID3D12Resource* twin = *out_resource ? console_depth_twin((ConsoleResource*)resource) : nullptr;
     if (twin)
@@ -1033,8 +1047,10 @@ static void WINAPI list_discard_resource(ConsoleCommandList* self, void* resourc
         return;
     u64 base;
     ID3D12Resource* d = list_resource(resource, &base, GPU_READ);
-    if (d)
+    if (d) {
+        target_tiles_touch(r);
         self->desktop->DiscardResource(d, region);
+    }
 }
 
 // --- memory writes -----------------------------------------------------------------------------------

@@ -36,10 +36,32 @@ void target_tiles_init();
 bool target_tiles_eligible(const ConsoleResource* r);
 
 // Registers `texture`, a reserved texture just created for `r` from the desktop description `desc` in
-// `layout`; its tiles are mapped before the next title submission. Takes a reference of its own. False
-// (logged) if its tiles can't be followed: the caller makes a whole texture instead.
+// `layout`; its tiles stay unmapped (Tier 2+ reads return zeros) until first GPU use (`target_tiles_touch`)
+// or an active same-class sibling shares its memory, then are mapped before the next title submission.
+// Takes a reference of its own. False (logged) if its tiles can't be followed: the caller makes a whole
+// texture instead.
 bool target_tiles_add(ConsoleResource* r, ID3D12Resource* texture, const D3D12_RESOURCE_DESC1& desc,
                       D3D12_BARRIER_LAYOUT layout);
+
+// Marks `r` (or target texture `id`) as used so its tiles are resolved and mapped before the next
+// submission; also activates untouched same-class siblings at the same address. Lock-free once active.
+void target_tiles_touch(const ConsoleResource* r);
+void target_tiles_touch_id(u32 id);
+
+// Whether `layout` allows unordered access writes without a preceding texture barrier.
+inline bool target_tiles_layout_allows_uav(D3D12_BARRIER_LAYOUT layout) {
+    switch (layout) {
+    case D3D12_BARRIER_LAYOUT_COMMON:
+    case D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON:
+    case D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON:
+    case D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS:
+    case D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS:
+    case D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS:
+        return true;
+    default:
+        return false;
+    }
+}
 
 // Before the resource is destroyed: its tiles go back (once the GPU is done with them).
 void target_tiles_remove(ConsoleResource* r);
@@ -110,6 +132,7 @@ void target_tiles_count(TargetCounter counter, u32 n);
 
 struct TargetTileUsage {
     u32 textures;
+    u32 active;     // textures touched and resolved/scheduled for tile mapping
     u64 shared;     // bytes of tiles named by title memory, each counted once
     u64 own;        // bytes of tiles of one texture's own
     u64 referenced; // bytes the same tiles would take as textures of their own

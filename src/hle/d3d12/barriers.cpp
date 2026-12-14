@@ -11,6 +11,7 @@
 #include "gpu/gpu.h"
 #include "gpu/frame_dump.h"
 #include "hle/d3d12/target_readback.h"
+#include "hle/d3d12/target_tiles.h"
 #include "gpu/shader_programs.h"
 #include "hle/d3d12/command_list.h"
 #include "hle/d3d12/command_fixups.h"
@@ -625,6 +626,7 @@ static bool add_transition(BarrierBatch* b, const D3D12_RESOURCE_TRANSITION_BARR
         add_batch_buffer_barrier(b, o);
         return false;
     }
+    target_tiles_touch(r);
     D3D12_BARRIER_LAYOUT before = console_layout_from_state(t.StateBefore);
     D3D12_BARRIER_LAYOUT after = console_layout_from_state(t.StateAfter);
     D3D12_TEXTURE_BARRIER o;
@@ -679,6 +681,8 @@ static void add_uav_barrier(BarrierBatch* b, const D3D12_RESOURCE_UAV_BARRIER& u
         add_batch_buffer_barrier(b, o);
         return;
     }
+    if (r && r->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+        target_tiles_touch(r);
     b->uav_global = true;
 }
 
@@ -843,6 +847,7 @@ void console_record_barrier_groups(ConsoleCommandList* self, u32 count, const D3
                     LOG_W_ONCE("d3d12", "Barrier: texture without desktop backing skipped");
                     continue;
                 }
+                target_tiles_touch(r);
                 b.LayoutBefore = console_texture_layout(r, console_desktop_layout(b.LayoutBefore));
                 b.LayoutAfter = console_texture_layout(r, console_desktop_layout(b.LayoutAfter));
                 check_depth_read_queue(self, b.LayoutBefore, b.LayoutAfter);

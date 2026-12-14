@@ -10,6 +10,7 @@
 #include "gpu/gpu_window.h"
 #include "gpu/texture_untile.h"
 #include "hle/d3d12/d3d12_objects.h"
+#include "hle/d3d12/target_tiles.h"
 
 // Textures registered at once: titles map few GPU-written textures (readback of small results).
 #define READBACK_SLOTS 256
@@ -151,6 +152,7 @@ void target_readback_register(ConsoleResource* r) {
     AcquireSRWLockExclusive(&g_rb.lock);
     u32 slot = heap_ready() && !r->readback ? take_slot() : ~0u;
     if (slot != ~0u) {
+        target_tiles_touch(r);
         D3D12_SHADER_RESOURCE_VIEW_DESC v = {};
         v.Format = view;
         v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;

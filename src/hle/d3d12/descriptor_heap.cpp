@@ -18,6 +18,7 @@
 #include "gpu/upload_attempt.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/d3d12_tables.h"
+#include "hle/d3d12/target_tiles.h"
 #include "hle/d3d12/view_records.h"
 #include "hle/d3d12/views.h"
 #include "hle/xmem/xmem.h"
@@ -1259,6 +1260,24 @@ static bool prepare_shown_slot(ConsoleDescriptorHeap* heap, u32 desktop_index, u
 // keeping that record alive while it does (see ConsoleDescriptorHeap::shown). Returns false only if a
 // non-zero `id` could not be referenced (already dead), in which case `heap->shown[desktop_index]` is set
 // to 0 and the caller must write a null view.
+// A texture created in a UAV-compatible layout (COMMON / UNORDERED_ACCESS) could legally be written via
+// a shader-visible UAV descriptor without a preceding texture barrier; activate its tiles when shown.
+static void touch_direct_uav_target(const ViewKey& key) {
+    if ((key.view & ~VIEW_KEY_PERMANENT_RES) != VIEW_KEY_UAV || !(key.type_word & DESCRIPTOR_MARKER_IMAGE) ||
+        !key.keeper)
+        return;
+    const ConsoleResource* res = (const ConsoleResource*)key.keeper;
+    if (res->target && target_tiles_layout_allows_uav(res->initial_layout))
+        target_tiles_touch(res);
+}
+
+static void touch_direct_uav_record(const ViewRecord* r) {
+    if ((r->key.view & ~VIEW_KEY_PERMANENT_RES) != VIEW_KEY_UAV || *(const volatile u8*)&r->target_touched)
+        return;
+    touch_direct_uav_target(r->key);
+    *(volatile u8*)&((ViewRecord*)r)->target_touched = 1;
+}
+
 static bool show_record(ConsoleDescriptorHeap* heap, u32 desktop_index, u64 id,
                         RecordTable* known_t = nullptr, u64 known_raw_id = 0) {
     u64 cur;
@@ -2215,6 +2234,7 @@ static bool mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 deskto
         seen->epoch = r ? rec_epoch : 0;
     }
     if (r) {
+        touch_direct_uav_record(r);
         u32 rec_idx = view_record_index(raw_id);
         u64 src_base = t->cpu[rec_idx >> VIEW_RECORD_CHUNK_SHIFT];
         push_copy_batch(batch, heap->desktop_type, dst, record_descriptor(t, rec_idx), seen, id, src_base);
@@ -2379,6 +2399,8 @@ void console_descriptor_write_record(const DescriptorSlot& slot, const ViewKey& 
                     if (!show_record(heap, index, shown_id, t, raw_id)) {
                         shown_id = 0;
                         src_desc = null_descriptor(slot.type, key.type_word);
+                    } else {
+                        touch_direct_uav_target(key);
                     }
                 } else {
                     show_record(heap, index, 0);
