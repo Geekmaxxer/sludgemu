@@ -112,7 +112,8 @@ static void run_uploads(ConsoleCommandQueue* self, u64 number) {
         // texture_sync_record closes the list under the sync lock (re-dirtying the uploads
         // if Close fails, and returning false then); an unsubmitted list is taken again by
         // the pool's next begin.
-        recorded = texture_sync_record(self->slot, &number, list, &sources, &self->scratch, &self->staging);
+        recorded = texture_sync_record(self->slot, &number, list, &self->uploaders, entry, &sources,
+                                       &self->scratch, &self->staging);
     }
     if (number) {
         ID3D12CommandList* lists[1] = {list};

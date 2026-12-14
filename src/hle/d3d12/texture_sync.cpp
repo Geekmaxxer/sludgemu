@@ -1887,7 +1887,7 @@ static bool plan_copy_from_title_memory(ConsoleResource* r, u64 size, TextureUpl
                                         PtDependency* dependency, DirectLinearLoad* out,
                                         LinearMipCopy* mips_buf, u32 mips_cap, u32* mips_count,
                                         u8* fail_reason = nullptr, ConsoleTextureLayout* layout_out = nullptr,
-                                        bool* layout_valid = nullptr) {
+                                        bool* layout_valid = nullptr, bool* pt_out = nullptr) {
     auto fail = [&](u8 code) -> bool {
         if (fail_reason)
             *fail_reason = code;
@@ -1937,12 +1937,10 @@ static bool plan_copy_from_title_memory(ConsoleResource* r, u64 size, TextureUpl
             window.buffer->Release();
         return fail(6);
     }
-    if (is_pt) {
+    if (is_pt)
         note_pt_source(dependency, pt_needs_flush);
-        g_sync.stats.direct_pt_loads++;
-    } else {
-        g_sync.stats.direct_win_loads++;
-    }
+    if (pt_out)
+        *pt_out = is_pt; // stats count on Close success, not at plan time (see rollback)
     keep_source(sources, window.buffer);
     if (!window.permanent && window.buffer)
         window.buffer->Release(); // keep_source holds its own reference
@@ -2829,6 +2827,9 @@ struct Load {
     u8 dir_fail;              // plan_copy_from_title_memory failure reason for staged linear loads
     u64 dirty_strips;         // preserved dirty strip mask for ring-alloc rollback
     u64 dirty_subs;           // preserved dirty subresource mask for ring-alloc rollback
+    bool zero_filled;         // loaded with zeros (stats deferred to Close success: see rollback)
+    bool pt_local;            // detiled load reads a page-table source (stats deferred likewise)
+    bool win_local;           // detiled load reads a window source (stats deferred likewise)
 };
 
 // The span of a texture's memory `count` planned subresources read, [start, end) from its start, the
@@ -2998,9 +2999,18 @@ static void unwatch_demoted_strips(const DemotedStrip* items, u32 count) {
     }
 }
 
-static void maybe_demote_strips_locked(SyncEntry& e, u64* entry_dirty_strips, DemotedStrip* demoted,
-                                       u32* demoted_count, u32 demoted_cap) {
-    if (!e.loaded || !e.strip_count || !demoted || !demoted_count || *demoted_count >= demoted_cap)
+// A strip demotion decided during recording, applied only on Close success (see
+// apply_pending_demotes_locked): dropping the strip layout (and its watches) for a batch
+// whose list never ran would permanently lose the finer granularity.
+struct PendingDemote {
+    SyncEntry* entry;
+    u8 count;
+    u8 shift;
+};
+
+static void consider_demote_strips_locked(SyncEntry& e, u64* entry_dirty_strips,
+                                          PendingDemote* pending, u32* pending_n, u32 pending_cap) {
+    if (!e.loaded || !e.strip_count || !pending || !pending_n || *pending_n >= pending_cap)
         return;
     u64 all_mask = e.strip_count >= 64 ? ~0ull : ((1ull << e.strip_count) - 1ull);
     u32 dirty_n =
@@ -3011,23 +3021,10 @@ static void maybe_demote_strips_locked(SyncEntry& e, u64* entry_dirty_strips, De
     }
     if (++e.full_strip_streak < 4u)
         return;
-    u8 old_cnt = e.strip_count;
-    u8 old_shift = e.strip_shift;
-    u64 span = e.end - e.start;
-    strip_entries_remove(e.resource);
-    e.strip_count = 0;
-    e.strip_shift = 0;
-    e.dirty_strips = ~0ull;
-    e.full_strip_streak = 0;
+    // Deferred: the strip layout drops only once the recording list closes successfully
+    // (apply_pending_demotes_locked); a failed Close keeps the strips for the retry.
+    pending[(*pending_n)++] = {&e, e.strip_count, e.strip_shift};
     *entry_dirty_strips = ~0ull;
-    bool shared = false;
-    sync_span_index_for_each_at_start(&g_sync.span_index, e.start, [&](const SyncSpanItem& it) {
-        const SyncEntry* o = (const SyncEntry*)it.payload;
-        if (o != &e && o->end - e.start == span && o->strip_count == old_cnt && o->strip_shift == old_shift)
-            shared = true;
-    });
-    if (!shared)
-        demoted[(*demoted_count)++] = {e.start, span, old_cnt, old_shift};
 }
 
 struct UploadListAcquire {
@@ -3063,6 +3060,19 @@ struct TextureUploadRollback {
         u64 dirty_strips;
         u64 dirty_subs;
         bool was_loaded;
+        // Upload stats payload, counted only when the list closes successfully
+        // (apply_recorded_stats_locked): a failed Close must not count, and a retry
+        // must not count twice -- without snapshotting the whole stats struct.
+        bool load; // detiled/staged load; false: direct-linear copy
+        bool linear_direct;
+        bool reserved;
+        bool pt_source;
+        bool win_source;
+        bool zero_filled;
+        u8 reason;
+        u32 subresources;
+        u64 staged_bytes;
+        u64 direct_bytes;
     };
     Entry entries[TEXTURE_UPLOAD_SOURCES];
     u32 count;
@@ -3075,14 +3085,36 @@ static TextureUploadRollback s_rollback;
 // losing the upload. Bounded by the kept sources: every remembered upload kept its texture in
 // `sources` (plan_copy_from_title_memory / the load paths), and entries are per-resource.
 static void rollback_append(TextureUploadRollback* rollback, SyncEntry& e, u64 dirty_strips,
-                            u64 dirty_subs) {
+                            u64 dirty_subs, const Load* ld = nullptr, bool direct_pt = false,
+                            u64 staged_bytes = 0, u64 direct_bytes = 0) {
     if (!rollback)
         return;
     if (rollback->count >= TEXTURE_UPLOAD_SOURCES) {
         LOG_E("d3d12", "texture uploads: rollback list full; an upload may be lost on Close failure");
         return;
     }
-    rollback->entries[rollback->count++] = {&e, dirty_strips, dirty_subs, e.loaded};
+    TextureUploadRollback::Entry rec = {};
+    rec.entry = &e;
+    rec.dirty_strips = dirty_strips;
+    rec.dirty_subs = dirty_subs;
+    rec.was_loaded = e.loaded;
+    rec.reason = e.last_mark_reason;
+    if (rec.reason >= TEX_MARK_REASON_COUNT)
+        rec.reason = TEX_MARK_OTHER;
+    rec.load = ld != nullptr;
+    if (ld) {
+        rec.linear_direct = ld->linear_direct;
+        rec.reserved = e.resource->reserved;
+        rec.pt_source = ld->pt_local;
+        rec.win_source = ld->win_local;
+        rec.zero_filled = ld->zero_filled;
+        rec.subresources = ld->count;
+        rec.staged_bytes = staged_bytes;
+        rec.direct_bytes = direct_bytes;
+    } else {
+        rec.pt_source = direct_pt;
+    }
+    rollback->entries[rollback->count++] = rec;
 }
 
 // Sync lock held.
@@ -3098,16 +3130,96 @@ static void rollback_recorded_locked(const TextureUploadRollback* rollback) {
         const TextureUploadRollback::Entry& rec = rollback->entries[i];
         SyncEntry* e = rec.entry;
         e->loaded = rec.was_loaded;
-        mark_entry_dirty_locked(*e, (TextureMarkReason)e->last_mark_reason, rec.dirty_strips,
-                                rec.dirty_subs);
+        bool newly = mark_entry_dirty_locked(*e, (TextureMarkReason)rec.reason, rec.dirty_strips,
+                                             rec.dirty_subs);
+        // The re-mark is this recording's own undoing, not a new title mark: undo its stat
+        // bumps so the original mark and the eventual retry each count exactly once.
+        g_sync.stats.mark_attempts[rec.reason]--;
+        if (newly)
+            g_sync.stats.marks_new[rec.reason]--;
+    }
+}
+
+// Counts a closed recording's uploads (deferred from record time: see TextureUploadRollback).
+// Sync lock held.
+static void apply_recorded_stats_locked(const TextureUploadRollback* rollback) {
+    if (!rollback)
+        return;
+    u32 loads = 0;
+    for (u32 i = 0; i != rollback->count; i++) {
+        const TextureUploadRollback::Entry& rec = rollback->entries[i];
+        if (rec.load) {
+            loads++;
+            if (rec.linear_direct)
+                g_sync.stats.linear_copied++;
+            else
+                g_sync.stats.detiled_loads++;
+            g_sync.stats.subresources += rec.subresources;
+            if (rec.reserved)
+                g_sync.stats.reserved_loads++;
+            g_sync.stats.staged_bytes += rec.staged_bytes;
+            g_sync.stats.direct_bytes += rec.direct_bytes;
+            if (rec.pt_source)
+                g_sync.stats.direct_pt_loads++;
+            if (rec.win_source)
+                g_sync.stats.direct_win_loads++;
+            if (rec.zero_filled)
+                InterlockedIncrement(&g_sync.zero_filled);
+        } else {
+            g_sync.stats.linear_copied++;
+            if (rec.pt_source)
+                g_sync.stats.direct_pt_loads++;
+            else
+                g_sync.stats.direct_win_loads++;
+        }
+        g_sync.stats.uploads_by_reason[rec.reason]++;
+    }
+    if (loads) {
+        g_sync.stats.batches++;
+        if (loads == MAX_UPLOADS)
+            g_sync.stats.batches_cap64++;
+    }
+}
+
+// Applies demotions decided during recording (consider_demote_strips_locked) whose uploads
+// actually made it into the closed list; the rest keep their strips for the retry. Demoted
+// strips are queued for unwatch by the caller after unlock, as before. Sync lock held.
+static void apply_pending_demotes_locked(const PendingDemote* pending, u32 pending_n,
+                                         const TextureUploadRollback* rollback, DemotedStrip* demoted,
+                                         u32* demoted_count, u32 demoted_cap) {
+    if (!pending)
+        return;
+    for (u32 i = 0; i != pending_n; i++) {
+        bool recorded = false;
+        if (rollback)
+            for (u32 r = 0; r != rollback->count; r++)
+                if (rollback->entries[r].entry == pending[i].entry)
+                    recorded = true;
+        if (!recorded)
+            continue;
+        SyncEntry& e = *pending[i].entry;
+        u64 span = e.end - e.start;
+        strip_entries_remove(e.resource);
+        e.strip_count = 0;
+        e.strip_shift = 0;
+        e.full_strip_streak = 0;
+        bool shared = false;
+        sync_span_index_for_each_at_start(&g_sync.span_index, e.start, [&](const SyncSpanItem& it) {
+            const SyncEntry* o = (const SyncEntry*)it.payload;
+            if (o != &e && o->end - e.start == span && o->strip_count == pending[i].count &&
+                o->strip_shift == pending[i].shift)
+                shared = true;
+        });
+        if (!shared && demoted && demoted_count && *demoted_count != demoted_cap)
+            demoted[(*demoted_count)++] = {e.start, span, pending[i].count, pending[i].shift};
     }
 }
 
 static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources, GpuRing* scratch,
                            GpuRing* staging, bool dedicated_queue, PtDependency* dependency,
                            bool* hit_limit,
-                           DemotedStrip* demoted_out = nullptr, u32* demoted_count = nullptr,
-                           u32 demoted_cap = 0, TextureUploadRollback* rollback = nullptr);
+                           PendingDemote* pending_demotes = nullptr, u32* pending_count = nullptr,
+                           u32 pending_cap = 0, TextureUploadRollback* rollback = nullptr);
 
 // --- lossless live GPU_TILE_TEXTURE compaction -------------------------------------------------------
 //
@@ -3466,19 +3578,31 @@ static u64 compact_draining_tiles_locked() {
     return 0;
 }
 
-bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list,
-                         TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging) {
+bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list, GpuListPool* lists,
+                         u32 entry, TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging) {
     report_refused();
     mem_poll_device_writes(); // finished ones mark their textures
     if (!g_sync.removed_count && !g_sync.dirty && !g_sync.pending_count && !g_add_inbox.pending &&
         !g_mark_res_inbox.pending && !g_watch_inbox.pending && !g_strip_watch_inbox.pending) {
-        if (list)
-            list->Close(); // nothing recorded: the caller's pool takes the closed list again
+        if (list) {
+            HRESULT hr = list->Close();
+            if (FAILED(hr)) {
+                // Nothing recorded, but a list that will not close will not Reset again
+                // either: discard its pool entry instead of wedging the pool on it.
+                if (!gpu_device_lost(hr))
+                    LOG_E("d3d12", "texture uploads: cannot close list (0x%08lx)",
+                          (unsigned long)hr);
+                if (lists)
+                    gpu_list_pool_discard(lists, entry);
+            }
+        } // closed: the caller's pool takes the list again at its next begin
         return false;
     }
     u64 ref_base = 0, ref_size = 0;
     DemotedStrip demoted[16];
     u32 demoted_n = 0;
+    PendingDemote pending[16];
+    u32 pending_n = 0;
     AcquireSRWLockExclusive(&g_sync.lock);
     src_set_reset_locked(sources);
     bool refused_cpu = drain_inboxes_locked(&ref_base, &ref_size);
@@ -3486,20 +3610,31 @@ bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list
     unmap_removed();
     UploadListAcquire acq = {nullptr, slot, list, 0, list == nullptr};
     bool recorded = g_sync.dirty && record_uploads(&acq, sources, scratch, staging, false, nullptr, nullptr,
-                                                   demoted, &demoted_n, ARRAY_COUNT(demoted), &s_rollback);
+                                                   pending, &pending_n, ARRAY_COUNT(pending), &s_rollback);
     submit_tile_changes();
     drop_unmaps();
     // Closed here, still under the lock (as in texture_sync_submit): on failure the recorded
     // uploads are marked dirty again below for the next submission instead of being lost with
-    // the unclosed list. The caller executes `*number` with the closed list, or empty.
+    // the unclosed list, whose pool entry is discarded so the next begin makes a fresh pair
+    // instead of retrying Reset on the poisoned recording list. The caller executes `*number`
+    // with the closed list, or empty.
+    bool close_failed = false;
     if (list) {
         HRESULT hr = list->Close();
         if (FAILED(hr)) {
             if (!gpu_device_lost(hr))
                 LOG_E("d3d12", "texture uploads: cannot close list (0x%08lx)", (unsigned long)hr);
             rollback_recorded_locked(&s_rollback);
+            if (lists)
+                gpu_list_pool_discard(lists, entry);
             recorded = false;
+            close_failed = true;
         }
+    }
+    if (!close_failed) {
+        apply_pending_demotes_locked(pending, pending_n, &s_rollback, demoted, &demoted_n,
+                                     ARRAY_COUNT(demoted));
+        apply_recorded_stats_locked(&s_rollback);
     }
     // Numbered before other threads go on: memory of a texture let go of meanwhile (texture_sync_remove
     // waits for the lock, and comes before the texture's memory is retired) is then retired against a
@@ -3545,6 +3680,8 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuLi
     u64 ref_base = 0, ref_size = 0;
     DemotedStrip demoted[16];
     u32 demoted_n = 0;
+    PendingDemote pending[16];
+    u32 pending_n = 0;
     AcquireSRWLockExclusive(&g_sync.lock);
     src_set_reset_locked(sources);
     u64 ts2 = prof ? prof_now_qpc() : 0;
@@ -3557,12 +3694,14 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuLi
     UploadListAcquire acq = {lists, slot, nullptr, 0, lists == nullptr};
     bool recorded =
         g_sync.dirty && record_uploads(&acq, sources, scratch, staging, true, &dependency,
-                                       &hit_limit, demoted, &demoted_n, ARRAY_COUNT(demoted), &s_rollback);
+                                       &hit_limit, pending, &pending_n, ARRAY_COUNT(pending),
+                                       &s_rollback);
     u64 ts4 = prof ? prof_now_qpc() : 0;
     submit_tile_changes(); // on the same queue: the mappings run before the uploads
     drop_unmaps();
     u64 ts5 = prof ? prof_now_qpc() : 0;
     ID3D12GraphicsCommandList8* list = acq.list;
+    bool close_failed = false;
     if (list) {
         HRESULT hr = list->Close();
         if (FAILED(hr)) {
@@ -3575,9 +3714,15 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuLi
             gpu_list_pool_discard(lists, acq.entry);
             recorded = false;
             list = nullptr;
+            close_failed = true;
         }
     } else {
         recorded = false;
+    }
+    if (!close_failed) {
+        apply_pending_demotes_locked(pending, pending_n, &s_rollback, demoted, &demoted_n,
+                                     ARRAY_COUNT(demoted));
+        apply_recorded_stats_locked(&s_rollback);
     }
     // Submitted before other threads go on: memory of a texture let go of meanwhile (texture_sync_remove
     // waits for the lock) is retired against a point that includes these uploads. No number is reserved
@@ -3635,8 +3780,8 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuLi
 // mapping reserved textures' tiles on the way. Returns whether anything was recorded. Sync lock held.
 static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources, GpuRing* scratch,
                            GpuRing* staging, bool dedicated_queue, PtDependency* dependency,
-                           bool* hit_limit, DemotedStrip* demoted_out, u32* demoted_count, u32 demoted_cap,
-                           TextureUploadRollback* rollback) {
+                           bool* hit_limit, PendingDemote* pending_demotes, u32* pending_count,
+                           u32 pending_cap, TextureUploadRollback* rollback) {
     if (hit_limit)
         *hit_limit = false;
     if (rollback)
@@ -3757,10 +3902,11 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
                     direct_linear_mip_count = 0;
                 }
                 u32 saved_mip_count = direct_linear_mip_count;
+                bool direct_pt = false;
                 if (plan_copy_from_title_memory(e.resource, e_size, sources, dependency,
                                                 &direct_linear[direct_linear_count], s_linear_mips,
                                                 ARRAY_COUNT(s_linear_mips), &direct_linear_mip_count,
-                                                &dir_fail, &cached_layout, &cached_layout_valid)) {
+                                                &dir_fail, &cached_layout, &cached_layout_valid, &direct_pt)) {
                     if (!upload_list_get(acq)) {
                         direct_linear_mip_count = saved_mip_count;
                         if (hit_limit)
@@ -3777,16 +3923,15 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
                         scan_map += prof_now_qpc() - t_map;
                     if (traced)
                         LOG_I("d3d12", "texture trace: %p copied from title memory", (void*)e.resource);
-                    maybe_demote_strips_locked(e, &entry_dirty_strips, demoted_out, demoted_count,
-                                               demoted_cap);
+                    consider_demote_strips_locked(e, &entry_dirty_strips, pending_demotes,
+                                                  pending_count, pending_cap);
                     push_entry_watches(e, entry_dirty_strips, &watch_count, &strip_watch_count);
                     clear_entry_dirty_locked(e);
-                    rollback_append(rollback, e, entry_dirty_strips, entry_dirty_subs);
+                    rollback_append(rollback, e, entry_dirty_strips, entry_dirty_subs, nullptr,
+                                    direct_pt);
                     e.loaded = true;
                     update_resource_sync_state_locked(e);
                     copied = true;
-                    g_sync.stats.linear_copied++;
-                    g_sync.stats.uploads_by_reason[e.last_mark_reason]++;
                     note_hot_up_locked(e);
                     continue;
                 }
@@ -3827,7 +3972,8 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
             continue; // no room left: with the next submission
         }
         if (any_mapped) {
-            maybe_demote_strips_locked(e, &entry_dirty_strips, demoted_out, demoted_count, demoted_cap);
+            consider_demote_strips_locked(e, &entry_dirty_strips, pending_demotes, pending_count,
+                                          pending_cap);
             push_entry_watches(e, entry_dirty_strips, &watch_count, &strip_watch_count);
         }
         clear_entry_dirty_locked(e);
@@ -3869,10 +4015,9 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
                 if (prof)
                     scan_res += prof_now_qpc() - t_res;
                 keep_source(sources, texture);
-                if (zero_fill)
-                    InterlockedIncrement(&g_sync.zero_filled);
                 loads[load_count++] = {&e,   texture,  lin_end - lin_start, copy_count, lin_count,
-                                       true, dir_fail, entry_dirty_strips,  ~0ull};
+                                       true, dir_fail, entry_dirty_strips,  ~0ull, zero_fill, false,
+                                       false};
                 copy_count += lin_count;
                 staged_total = lin_end;
                 continue;
@@ -3938,8 +4083,6 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
         if (traced)
             LOG_I("d3d12", "texture trace: %p detiled on the GPU (%u subresources)", (void*)e.resource,
                   count);
-        if (zero_fill)
-            InterlockedIncrement(&g_sync.zero_filled);
         // Exact extents first, grouped by overlap before any translation: a group is read from one
         // source (page tables, window, or staged), never split. A degenerate extent makes the whole
         // load a single group over the original staged_span, through the same source decision.
@@ -4011,12 +4154,9 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
         }
         if (prof)
             scan_trans += prof_now_qpc() - t_tr;
-        if (used_pt_local)
-            g_sync.stats.direct_pt_loads++;
-        if (used_win_local)
-            g_sync.stats.direct_win_loads++;
-        loads[load_count++] = {
-            &e, texture, 0, copy_count, count, false, dir_fail, entry_dirty_strips, entry_dirty_subs};
+        loads[load_count++] = {&e,   texture, 0,    copy_count, count, false, dir_fail,
+                               entry_dirty_strips, entry_dirty_subs, zero_fill, used_pt_local,
+                               used_win_local};
         staged_total = staged_cursor;
         copy_count += count;
         total = offset;
@@ -4079,25 +4219,15 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
         }
         return copied;
     }
-    g_sync.stats.batches++;
-    if (load_count == MAX_UPLOADS)
-        g_sync.stats.batches_cap64++;
+    // Batch/upload stats count on Close success (apply_recorded_stats_locked), not here.
     for (u32 l = 0; l < load_count; l++) {
         const Load& ld = loads[l];
-        rollback_append(rollback, *ld.entry, ld.dirty_strips, ld.dirty_subs);
         ld.entry->loaded = true;
         update_resource_sync_state_locked(*ld.entry);
-        if (ld.linear_direct)
-            g_sync.stats.linear_copied++;
-        else
-            g_sync.stats.detiled_loads++;
-        g_sync.stats.subresources += ld.count;
-        if (ld.entry->resource->reserved)
-            g_sync.stats.reserved_loads++;
         u64 ld_staged_bytes = 0;
+        u64 ld_direct_bytes = 0;
         if (ld.linear_direct) {
             ld_staged_bytes = ld.lin_bytes;
-            g_sync.stats.staged_bytes += ld_staged_bytes;
         } else {
             // Group leads carry the group length: each staged or direct run is counted once.
             for (u32 k = 0; k < ld.count; k++) {
@@ -4105,14 +4235,14 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
                 if (!c.src_len)
                     continue;
                 if (c.src_addr) {
-                    g_sync.stats.direct_bytes += c.src_len;
+                    ld_direct_bytes += c.src_len;
                 } else {
                     ld_staged_bytes += c.src_len;
-                    g_sync.stats.staged_bytes += c.src_len;
                 }
             }
         }
-        g_sync.stats.uploads_by_reason[ld.entry->last_mark_reason]++;
+        rollback_append(rollback, *ld.entry, ld.dirty_strips, ld.dirty_subs, &ld, false,
+                        ld_staged_bytes, ld_direct_bytes);
         note_hot_up_locked(*ld.entry, ld_staged_bytes, ld.dir_fail);
     }
     if (total)

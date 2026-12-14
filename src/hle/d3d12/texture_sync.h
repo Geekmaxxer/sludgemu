@@ -130,8 +130,9 @@ struct TextureUploadSources {
 // detiled on the GPU into the queue's `scratch` ring; textures whose memory isn't one block for the GPU
 // are copied into its `staging` ring (an upload ring) first. Both rings get gpu_ring_submitted once the
 // list is submitted. The list is closed here, under the sync lock, before returning: if Close fails
-// the recorded uploads are marked dirty again for the next submission (they never ran) and false is
-// returned, like texture_sync_submit. Returns whether anything was recorded (and closed).
+// the recorded uploads are marked dirty again for the next submission (they never ran), its entry in
+// `lists` (the pool `list` was begun from, at `entry`) is discarded, and false is returned, like
+// texture_sync_submit. Returns whether anything was recorded (and closed).
 //
 // `*number` is the queue submission the list will be: one reserved already (gpu_queue_reserve), or 0, in
 // which case one is reserved here if the list or `sources` hold anything, before other threads can let go
@@ -142,8 +143,8 @@ struct TextureUploadSources {
 // Tile mappings of reserved textures change on the tile queue (gpu_tile_queue) and are counted there
 // before this returns: the list's submission, and any other title submission counted after, waits for
 // them (gpu_queue_follow_tiles). Tiles unmapped there go back to the pool once that work finished.
-bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list,
-                         TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging);
+bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list, GpuListPool* lists,
+                         u32 entry, TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging);
 
 // As texture_sync_record, for uploads on a queue of their own that waits for nothing (the tile queue,
 // gpu_tile_queue, which title queues follow): acquires a command list from `lists` lazily only when uploads
