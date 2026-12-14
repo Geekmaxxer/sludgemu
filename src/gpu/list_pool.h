@@ -29,5 +29,10 @@ ID3D12GraphicsCommandList8* gpu_list_pool_begin(GpuListPool* pool, u64 completed
 // isn't submitted is taken again by the next begin.
 void gpu_list_pool_submitted(GpuListPool* pool, u32 entry, u64 number);
 
+// Retires the list and allocator of `entry` and zeroes just that entry. For the pool's taken,
+// unsubmitted entry (its Close failed): the entry stays eligible in the reuse order, and the next
+// begin makes a fresh list and allocator for it instead of retrying the poisoned pair's Reset.
+void gpu_list_pool_discard(GpuListPool* pool, u32 entry);
+
 // Retires every list (gpu_retire) and frees the pool.
 void gpu_list_pool_release(GpuListPool* pool);

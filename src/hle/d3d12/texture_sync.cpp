@@ -11,6 +11,7 @@
 #include "gpu/formats.h"
 #include "gpu/gpu.h"
 #include "gpu/gpu_window.h"
+#include "gpu/list_pool.h"
 #include "gpu/texture_untile.h"
 #include "gpu/tile_pool.h"
 #include "hle/d3d12/placed_targets.h"
@@ -46,6 +47,8 @@ struct SyncEntry {
     u32 no_direct_map_epoch; // g_sync.map_epoch when plan_copy_from_title_memory failed with df=7/8
     u32 no_direct_win_gen;   // gpu_window_generation() at that failure (required for df=8 closed chunk)
     u32 tiles_view_first_mip; // cached view_first_mip at last clean update_tiles()
+    u32 tiled_idx;            // index in g_sync.tiled_entries, or 0xFFFFFFFFu if absent
+    u32 dirty_gen;            // bumped on every mark_entry_dirty_locked (pending compaction validates it)
     u8 no_direct_fail;        // 7 (scattered frames) or 8 (closed physical chunk), else 0
     bool tiles_dirty;         // true when reserved tile mappings need re-checking in update_tiles()
     bool tiles_any_mapped;    // cached return value of last clean update_tiles()
@@ -272,6 +275,32 @@ static void host_written_supersede_locked(u64 start, u64 end) {
 
 #define SYNC_ENTRY_CHUNK 1024u
 
+// Lossless live tile compaction (see compact_draining_tiles_locked): a batch selected on one
+// texture_sync_submit runs its copy later, once the handed point taken at selection is reached.
+#define COMPACT_MAX_TEXTURES 16u
+#define COMPACT_MAX_TILES    128u // pacing budget per batch on the 32 ms cadence
+#define COMPACT_BUF_TILES    256u // storage: a single group may exceed the pacing budget alone (== TILE_BATCH)
+#define COMPACT_CHECK_MS     250ull
+#define COMPACT_PACE_MS      32ull
+
+struct CompactMovedGroup {
+    u32 group_idx; // index into the texture's groups (validation re-reads the live group)
+    D3D12_TILED_RESOURCE_COORDINATE at;
+    u32 count;
+    u32 tile_offset; // its new (and snapshot old) tiles in compact_new_tiles/compact_old_tiles
+};
+
+struct CompactedTex {
+    SyncEntry* entry;
+    ConsoleResource* resource;
+    ID3D12Resource* tex; // AddRef'd until the remap (or an abort) retires it
+    ID3D12Resource* tmp; // reserved clone holding the copies, retired after the remap/abort unmap
+    TextureTiles* tiles;
+    u32 dirty_gen; // entry's at selection: any mark since aborts the batch instead of copying stale tiles
+    u32 first_group;
+    u32 group_count;
+};
+
 static struct {
     SRWLOCK lock;
     SyncSpanIndex span_index; // 2-level sorted block index of live SyncEntry* spans (under lock)
@@ -328,6 +357,27 @@ static struct {
     u32 strip_entry_capacity;
     u64 max_strip_span;
     volatile long map_epoch; // incremented on every title mapping change (0 = uninitialized / invalid)
+    // Dense list of live reserved entries (e->tiles != nullptr) and state for lossless tile compaction.
+    // tiled_count and the compact timings are read lock-free (texture_sync_pending, the submit fast
+    // path): volatile, like dirty/removed_count above; written only under the lock.
+    SyncEntry** tiled_entries;
+    volatile long tiled_count;
+    u32 tiled_capacity;
+    u32 compact_cursor;
+    volatile LONG64 compact_last_ms;
+    volatile LONG64 compact_check_ms;
+    volatile LONG compact_pending_active; // 1 while a selected batch awaits its point (under lock)
+    volatile LONG compact_pending_invalid; // a batch entry was removed since selection (see below)
+    GpuRetirePoint compact_point;         // handed point at selection; immutable while active
+    CompactedTex compact_batch[COMPACT_MAX_TEXTURES];
+    CompactMovedGroup compact_groups[COMPACT_BUF_TILES];
+    u32 compact_new_tiles[COMPACT_BUF_TILES];
+    u32 compact_old_tiles[COMPACT_BUF_TILES]; // snapshot at selection (validate + free after the remap)
+    u32 compact_batch_n;
+    u32 compact_new_tiles_n;
+    ID3D12GraphicsCommandList8* compact_pending_list; // recorded and closed, submitted at execution
+    u32 compact_pending_entry;
+    GpuListPool compact_lists;
 } g_sync = {SRWLOCK_INIT};
 
 static MemWatchTakeOp* s_watch_ops; // under g_sync.lock
@@ -485,6 +535,40 @@ static void free_sync_entry_locked(SyncEntry* e) {
 
 static SyncEntry* find_entry_locked(ConsoleResource* r) {
     return r ? r->sync_entry : nullptr;
+}
+
+static void tiled_entries_add_locked(SyncEntry* e) {
+    if (!e || e->tiled_idx != 0xFFFFFFFFu)
+        return;
+    if ((u32)g_sync.tiled_count == g_sync.tiled_capacity) {
+        u32 cap = g_sync.tiled_capacity ? g_sync.tiled_capacity * 2 : 512;
+        SyncEntry** grown = (SyncEntry**)realloc(g_sync.tiled_entries, (usize)cap * sizeof(SyncEntry*));
+        if (!grown) {
+            // Rendering is unaffected (the entry just never compacts), but say so once: silently
+            // skipping it here left a texture that no compaction diagnostic could ever explain.
+            LOG_E_ONCE("d3d12", "out of memory tracking a reserved texture for tile compaction; it won't compact");
+            return;
+        }
+        g_sync.tiled_entries = grown;
+        g_sync.tiled_capacity = cap;
+    }
+    e->tiled_idx = (u32)g_sync.tiled_count;
+    g_sync.tiled_entries[g_sync.tiled_count] = e;
+    g_sync.tiled_count = g_sync.tiled_count + 1;
+}
+
+static void tiled_entries_remove_locked(SyncEntry* e) {
+    if (!e || e->tiled_idx == 0xFFFFFFFFu)
+        return;
+    u32 idx = e->tiled_idx;
+    g_sync.tiled_count = g_sync.tiled_count - 1;
+    u32 last = (u32)g_sync.tiled_count;
+    if (idx != last) {
+        SyncEntry* moved = g_sync.tiled_entries[last];
+        g_sync.tiled_entries[idx] = moved;
+        moved->tiled_idx = idx;
+    }
+    e->tiled_idx = 0xFFFFFFFFu;
 }
 
 static void dirty_list_push(ConsoleResource* r) {
@@ -808,6 +892,7 @@ static bool mark_entry_dirty_locked(SyncEntry& e, TextureMarkReason reason = TEX
                                     u64 strip_mask = ~0ull, u64 sub_mask = ~0ull) {
     u8 r = (u8)reason < TEX_MARK_REASON_COUNT ? (u8)reason : (u8)TEX_MARK_OTHER;
     g_sync.stats.mark_attempts[r]++;
+    e.dirty_gen++;
     if (reason == TEX_MARK_MAP || reason == TEX_MARK_MIPS || reason == TEX_MARK_ADD)
         e.tiles_dirty = true;
     if (e.dirty) {
@@ -923,6 +1008,7 @@ static bool drain_inboxes_locked(u64* refused_base_out = nullptr, u64* refused_s
         e->dirty_strips = ~0ull;
         e->dirty_subs = ~0ull;
         e->tiles_view_first_mip = 0xFFFFFFFFu;
+        e->tiled_idx = 0xFFFFFFFFu;
         e->tiles_dirty = true;
         if (!sync_span_index_insert(&g_sync.span_index, item.start, item.end, e)) {
             free_sync_entry_locked(e);
@@ -1119,6 +1205,14 @@ void texture_sync_remove(ConsoleResource* r) {
             free(e->extents);
         }
         had_tiles = e->tiles != nullptr;
+        // A pending compaction batch naming this entry must never dereference its pooled storage
+        // afterwards (by execution time it may serve another texture): invalidate the batch here,
+        // while the entry is still live. Validation checks this before touching any entry, and the
+        // abort path needs only the stored groups/clones, never the entry.
+        for (u32 i = 0; i != g_sync.compact_batch_n; i++)
+            if (g_sync.compact_batch[i].entry == e)
+                InterlockedExchange(&g_sync.compact_pending_invalid, 1);
+        tiled_entries_remove_locked(e);
         retire_tiles(r->texture, e->tiles);
         start = e->start;
         size = e->end - start;
@@ -1395,6 +1489,8 @@ void texture_sync_init() {
     }
     g_sync.tile_queue = gpu_tile_queue(); // (logged if there is none: textures are whole then)
     g_sync.tile_slot = gpu_tile_queue_slot();
+    g_sync.compact_lists.type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    g_sync.compact_lists.name = "texture tile compaction";
     InterlockedExchange(&g_sync.map_epoch, 1);
     mem_add_mapping_listener(on_mapping_changed);
     mem_add_write_listener(on_written, 0);
@@ -1441,11 +1537,31 @@ void texture_sync_note_release() {
         InterlockedIncrement64(&g_upload_release_gen);
 }
 
+// Whether live tile compaction has work a submit should run soon, read lock-free (the fast paths in
+// texture_sync_pending and texture_sync_submit): a pending batch always, draining heaps once the pace
+// elapsed, otherwise the periodic check that marks sparse heaps draining in the first place. Without
+// this in texture_sync_pending, an idle title (nothing dirty) never reaches compaction at all, and a
+// caller that drained uploads (done_gen) could report everything done while compaction never ran.
+static bool compaction_pending() {
+    if (InterlockedCompareExchange(&g_sync.compact_pending_active, 0, 0))
+        return true;
+    if (gpu_tile_pool_has_draining()) {
+        u64 now_ms = GetTickCount64();
+        return (LONG64)(now_ms - (u64)g_sync.compact_last_ms) >= (LONG64)COMPACT_PACE_MS;
+    }
+    if (!g_sync.tiled_count)
+        return false;
+    u64 now_ms = GetTickCount64();
+    return (LONG64)(now_ms - (u64)g_sync.compact_check_ms) >= (LONG64)COMPACT_CHECK_MS;
+}
+
 bool texture_sync_pending() {
     mem_poll_device_writes();
     if (g_sync.removed_count != 0)
         return true;
     if (texture_sync_has_dirty())
+        return true;
+    if (compaction_pending())
         return true;
     if (!g_sync.pending_count)
         return false;
@@ -2186,6 +2302,7 @@ struct TextureTiles {
     u32 group_count;
     u32 mips;
     u32 standard_mips; // the desktop texture's: the mips after them are packed
+    D3D12_TILE_SHAPE tile_shape;
     u32* tiles;        // per tile: the pool tile of a mapped group, GPU_NO_TILE otherwise
     u32* mapped;       // per subresource: how many of its groups are mapped
     void* coverage; // cached page bitmap after mapped[], compared bytewise (may be unaligned)
@@ -2267,6 +2384,7 @@ static TextureTiles* make_tiles(const SyncEntry& e, ID3D12Resource* texture) {
     t->group_count = group_count;
     t->mips = mips;
     t->standard_mips = standard;
+    t->tile_shape = shape;
     t->tiles = (u32*)&t->groups[group_count ? group_count : 1];
     t->mapped = t->tiles + total;
     t->coverage = t->mapped + subresources;
@@ -2338,6 +2456,7 @@ static TextureTiles* make_tiles(const SyncEntry& e, ID3D12Resource* texture) {
 
 // Tile mapping changes of one texture, gathered into few UpdateTileMappings calls.
 #define TILE_BATCH 256
+static_assert(COMPACT_BUF_TILES == TILE_BATCH, "compaction buffers must hold one full tile batch");
 
 struct TileBatch {
     ID3D12Heap* heap; // the heap of every range; nullptr: unmapping
@@ -2814,6 +2933,363 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
                            DemotedStrip* demoted_out = nullptr, u32* demoted_count = nullptr,
                            u32 demoted_cap = 0);
 
+// --- lossless live GPU_TILE_TEXTURE compaction -------------------------------------------------------
+//
+// Sparse 64 MiB GPU_TILE_TEXTURE heaps pin whole heaps for a handful of live tiles. Compaction moves
+// live tiles off a heap marked draining (tile_pool) into dense non-draining heaps, losslessly and
+// without evicting anything: copy each moving tile box (and packed mip) into a temporary reserved
+// clone on the tile queue, then remap the live texture onto the clone's tiles group by group on the
+// same queue, and retire the clone and the old tiles after that submission. A batch may move only
+// some of a texture's groups (the batch caps); the rest stay mapped where they are.
+//
+// Ordering (the tile queue waits for nothing, ever, so nothing here waits on it either):
+// - Prior work: a batch is recorded at selection but submitted only once the handed point taken at
+//   selection is reached, polled across submits (defer_unmap's pattern). Work handed to any queue
+//   before selection - render queue readers included - has finished before the copy reads the tiles.
+// - Writers between selection and execution are caught by validation, not fences: uploads mark the
+//   entry dirty (dirty_gen) and title GPU copies into it flag host_written, both under g_sync.lock,
+//   and either aborts the batch before its copy is submitted. Shader writes cannot reach these
+//   textures at all: texture_sync_tracks excludes ALLOW_RENDER_TARGET / ALLOW_DEPTH_STENCIL /
+//   ALLOW_UNORDERED_ACCESS textures, so they are sampled-only - the uploads (tile queue, ordered
+//   with the copy) and GPU copies (host_written) are the only writers there are. The copy flag is
+//   set at record time, synchronously in the copy intercept (all copy/resolve entry points, never
+//   reset), strictly before that copy's submission is counted: one counted before selection was
+//   flagged before it (excluded above), one recorded since is flagged by execution (aborts), and
+//   one recorded during execution blocks on g_sync.lock until the remap is counted, then waits for
+//   it like any future submission. No title graphics/copy write bypasses that flag (CopyTiles from
+//   the title is skipped outright; internal copies write targets, uploads or the swapchain only).
+// - Future work: submissions counted after the remap wait for the tile queue
+//   (gpu_queue_follow_tiles) and see the new tiles; work counted before it reads the old tiles, or
+//   the new ones once the copy (same queue, ordered before the remap) has landed: identical bytes
+//   either way, and never a torn tile, because the copy completes before the remap behind it.
+//   Readers handed after selection are covered the same way: every title queue follows the tile
+//   queue (registered so in command_queue), so their work passes a tile fence value either before
+//   the copy (old tiles, identical bytes) or after the remap (new tiles); the only queues that
+//   never follow it (tile, page-table, presenter) never sample these textures.
+// Cleanup: a batch that cannot run (a failed Close, a validation failure) unmaps its clones and
+// counts that unmapping before freeing a single new tile, never freeing tiles a clone still maps.
+
+// Records CopyTextureRegion for one tile group (standard tile box or all packed mips of its slice) from
+// `src_tex` into `dst_tex` (both created with identical D3D12_RESOURCE_DESC in COMMON layout).
+static void compact_group_copy_record(ID3D12GraphicsCommandList8* list, ID3D12Resource* dst_tex,
+                                      ID3D12Resource* src_tex, const D3D12_RESOURCE_DESC& desc,
+                                      DXGI_FORMAT console_format, const TextureTiles* t, const TileGroup& g) {
+    bool packed = g.count > 1 || g.at.Subresource % t->mips >= t->standard_mips;
+    if (!packed) {
+        u32 mip = g.at.Subresource % t->mips;
+        FormatInfo fi = format_info(console_format);
+        u32 bw = fi.block_width ? fi.block_width : 1u;
+        u32 bh = fi.block_height ? fi.block_height : 1u;
+        D3D12_BOX box = gpu_tile_compact_standard_box(desc, mip, bw, bh, t->tile_shape, g.at);
+        D3D12_TEXTURE_COPY_LOCATION dst = {dst_tex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        dst.SubresourceIndex = g.at.Subresource;
+        D3D12_TEXTURE_COPY_LOCATION src = {src_tex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        src.SubresourceIndex = g.at.Subresource;
+        list->CopyTextureRegion(&dst, box.left, box.top, box.front, &src, &box);
+        return;
+    }
+    u32 slice_start = g.at.Subresource - (g.at.Subresource % t->mips);
+    for (u32 m = t->standard_mips; m < t->mips; m++) {
+        D3D12_TEXTURE_COPY_LOCATION dst = {dst_tex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        dst.SubresourceIndex = slice_start + m;
+        D3D12_TEXTURE_COPY_LOCATION src = {src_tex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        src.SubresourceIndex = slice_start + m;
+        list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    }
+}
+
+static void compact_clear_pending() {
+    g_sync.compact_batch_n = 0;
+    g_sync.compact_new_tiles_n = 0;
+    g_sync.compact_pending_list = nullptr;
+    g_sync.compact_pending_entry = 0;
+    InterlockedExchange(&g_sync.compact_pending_invalid, 0);
+    InterlockedExchange(&g_sync.compact_pending_active, 0);
+}
+
+// Unmaps every clone tile a selected (but not executed) batch mapped, counts that unmapping on the
+// tile queue, and only then frees the new tiles and retires the clones/textures. Freeing tiles a
+// clone still maps (the old Close-failure path) would hand them out again under a live mapping.
+// Lock held.
+static void compact_abort_pending() {
+    for (u32 i = 0; i != g_sync.compact_batch_n; i++) {
+        CompactedTex& c = g_sync.compact_batch[i];
+        for (u32 m = c.first_group; m != c.first_group + c.group_count; m++) {
+            const CompactMovedGroup& mg = g_sync.compact_groups[m];
+            TileGroup g = {};
+            g.at = mg.at;
+            g.count = mg.count;
+            add_group(c.tmp, &s_unmap_batch, nullptr, g, nullptr);
+        }
+        flush_tiles(c.tmp, &s_unmap_batch);
+    }
+    submit_tile_changes(); // counts the unmappings above (and any other pending mapping change)
+    for (u32 i = 0; i != g_sync.compact_batch_n; i++) {
+        gpu_retire(g_sync.compact_batch[i].tmp);
+        gpu_retire(g_sync.compact_batch[i].tex);
+    }
+    if (g_sync.compact_new_tiles_n)
+        gpu_tiles_free(g_sync.compact_new_tiles_n, g_sync.compact_new_tiles);
+    compact_clear_pending();
+    gpu_tiles_reclaim();
+}
+
+// Whether a selected batch still describes the live textures exactly (see the ordering note above):
+// same entries, still loaded and clean, no mark (upload) and no GPU copy (host_written) since
+// selection, groups still mapped to the snapshot old tiles. Entries are only dereferenced once
+// still listed in tiled_entries: a removed entry's pooled storage may already serve another texture.
+// Lock held.
+static bool compact_validate_pending() {
+    if (InterlockedCompareExchange(&g_sync.compact_pending_invalid, 0, 0))
+        return false; // a batch entry was removed since selection: don't touch its pooled storage
+    for (u32 i = 0; i != g_sync.compact_batch_n; i++) {
+        const CompactedTex& c = g_sync.compact_batch[i];
+        SyncEntry* e = c.entry;
+        if (e->tiled_idx == 0xFFFFFFFFu || e->tiled_idx >= (u32)g_sync.tiled_count ||
+            g_sync.tiled_entries[e->tiled_idx] != e || e->resource != c.resource || e->tiles != c.tiles)
+            return false;
+        if (e->dirty || e->dirty_gen != c.dirty_gen || !e->loaded || e->resource->host_written)
+            return false;
+        ID3D12Resource* tex = *(ID3D12Resource* const volatile*)&e->resource->texture;
+        if (tex != c.tex)
+            return false;
+        TextureTiles* t = c.tiles;
+        for (u32 m = c.first_group; m != c.first_group + c.group_count; m++) {
+            const CompactMovedGroup& mg = g_sync.compact_groups[m];
+            const TileGroup& tg = t->groups[mg.group_idx];
+            if (!tg.mapped || tg.unmap_pending || tg.count != mg.count)
+                return false;
+            for (u32 k = 0; k != mg.count; k++)
+                if (t->tiles[tg.first + k] != g_sync.compact_old_tiles[mg.tile_offset + k])
+                    return false;
+        }
+    }
+    return true;
+}
+
+// Submits a validated batch's copies and remaps each texture's moved groups onto the new tiles (the
+// clone is unmapped first, on the same tile queue, so a tile is never mapped twice at once). Old
+// tiles go back to the pool only after the remap submission is counted: their seal point then
+// includes every submission counted before it, and later submissions wait for the remap
+// (gpu_queue_follow_tiles) and read the new tiles. Returns the remap submission number. Lock held.
+static u64 compact_execute_pending() {
+    ID3D12CommandList* cl = g_sync.compact_pending_list;
+    u64 copy_num = gpu_queue_execute(g_sync.tile_queue, g_sync.tile_slot, 1, &cl);
+    gpu_list_pool_submitted(&g_sync.compact_lists, g_sync.compact_pending_entry, copy_num);
+    for (u32 i = 0; i != g_sync.compact_batch_n; i++) {
+        CompactedTex& c = g_sync.compact_batch[i];
+        TextureTiles* t = c.entry->tiles;
+        for (u32 m = c.first_group; m != c.first_group + c.group_count; m++) {
+            const CompactMovedGroup& mg = g_sync.compact_groups[m];
+            add_group(c.tmp, &s_unmap_batch, nullptr, t->groups[mg.group_idx], nullptr);
+        }
+        flush_tiles(c.tmp, &s_unmap_batch);
+        for (u32 m = c.first_group; m != c.first_group + c.group_count; m++) {
+            const CompactMovedGroup& mg = g_sync.compact_groups[m];
+            const TileGroup& tg = t->groups[mg.group_idx];
+            const u32* nt = &g_sync.compact_new_tiles[mg.tile_offset];
+            add_group(c.tex, &s_map_batch, gpu_tile_heap(nt[0]), tg, nt);
+            for (u32 k = 0; k != tg.count; k++)
+                t->tiles[tg.first + k] = nt[k];
+        }
+        flush_tiles(c.tex, &s_map_batch);
+    }
+    u64 remap_num = gpu_queue_execute(g_sync.tile_queue, g_sync.tile_slot, 0, nullptr);
+    g_sync.tiles_changed = false;
+    for (u32 i = 0; i != g_sync.compact_batch_n; i++) {
+        gpu_retire(g_sync.compact_batch[i].tmp);
+        gpu_retire(g_sync.compact_batch[i].tex);
+    }
+    if (g_sync.compact_new_tiles_n)
+        gpu_tiles_free(g_sync.compact_new_tiles_n, g_sync.compact_old_tiles);
+    compact_clear_pending();
+    gpu_tiles_reclaim();
+    return remap_num;
+}
+
+// Runs compaction: executes a selected batch once its point is reached, else (paced) selects the next
+// batch and records its copies into clones without submitting them yet (see the ordering note above).
+// Returns the remap submission number on the tile queue, or 0 if nothing executed. Lock held.
+static u64 compact_draining_tiles_locked() {
+    if (!g_sync.tile_queue || g_sync.tile_slot == GPU_NO_QUEUE)
+        return 0;
+    if (InterlockedCompareExchange(&g_sync.compact_pending_active, 0, 0)) {
+        if (!gpu_retire_point_reached(g_sync.compact_point))
+            return 0;
+        if (!compact_validate_pending()) {
+            compact_abort_pending();
+            return 0;
+        }
+        return compact_execute_pending();
+    }
+    if (!g_sync.tiled_count)
+        return 0;
+    u64 now_ms = GetTickCount64();
+    if ((LONG64)(now_ms - (u64)g_sync.compact_check_ms) >= (LONG64)COMPACT_CHECK_MS) {
+        g_sync.compact_check_ms = (LONG64)now_ms;
+        gpu_tiles_update_compaction();
+    }
+    if (!gpu_tile_pool_has_draining())
+        return 0;
+    if (COMPACT_PACE_MS > now_ms - (u64)g_sync.compact_last_ms)
+        return 0;
+    g_sync.compact_last_ms = (LONG64)now_ms;
+    gpu_handed_point(&g_sync.compact_point);
+
+    u32 batch_n = 0, moved_n = 0, new_tiles_n = 0;
+    ID3D12GraphicsCommandList8* compact_list = nullptr;
+    u32 compact_entry = 0;
+    u32 count = (u32)g_sync.tiled_count;
+    if (g_sync.compact_cursor >= count)
+        g_sync.compact_cursor = 0;
+    bool stop_alloc = false;
+    for (u32 scanned = 0;
+         scanned != count && batch_n != COMPACT_MAX_TEXTURES && !(new_tiles_n >= COMPACT_MAX_TILES) && !stop_alloc;
+         scanned++) {
+        u32 idx = g_sync.compact_cursor;
+        g_sync.compact_cursor = (idx + 1 != count) ? (idx + 1) : 0;
+        SyncEntry* e = g_sync.tiled_entries[idx];
+        if (!e || !e->tiles || e->dirty || !e->loaded || e->resource->host_written)
+            continue;
+        ID3D12Resource* tex = *(ID3D12Resource* const volatile*)&e->resource->texture;
+        if (!tex)
+            continue;
+        const TextureTiles* t = e->tiles;
+        bool has_draining = false;
+        for (u32 g = 0; g != t->group_count; g++) {
+            const TileGroup& tg = t->groups[g];
+            if (tg.mapped && !tg.unmap_pending && gpu_tile_is_draining(t->tiles[tg.first])) {
+                has_draining = true;
+                break;
+            }
+        }
+        if (!has_draining)
+            continue;
+        u32 first_group = moved_n;
+        u32 first_tile = new_tiles_n;
+        for (u32 g = 0; g != t->group_count && moved_n != COMPACT_BUF_TILES; g++) {
+            const TileGroup& tg = t->groups[g];
+            if (!tg.mapped || tg.unmap_pending || !gpu_tile_is_draining(t->tiles[tg.first]))
+                continue;
+            if (tg.count > TILE_BATCH) {
+                // Standard groups hold one tile; only a packed group can pass a batch. Packed mips
+                // are sub-tile by construction (a handful of tiles per slice), so this is a
+                // diagnostic for a shape nobody has measured, not an expected path: skipping it
+                // silently would starve that heap's draining forever.
+                LOG_W_ONCE("d3d12", "a packed tile group of %u tiles won't compact", tg.count);
+                continue;
+            }
+            // Pacing budget, except a group that starts an empty batch may fill the buffers alone:
+            // without that, a group larger than the budget could never move at all.
+            u32 limit = (new_tiles_n == 0) ? COMPACT_BUF_TILES : COMPACT_MAX_TILES;
+            if (new_tiles_n + tg.count > limit)
+                break; // deferred to a later batch (the cursor rounds back to this texture)
+            if (!gpu_tiles_alloc_compact(tg.count, &g_sync.compact_new_tiles[new_tiles_n])) {
+                stop_alloc = true;
+                break;
+            }
+            for (u32 k = 0; k != tg.count; k++)
+                g_sync.compact_old_tiles[new_tiles_n + k] = t->tiles[tg.first + k];
+            g_sync.compact_groups[moved_n++] = {g, tg.at, tg.count, new_tiles_n};
+            new_tiles_n += tg.count;
+        }
+        if (moved_n == first_group)
+            continue;
+        D3D12_RESOURCE_DESC desc = tex->GetDesc();
+        ID3D12Resource* tmp = nullptr;
+        HRESULT hr = gpu_device()->CreateReservedResource2(&desc, D3D12_BARRIER_LAYOUT_COMMON, nullptr,
+                                                           nullptr, 0, nullptr, IID_PPV_ARGS(&tmp));
+        if (FAILED(hr) || !tmp) {
+            if (!gpu_device_lost(hr))
+                LOG_E("d3d12", "texture compaction: cannot create a clone texture (0x%08lx); batch skipped",
+                      (unsigned long)hr);
+            gpu_tiles_free(new_tiles_n - first_tile, &g_sync.compact_new_tiles[first_tile]);
+            moved_n = first_group;
+            new_tiles_n = first_tile;
+            break;
+        }
+        tex->AddRef();
+        for (u32 m = first_group; m != moved_n; m++) {
+            const CompactMovedGroup& mg = g_sync.compact_groups[m];
+            TileGroup tg = {};
+            tg.at = mg.at;
+            tg.count = mg.count;
+            const u32* nt = &g_sync.compact_new_tiles[mg.tile_offset];
+            add_group(tmp, &s_map_batch, gpu_tile_heap(nt[0]), tg, nt);
+        }
+        flush_tiles(tmp, &s_map_batch);
+        if (!compact_list) {
+            compact_list = gpu_list_pool_begin(&g_sync.compact_lists, gpu_queue_completed(g_sync.tile_slot),
+                                               &compact_entry);
+            if (!compact_list) {
+                // Roll this texture back alone: unmap its clone (counted) before freeing its tiles.
+                for (u32 m = first_group; m != moved_n; m++) {
+                    const CompactMovedGroup& mg = g_sync.compact_groups[m];
+                    TileGroup tg = {};
+                    tg.at = mg.at;
+                    tg.count = mg.count;
+                    add_group(tmp, &s_unmap_batch, nullptr, tg, nullptr);
+                }
+                flush_tiles(tmp, &s_unmap_batch);
+                submit_tile_changes();
+                gpu_tiles_free(new_tiles_n - first_tile, &g_sync.compact_new_tiles[first_tile]);
+                gpu_retire(tmp);
+                gpu_retire(tex);
+                moved_n = first_group;
+                new_tiles_n = first_tile;
+                break;
+            }
+        }
+        for (u32 m = first_group; m != moved_n; m++) {
+            const CompactMovedGroup& mg = g_sync.compact_groups[m];
+            TileGroup tg = {};
+            tg.at = mg.at;
+            tg.count = mg.count;
+            compact_group_copy_record(compact_list, tmp, tex, desc, e->resource->desc.Format, t, tg);
+        }
+        D3D12_TEXTURE_BARRIER b = {};
+        b.SyncBefore = D3D12_BARRIER_SYNC_COPY;
+        b.SyncAfter = D3D12_BARRIER_SYNC_NONE;
+        b.AccessBefore = D3D12_BARRIER_ACCESS_COPY_DEST;
+        b.AccessAfter = D3D12_BARRIER_ACCESS_NO_ACCESS;
+        b.LayoutBefore = D3D12_BARRIER_LAYOUT_COMMON;
+        b.LayoutAfter = D3D12_BARRIER_LAYOUT_COMMON;
+        b.pResource = tmp;
+        b.Subresources.IndexOrFirstMipLevel = 0xFFFFFFFF;
+        D3D12_BARRIER_GROUP bg = {D3D12_BARRIER_TYPE_TEXTURE, 1};
+        bg.pTextureBarriers = &b;
+        compact_list->Barrier(1, &bg);
+        g_sync.compact_batch[batch_n++] = {e, e->resource, tex, tmp, e->tiles, e->dirty_gen, first_group,
+                                           moved_n - first_group};
+    }
+    g_sync.compact_batch_n = batch_n;
+    g_sync.compact_new_tiles_n = new_tiles_n;
+    if (!batch_n) {
+        // No list was begun (it begins only once a texture is ready to record), so nothing to close,
+        // submit or unmap: any rolled-back texture already freed its tiles above.
+        compact_clear_pending();
+        gpu_tiles_reclaim();
+        return 0;
+    }
+    HRESULT close_hr = compact_list->Close();
+    if (FAILED(close_hr)) {
+        if (!gpu_device_lost(close_hr))
+            LOG_E("d3d12", "texture compaction: cannot close the copy list (0x%08lx); batch aborted",
+                  (unsigned long)close_hr);
+        // The list will not Reset again: discard its pool entry (retiring list and allocator) so
+        // the next batch begins a fresh list instead of retrying this one in gpu_list_pool_begin.
+        gpu_list_pool_discard(&g_sync.compact_lists, compact_entry);
+        // The clones' tiles are mapped: counted-unmap them before freeing (compact_abort_pending).
+        compact_abort_pending();
+        return 0;
+    }
+    g_sync.compact_pending_list = compact_list;
+    g_sync.compact_pending_entry = compact_entry;
+    InterlockedExchange(&g_sync.compact_pending_invalid, 0);
+    InterlockedExchange(&g_sync.compact_pending_active, 1);
+    return 0;
+}
+
 bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list,
                          TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging) {
     report_refused();
@@ -2863,8 +3339,9 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D1
     u64 ts1 = prof ? prof_now_qpc() : 0;
     if (prof)
         prof_record(PROF_TS_POLL_DEV, prof_qpc_to_us(ts1 - ts0));
+    bool compact_due = queue == g_sync.tile_queue && compaction_pending();
     if (!g_sync.removed_count && !g_sync.dirty && !g_sync.pending_count && !g_add_inbox.pending &&
-        !g_mark_res_inbox.pending && !g_watch_inbox.pending && !g_strip_watch_inbox.pending) {
+        !g_mark_res_inbox.pending && !g_watch_inbox.pending && !g_strip_watch_inbox.pending && !compact_due) {
         if (all_drained)
             *all_drained = true;
         list->Close(); // taken again by the pool's next begin
@@ -2908,6 +3385,11 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D1
         }
         ID3D12CommandList* lists[1] = {list};
         *number = gpu_queue_execute(queue, slot, recorded ? 1 : 0, lists);
+    }
+    if (queue == g_sync.tile_queue) {
+        u64 compact_num = compact_draining_tiles_locked();
+        if (compact_num > *number)
+            *number = compact_num;
     }
     SyncReportSnapshot snap;
     bool do_report = snapshot_sync_stats_locked(&snap);
@@ -3179,6 +3661,8 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
             bool tiles_ok = false;
             if (!e.tiles) {
                 e.tiles = make_tiles(e, texture);
+                if (e.tiles)
+                    tiled_entries_add_locked(&e);
                 e.tiles_dirty = true;
             }
             if (e.tiles) {

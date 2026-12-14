@@ -59,6 +59,18 @@ void gpu_list_pool_submitted(GpuListPool* pool, u32 entry, u64 number) {
     reuse_submitted(&pool->order, entry, number);
 }
 
+void gpu_list_pool_discard(GpuListPool* pool, u32 entry) {
+    if (entry >= pool->order.count)
+        return;
+    // No order surgery and no allocation: the entry is taken and unsubmitted, so reuse_take hands
+    // it out again (its last submission finished, or it never had one) and begin, seeing a null
+    // list, creates a fresh allocator and list for it. Zeroing it is what keeps the retired
+    // pointers from being reused or retired a second time by gpu_list_pool_release.
+    gpu_retire(pool->entries[entry].list);
+    gpu_retire(pool->entries[entry].allocator);
+    memset(&pool->entries[entry], 0, sizeof(GpuPooledList));
+}
+
 void gpu_list_pool_release(GpuListPool* pool) {
     for (u32 i = 0; i < pool->order.count; i++) {
         gpu_retire(pool->entries[i].list);

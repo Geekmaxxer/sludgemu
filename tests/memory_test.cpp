@@ -10,6 +10,7 @@
 #include "core/memory.h"
 #include "gpu/gpu_window.h"
 #include "gpu/rt_structures.h"
+#include "gpu/tile_pool.h"
 #include "test.h"
 
 int g_failures = 0;
@@ -2588,6 +2589,56 @@ static void test_rt_structures_reclaim() {
     free_slots.release();
 }
 
+static void test_tile_pool_compaction() {
+    const u32 H = GPU_TILE_HEAP_TILES;
+    const u32 MAX_U = GPU_TEX_COMPACT_MAX_USED;
+    const u32 HEAD = GPU_TEX_COMPACT_HEADROOM_TILES;
+
+    // <= 2 eligible heaps: never drain.
+    {
+        const u32 used[2] = {10, 20};
+        const bool elig[2] = {true, true};
+        CHECK(gpu_tile_pick_draining_heap(used, elig, 2, H, 0, MAX_U, HEAD) == 2);
+    }
+    // All heaps above max_used: none picked.
+    {
+        const u32 used[5] = {600, 700, 800, 900, 1024};
+        const bool elig[5] = {true, true, true, true, true};
+        CHECK(gpu_tile_pick_draining_heap(used, elig, 5, H, 0, MAX_U, HEAD) == 5);
+    }
+    // Insufficient headroom: other_free < draining_used + used + 2*H -> none picked.
+    {
+        const u32 used[4] = {100, 700, 700, 700}; // other_free = 324+324+324 = 972 < 100 + 2048
+        const bool elig[4] = {true, true, true, true};
+        CHECK(gpu_tile_pick_draining_heap(used, elig, 4, H, 0, MAX_U, HEAD) == 4);
+    }
+    // Sufficient headroom: picks sparsest live (>0) heap, tie-breaking by lowest slot.
+    {
+        const u32 used[7] = {43, 1, 2, 1, 210, 800, 1024};
+        const bool elig[7] = {true, true, true, true, true, true, true};
+        // other_free excluding slot 1 = (1024-43)+(1024-2)+(1024-1)+(1024-210)+(1024-800)+0 = 4064 >= 1+2048
+        CHECK(gpu_tile_pick_draining_heap(used, elig, 7, H, 0, MAX_U, HEAD) == 1);
+        // Once slot 1 is marked draining (elig[1]=false, draining_used=1), next pick is slot 3 (also 1 tile).
+        const bool elig2[7] = {true, false, true, true, true, true, true};
+        CHECK(gpu_tile_pick_draining_heap(used, elig2, 7, H, 1, MAX_U, HEAD) == 3);
+    }
+    // Respects draining_used at the headroom boundary.
+    {
+        // 4 heaps: slot 0 has 100 used; slots 1..3 have 200 used each -> other_free = 3 * 824 = 2472.
+        // 2472 >= draining_used + 100 + 2048 iff draining_used <= 324.
+        const u32 used[4] = {100, 200, 200, 200};
+        const bool elig[4] = {true, true, true, true};
+        CHECK(gpu_tile_pick_draining_heap(used, elig, 4, H, 324, MAX_U, HEAD) == 0);
+        CHECK(gpu_tile_pick_draining_heap(used, elig, 4, H, 325, MAX_U, HEAD) == 4);
+    }
+    // Empty heaps (used==0) are skipped (already handled by empty-heap reclaim).
+    {
+        const u32 used[5] = {0, 50, 200, 200, 200};
+        const bool elig[5] = {true, true, true, true, true};
+        CHECK(gpu_tile_pick_draining_heap(used, elig, 5, H, 0, MAX_U, HEAD) == 1);
+    }
+}
+
 static void test_committed_bitmap_and_ranges() {
     mem_add_write_listener(on_write);
     MemAddressLimits limits = {};
@@ -3503,6 +3554,7 @@ void test_placed_targets();
 void test_sync_span_index();
 void test_depth_twins();
 void test_srgb_uav();
+void test_texture_tile_compaction();
 void test_pipeline_admission();
 void test_static_samplers();
 void test_dlss_params();
@@ -3547,6 +3599,7 @@ int main(int argc, char** argv) {
     test_committed_span();
     test_gpu_window_merge_grow();
     test_rt_structures_reclaim();
+    test_tile_pool_compaction();
     test_nonmonotonic_frame_watch();
     test_backing_host_ptr();
     test_frame_aliases_many();
@@ -3601,6 +3654,7 @@ int main(int argc, char** argv) {
     if (!cpu_only) {
         test_depth_twins();
         test_srgb_uav();
+        test_texture_tile_compaction();
     }
     test_pipeline_admission();
     test_static_samplers();
