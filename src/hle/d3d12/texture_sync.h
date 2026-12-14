@@ -42,7 +42,9 @@ bool texture_sync_tracks(const D3D12_RESOURCE_DESC1& desc);
 bool texture_sync_tiles(const D3D12_RESOURCE_DESC1& desc);
 
 void texture_sync_add(ConsoleResource* r);
-void texture_sync_remove(ConsoleResource* r);
+// Removes `r` from texture sync. Returns true if its desktop texture was queued for deferred tile
+// unmapping and retirement on the tile queue (which owns a reference until unmapped).
+bool texture_sync_remove(ConsoleResource* r);
 
 
 enum TextureMarkReason : u8 {

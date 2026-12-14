@@ -110,6 +110,7 @@ struct TextureTiles;
 struct RemovedTexture {
     ID3D12Resource* texture;
     TextureTiles* tiles;
+    bool recycle;
 };
 
 // Tiles of a group whose title memory went away, unmapped once the work counted before that finished
@@ -1178,13 +1179,14 @@ void texture_sync_add(ConsoleResource* r) {
 
 static void free_tiles(TextureTiles* t);
 
-static void retire_tiles(ID3D12Resource* texture, TextureTiles* t);
+static bool retire_tiles(ID3D12Resource* texture, TextureTiles* t, bool recycle);
 
-void texture_sync_remove(ConsoleResource* r) {
+bool texture_sync_remove(ConsoleResource* r) {
     u64 start = 0, size = 0;
     u8 removed_strips = 0;
     u8 removed_strip_shift = 0;
     bool had_tiles = false;
+    bool deferred_unmap = false;
     u64 ref_base = 0, ref_size = 0;
     AcquireSRWLockExclusive(&g_sync.lock);
     bool refused_cpu = drain_inboxes_locked(&ref_base, &ref_size);
@@ -1213,7 +1215,8 @@ void texture_sync_remove(ConsoleResource* r) {
             if (g_sync.compact_batch[i].entry == e)
                 InterlockedExchange(&g_sync.compact_pending_invalid, 1);
         tiled_entries_remove_locked(e);
-        retire_tiles(r->texture, e->tiles);
+        bool recycle = r->reserved && r->placed_view && !r->host_written && !r->cast_views;
+        deferred_unmap = retire_tiles(r->texture, e->tiles, recycle);
         start = e->start;
         size = e->end - start;
         removed_strips = e->strip_count;
@@ -1250,6 +1253,7 @@ void texture_sync_remove(ConsoleResource* r) {
             mem_unwatch_writes((const void*)(start + off), len, TEX_STRIP_WATCH_CLIENT);
         }
     }
+    return deferred_unmap;
 }
 
 // Refills refused for textures GPU copies wrote, logged at most every 10 s, when they moved: how often title
@@ -2803,27 +2807,28 @@ static void scratch_barrier(ID3D12GraphicsCommandList8* list, ID3D12Resource* bu
 // when they run. Its tiles stay mapped until the next texture_sync_record unmaps them on the tile queue;
 // title work counted after that waits for it, so its writes go nowhere, and the tiles go back to the pool
 // once the work counted before it finished. Sync lock held.
-static void retire_tiles(ID3D12Resource* texture, TextureTiles* t) {
+static bool retire_tiles(ID3D12Resource* texture, TextureTiles* t, bool recycle) {
     bool mapped = false;
     for (u32 i = 0; t && i < t->group_count && !mapped; i++)
         mapped = t->groups[i].mapped;
     if (!mapped || !texture) {
         free_tiles(t); // nothing mapped (or no texture to have mapped them)
-        return;
+        return false;
     }
     if ((u32)g_sync.removed_count == g_sync.removed_capacity) {
         u32 capacity = g_sync.removed_capacity ? g_sync.removed_capacity * 2 : 64;
         RemovedTexture* grown = (RemovedTexture*)realloc(g_sync.removed, capacity * sizeof(RemovedTexture));
         if (!grown) {
             LOG_E_ONCE("d3d12", "out of memory removing textures; their tiles are lost");
-            return; // lost rather than handed out while work may write them
+            return false; // lost rather than handed out while work may write them
         }
         g_sync.removed = grown;
         g_sync.removed_capacity = capacity;
     }
     texture->AddRef();
-    g_sync.removed[g_sync.removed_count] = {texture, t};
+    g_sync.removed[g_sync.removed_count] = {texture, t, recycle};
     g_sync.removed_count = g_sync.removed_count + 1;
+    return true;
 }
 
 // Unmaps the tiles of removed textures on the tile queue; the textures go once that is counted
@@ -2861,8 +2866,12 @@ static void submit_tile_changes() {
     g_sync.freed_count = 0;
     if (freed_n)
         gpu_tiles_reclaim();
-    for (long i = 0; i < g_sync.removed_count; i++)
-        gpu_retire(g_sync.removed[i].texture); // (hands over the reference retire_tiles took)
+    for (long i = 0; i < g_sync.removed_count; i++) {
+        if (g_sync.removed[i].recycle)
+            console_reserved_texture_retire(g_sync.removed[i].texture);
+        else
+            gpu_retire(g_sync.removed[i].texture); // (hands over the reference retire_tiles took)
+    }
     g_sync.removed_count = 0;
 }
 

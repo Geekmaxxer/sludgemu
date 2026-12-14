@@ -598,6 +598,8 @@ struct ConsoleResource {
 };
 
 void console_resource_init();
+// Hands an unmapped placed-view reserved desktop texture to the recycle pool (takes ownership of the reference).
+void console_reserved_texture_retire(ID3D12Resource* texture);
 
 // CPU access to a texture's memory in the console layout (resource_cpu.cpp): the WriteToSubresource and
 // ReadFromSubresource entries.

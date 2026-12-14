@@ -26,6 +26,7 @@ add_executable(sludgemu_tests
     shared_tiles_test.cpp
     tile_classes_test.cpp
     texture_source_plan_test.cpp
+    reserved_pool_test.cpp
     page_entries_test.cpp
     dxil_writer_test.cpp
     dxil_from_ir_test.cpp

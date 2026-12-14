@@ -13,6 +13,7 @@
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/depth_twins.h"
 #include "hle/d3d12/placed_targets.h"
+#include "hle/d3d12/reserved_pool.h"
 #include "hle/d3d12/target_tiles.h"
 #include "hle/d3d12/target_readback.h"
 #include "hle/d3d12/texture_sync.h"
@@ -144,12 +145,98 @@ static bool reserved_texture_supported(const D3D12_RESOURCE_DESC1& desc) {
     return tiled_formats[desc.Format] == 1;
 }
 
+// --- placed-view reserved texture recycle pool -------------------------------------------------------
+
+static struct {
+    SRWLOCK lock;
+    ReservedTexturePool pool;
+} g_reserved_pool = {SRWLOCK_INIT, {}};
+
+static bool reserved_point_reached(const GpuRetirePoint& point, void*) {
+    return gpu_retire_point_reached(point);
+}
+
+static bool reserved_sole_owner(void* resource, void*) {
+    ID3D12Resource* r = (ID3D12Resource*)resource;
+    r->AddRef();
+    return r->Release() == 1;
+}
+
+static ID3D12Resource* acquire_reserved_texture(const D3D12_RESOURCE_DESC1& desc) {
+    ReservedTextureKey key;
+    if (!reserved_texture_key_from_desc1(desc, &key))
+        return nullptr;
+    u64 now_ms = GetTickCount64();
+    void* to_release[128];
+    u32 rel_n = 0;
+    void* to_retire[128];
+    u32 ret_n = 0;
+
+    AcquireSRWLockExclusive(&g_reserved_pool.lock);
+    bool have_pending = g_reserved_pool.pool.pending_count != 0;
+    ID3D12Resource* tex = (ID3D12Resource*)reserved_pool_pop_ready(&g_reserved_pool.pool, key, !have_pending);
+    if (!tex && have_pending) {
+        reserved_pool_drain_pending(&g_reserved_pool.pool, 256u, now_ms, reserved_point_reached,
+                                    reserved_sole_owner, nullptr, to_release, &rel_n, ARRAY_COUNT(to_release),
+                                    to_retire, &ret_n, ARRAY_COUNT(to_retire));
+        tex = (ID3D12Resource*)reserved_pool_pop_ready(&g_reserved_pool.pool, key, true);
+    }
+    ReleaseSRWLockExclusive(&g_reserved_pool.lock);
+
+    for (u32 i = 0; i < rel_n; i++)
+        ((ID3D12Resource*)to_release[i])->Release();
+    if (ret_n)
+        gpu_retire_batch((IUnknown* const*)to_retire, ret_n);
+    return tex;
+}
+
+void console_reserved_texture_retire(ID3D12Resource* texture) {
+    if (!texture)
+        return;
+    D3D12_RESOURCE_DESC d = texture->GetDesc();
+    ReservedTextureKey key;
+    if (!reserved_texture_key_from_desc(d, &key)) {
+        gpu_retire(texture);
+        return;
+    }
+    GpuRetirePoint point;
+    gpu_retire_point(&point);
+    u64 now_ms = GetTickCount64();
+    void* to_release[64];
+    u32 rel_n = 0;
+    void* to_retire[65];
+    u32 ret_n = 0;
+    void* overflow = nullptr;
+
+    AcquireSRWLockExclusive(&g_reserved_pool.lock);
+    if (g_reserved_pool.pool.pending_count >= 128u) {
+        reserved_pool_drain_pending(&g_reserved_pool.pool, 128u, now_ms, reserved_point_reached,
+                                    reserved_sole_owner, nullptr, to_release, &rel_n, ARRAY_COUNT(to_release),
+                                    to_retire, &ret_n, 64u);
+    }
+    reserved_pool_push_pending(&g_reserved_pool.pool, texture, key, point, now_ms, &overflow);
+    ReleaseSRWLockExclusive(&g_reserved_pool.lock);
+
+    if (overflow)
+        to_retire[ret_n++] = overflow;
+    for (u32 i = 0; i < rel_n; i++)
+        ((ID3D12Resource*)to_release[i])->Release();
+    if (ret_n)
+        gpu_retire_batch((IUnknown* const*)to_retire, ret_n);
+}
+
 // Textures following the title's mappings get reserved desktop textures (see texture_sync): their
 // tiles get VRAM only where the title mapped memory. nullptr where that can't be.
 static ID3D12Resource* create_reserved_texture(ConsoleResource* r, const D3D12_RESOURCE_DESC1& desc,
                                                D3D12_BARRIER_LAYOUT layout) {
     if (!texture_sync_tiles(r->desc) || !reserved_texture_supported(desc))
         return nullptr;
+    if (r->placed_view && layout == D3D12_BARRIER_LAYOUT_COMMON) {
+        if (ID3D12Resource* reused = acquire_reserved_texture(desc)) {
+            r->reserved = true;
+            return reused;
+        }
+    }
     D3D12_RESOURCE_DESC reserved = desc0_from_desc1(desc);
     reserved.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
     ID3D12Resource* texture = nullptr;
@@ -853,12 +940,20 @@ static void resource_destroy(void* object) {
         forget_placed_texture(r);
     if (!r->placed_view && written_texture(r))
         forget_written_texture(r);
+    bool deferred_unmap = false;
     if (texture_sync_tracks(r->desc))
-        texture_sync_remove(r);
+        deferred_unmap = texture_sync_remove(r);
     target_readback_forget(r);
     uncount_texture(r);
     target_tiles_remove(r);
-    gpu_retire(r->texture);
+    if (r->texture && r->reserved && r->placed_view && !r->host_written && !r->cast_views) {
+        if (deferred_unmap)
+            r->texture->Release(); // g_sync.removed holds the live ref until unmap_removed + submit_tile_changes
+        else
+            console_reserved_texture_retire(r->texture);
+    } else {
+        gpu_retire(r->texture);
+    }
     gpu_retire(r->depth_twin);
     gpu_retire(r->stencil_twin);
     if (r->buf_cache_leased && r->buf_cache_res)
@@ -1926,6 +2021,26 @@ void console_memory_report(const char* why) {
               (unsigned long long)(rep_nonlazy >> 20), prog_n, (unsigned long long)(dxil_owned >> 20),
               (unsigned long long)(prog_code >> 20),
               (unsigned long long)(tex_used >> 20), (unsigned long long)(tex_reserved >> 20), tex_reclaimed);
+        u64 rp_hits, rp_misses, rp_ret, rp_prom, rp_evr, rp_evp;
+        u32 rp_ready, rp_pend;
+        AcquireSRWLockExclusive(&g_reserved_pool.lock);
+        rp_hits = g_reserved_pool.pool.hits;
+        rp_misses = g_reserved_pool.pool.misses;
+        rp_ready = g_reserved_pool.pool.ready_count;
+        rp_pend = g_reserved_pool.pool.pending_count;
+        rp_ret = g_reserved_pool.pool.retired;
+        rp_prom = g_reserved_pool.pool.promoted;
+        rp_evr = g_reserved_pool.pool.evicted_ready;
+        rp_evp = g_reserved_pool.pool.evicted_pending;
+        ReleaseSRWLockExclusive(&g_reserved_pool.lock);
+        if (rp_ret || rp_hits || rp_misses) {
+            LOG_I("d3d12",
+                  "memory:   reserved texture pool: %llu hits / %llu misses (ready %u, pending %u, retired "
+                  "%llu, promoted %llu, evicted %llu/%llu)",
+                  (unsigned long long)rp_hits, (unsigned long long)rp_misses, rp_ready, rp_pend,
+                  (unsigned long long)rp_ret, (unsigned long long)rp_prom, (unsigned long long)rp_evr,
+                  (unsigned long long)rp_evp);
+        }
     }
     LOG_I("d3d12",
           "memory:   render target tiles: %u textures; %llu MiB shared through title memory + %llu MiB their "
