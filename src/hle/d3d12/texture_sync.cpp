@@ -52,6 +52,9 @@ struct SyncEntry {
     u8 no_direct_fail;        // 7 (scattered frames) or 8 (closed physical chunk), else 0
     bool tiles_dirty;         // true when reserved tile mappings need re-checking in update_tiles()
     bool tiles_any_mapped;    // cached return value of last clean update_tiles()
+    bool dormant_dirty;       // placed_view parked with view_slot_refs == 0; wake-up queues full upload
+    bool map_pending;         // a TEX_MARK_MAP arrived whose tile unmapping no submit has processed yet
+    bool wake_urgent;         // resurrected from dormant: full upload must not wait behind the budget
 };
 
 struct StripEntryRef {
@@ -82,6 +85,8 @@ struct SyncStats {
     u64 recycle_reject_pending;
     u64 recycle_reject_compact;
     u64 tiles_lost;
+    u64 dormant_parked;
+    u64 dormant_woken;
 };
 
 struct HotTex {
@@ -128,8 +133,9 @@ struct PendingUnmap {
     bool issued;    // unmapped on the tile queue: goes once that is counted
 };
 
-#define TEX_SYNC_STATE_FULL_DIRTY  1u
-#define TEX_SYNC_STATE_LOADED 2u
+#define TEX_SYNC_STATE_FULL_DIRTY 1L
+#define TEX_SYNC_STATE_LOADED     2L
+#define TEX_SYNC_STATE_DORMANT    4L
 
 template <typename T> struct SyncInbox {
     SRWLOCK lock; // leaf lock; strictly ordered after g_sync.lock when both are held
@@ -197,6 +203,7 @@ struct MarkResInboxItem {
     ConsoleResource* resource;
     TextureMarkReason reason;
     bool only_if_gpu_written;
+    bool wake; // texture_sync_wake_resource resurrection (vs an ordinary resource mark)
 };
 
 static SyncInbox<AddInboxItem> g_add_inbox = {SRWLOCK_INIT};
@@ -204,6 +211,7 @@ static SyncInbox<WatchInboxItem> g_watch_inbox = {SRWLOCK_INIT};
 static SyncInbox<WatchInboxItem> g_strip_watch_inbox = {SRWLOCK_INIT};
 static SyncInbox<MarkResInboxItem> g_mark_res_inbox = {SRWLOCK_INIT};
 
+static volatile LONG64 g_sync_wake_gen; // bumped only by successful wake pushes (real resurrections)
 struct HostWrittenEntry {
     u64 start;
     u64 end;
@@ -318,6 +326,7 @@ static struct {
     u32 dirty_list_capacity;
     u32 dirty_linear; // dirty entries with e.linear (under lock)
     u32 dirty_urgent; // dirty entries with e.resource->host_written (under lock)
+    u32 wake_urgent;  // dirty entries resurrected from dormant (under lock)
     volatile long dirty; // entries marked and not uploaded yet
     volatile LONG64 placed_skipped_fast; // lock-free placed-texture skips folded into stats.placed_skipped
     // Removed textures whose tiles are still mapped (with a reference to each texture): the next
@@ -587,6 +596,23 @@ static void dirty_list_push(ConsoleResource* r) {
     g_sync.dirty_list[g_sync.dirty_list_count++] = r;
 }
 
+// Front insertion for woken entries: they are first consumers of the per-submit caps that the
+// urgent budget bypass cannot exceed (MAX_UPLOADS, sources). Same growth as dirty_list_push.
+static void dirty_list_push_front(ConsoleResource* r) {
+    if (g_sync.dirty_list_count == g_sync.dirty_list_capacity) {
+        u32 cap = g_sync.dirty_list_capacity ? g_sync.dirty_list_capacity * 2 : 64;
+        ConsoleResource** grown = (ConsoleResource**)realloc(g_sync.dirty_list, cap * sizeof(ConsoleResource*));
+        if (!grown)
+            FATAL("out of memory tracking dirty textures");
+        g_sync.dirty_list = grown;
+        g_sync.dirty_list_capacity = cap;
+    }
+    memmove(&g_sync.dirty_list[1], &g_sync.dirty_list[0],
+            (usize)g_sync.dirty_list_count * sizeof(ConsoleResource*));
+    g_sync.dirty_list[0] = r;
+    g_sync.dirty_list_count++;
+}
+
 static const char* mark_reason_name(u8 r) {
     static const char* const k_names[TEX_MARK_REASON_COUNT] = {"oth", "add", "map", "dev",
                                                                "wat", "plc", "mip", "cpu"};
@@ -702,10 +728,12 @@ static void log_sync_stats(const SyncReportSnapshot& s) {
     u64 d_rec_pend = a.recycle_reject_pending - b.recycle_reject_pending;
     u64 d_rec_comp = a.recycle_reject_compact - b.recycle_reject_compact;
     u64 d_tiles_lost = a.tiles_lost - b.tiles_lost;
+    u64 d_dorm_park = a.dormant_parked - b.dormant_parked;
+    u64 d_dorm_wake = a.dormant_woken - b.dormant_woken;
     LOG_I("d3d12",
           "texture sync, last %.0f s: batches=%llu (cap=%llu), loads=%llu (res=%llu lin=%llu subs=%llu), "
           "staged=%llu MiB direct=%llu MiB (dir_pt=%llu dir_win=%llu), plc_skip=%llu pool_rej(pend/comp)=%llu/%llu "
-          "tiles_lost=%llu; "
+          "tiles_lost=%llu dorm=%llu/%llu; "
           "marks_new(add/map/dev/wat/plc/mip/cpu=%llu/%llu/%llu/%llu/%llu/%llu/%llu); "
           "up_rsn(add/map/dev/wat/plc/mip/cpu=%llu/%llu/%llu/%llu/%llu/%llu/%llu)",
           (double)s.ms / 1000.0, (unsigned long long)d_batches, (unsigned long long)d_cap64,
@@ -713,6 +741,7 @@ static void log_sync_stats(const SyncReportSnapshot& s) {
           (unsigned long long)d_subs, (unsigned long long)d_staged, (unsigned long long)d_direct,
           (unsigned long long)d_dir_pt, (unsigned long long)d_dir_win, (unsigned long long)d_plc_skip,
           (unsigned long long)d_rec_pend, (unsigned long long)d_rec_comp, (unsigned long long)d_tiles_lost,
+          (unsigned long long)d_dorm_park, (unsigned long long)d_dorm_wake,
           (unsigned long long)(a.marks_new[TEX_MARK_ADD] - b.marks_new[TEX_MARK_ADD]),
           (unsigned long long)(a.marks_new[TEX_MARK_MAP] - b.marks_new[TEX_MARK_MAP]),
           (unsigned long long)(a.marks_new[TEX_MARK_DEV] - b.marks_new[TEX_MARK_DEV]),
@@ -834,8 +863,39 @@ static bool fully_dirty(const SyncEntry& e) {
 }
 
 static void update_resource_sync_state_locked(const SyncEntry& e) {
-    e.resource->sync_state =
-        (u8)((fully_dirty(e) ? TEX_SYNC_STATE_FULL_DIRTY : 0u) | (e.loaded ? TEX_SYNC_STATE_LOADED : 0u));
+    e.resource->sync_state = (fully_dirty(e) ? TEX_SYNC_STATE_FULL_DIRTY : 0L) |
+                             (e.loaded ? TEX_SYNC_STATE_LOADED : 0L) |
+                             (e.dormant_dirty ? TEX_SYNC_STATE_DORMANT : 0L);
+}
+
+// Parks an unreferenced placed_view entry (view_slot_refs == 0, lingering only in a ViewRecord grace
+// period) out of dirty uploads and write-watch re-arming so reused guest memory doesn't trigger
+// wasted staging/detiling. A Dekker store-load barrier (InterlockedExchange on sync_state before
+// re-reading view_slot_refs) pairs with InterlockedExchangeAdd in descriptor_heap's on_view_record_ref
+// so a concurrent 0->1 resurrection never misses its wake-up. Sync lock held.
+static bool try_park_dormant_locked(SyncEntry& e) {
+    ConsoleResource* r = e.resource;
+    if (!r->placed_view || r->host_written)
+        return false;
+    if (*(const volatile long*)&r->view_slot_refs > 0)
+        return false;
+    if (e.dormant_dirty) {
+        e.tiles_dirty = true;
+        g_sync.stats.dormant_parked++;
+        return true;
+    }
+    e.dormant_dirty = true;
+    e.tiles_dirty = true;
+    e.dirty_gen++;
+    long st = (e.loaded ? TEX_SYNC_STATE_LOADED : 0L) | TEX_SYNC_STATE_DORMANT;
+    InterlockedExchange(&r->sync_state, st);
+    if (*(const volatile long*)&r->view_slot_refs > 0) {
+        e.dormant_dirty = false;
+        update_resource_sync_state_locked(e);
+        return false;
+    }
+    g_sync.stats.dormant_parked++;
+    return true;
 }
 
 static u32 strip_lower_bound(u64 start) {
@@ -901,9 +961,19 @@ static bool mark_entry_dirty_locked(SyncEntry& e, TextureMarkReason reason = TEX
                                     u64 strip_mask = ~0ull, u64 sub_mask = ~0ull) {
     u8 r = (u8)reason < TEX_MARK_REASON_COUNT ? (u8)reason : (u8)TEX_MARK_OTHER;
     g_sync.stats.mark_attempts[r]++;
+    // The one absorb rule for parked entries (the park decision itself is record_uploads'): marks
+    // against a dormant entry are dropped — wake-up queues the full upload — except MAP, which must
+    // still unmap tiles, so it dirties (keeping dormant_dirty, hence the DORMANT bit and wake-up)
+    // and records map_pending for the unmap-only pass in record_uploads.
+    if (e.dormant_dirty && reason != TEX_MARK_MAP)
+        return false;
     e.dirty_gen++;
     if (reason == TEX_MARK_MAP || reason == TEX_MARK_MIPS || reason == TEX_MARK_ADD)
         e.tiles_dirty = true;
+    if (reason == TEX_MARK_MAP)
+        e.map_pending = true;
+    if (reason != TEX_MARK_MAP)
+        e.dormant_dirty = false;
     if (e.dirty) {
         e.dirty_strips |= strip_mask;
         e.dirty_subs |= sub_mask;
@@ -936,6 +1006,11 @@ static void clear_entry_dirty_locked(SyncEntry& e) {
         g_sync.dirty_linear--;
     if (e.resource->host_written && g_sync.dirty_urgent)
         g_sync.dirty_urgent--;
+    if (e.wake_urgent) {
+        e.wake_urgent = false;
+        if (g_sync.wake_urgent)
+            g_sync.wake_urgent--;
+    }
     InterlockedDecrement(&g_sync.dirty);
 }
 
@@ -1039,7 +1114,25 @@ static bool drain_inboxes_locked(u64* refused_base_out = nullptr, u64* refused_s
         if (!r || r->host_written)
             continue;
         SyncEntry* e = find_entry_locked(r);
-        if (e && !fully_dirty(*e)) {
+        if (!e)
+            continue;
+        if (e->dormant_dirty && item.wake) {
+            // Resurrected before this drain: full upload, urgent, first in line for the caps.
+            // record_uploads alone decides parking; absorbed marks never reach here as dirty.
+            e->dormant_dirty = false;
+            g_sync.stats.dormant_woken++;
+            mark_entry_dirty_locked(*e, item.reason);
+            if (!e->wake_urgent) {
+                e->wake_urgent = true;
+                g_sync.wake_urgent++;
+            }
+            dirty_list_remove(r);
+            dirty_list_push_front(r);
+        } else if (e->dormant_dirty && item.reason == TEX_MARK_MAP) {
+            mark_entry_dirty_locked(*e, item.reason); // dirties + map_pending, stays dormant
+        } else if (e->dormant_dirty) {
+            continue; // absorbed by mark_entry_dirty_locked's rule; wake-up queues the full upload
+        } else if (!fully_dirty(*e)) {
             if (item.only_if_gpu_written && e->loaded &&
                 !gpu_page_tables_any_gpu_written(e->start, e->end - e->start)) {
                 g_sync.stats.placed_skipped++;
@@ -1119,10 +1212,11 @@ static bool drain_inboxes_locked(u64* refused_base_out = nullptr, u64* refused_s
             if (texture_sync_traced(e.resource->desc))
                 LOG_I("d3d12", "texture trace: %p marked by strip %u write watch%s", (void*)e.resource, s,
                       refused ? " (refused: GPU copies wrote it)" : "");
-            if (refused)
+            if (refused) {
                 note_refused_cpu(base, size);
-            else
+            } else {
                 mark_entry_dirty_locked(e, TEX_MARK_WATCH, 1ull << s);
+            }
         }
     }
     return refused_cpu;
@@ -1367,18 +1461,30 @@ void texture_sync_mark(u64 address, u64 size, TextureMarkReason reason) {
 void texture_sync_mark_resource(ConsoleResource* r, TextureMarkReason reason, bool only_if_gpu_written) {
     if (!r || r->host_written || !texture_sync_tracks(r->desc))
         return;
-    u8 st = r->sync_state;
+    long st = *(const volatile long*)&r->sync_state;
     if (st & TEX_SYNC_STATE_FULL_DIRTY)
         return;
-    if (only_if_gpu_written && (st & TEX_SYNC_STATE_LOADED) &&
+    if (only_if_gpu_written && !(st & TEX_SYNC_STATE_DORMANT) && (st & TEX_SYNC_STATE_LOADED) &&
         !gpu_page_tables_any_gpu_written(r->gpu_address, r->sync_size)) {
         InterlockedIncrement64(&g_sync.placed_skipped_fast);
         return;
     }
     // Defer to leaf-locked inbox so recording workers never block behind texture_sync_submit on g_sync.lock.
     // Every tracked resource stays alive until resource_destroy -> texture_sync_remove drains all inboxes.
-    if (g_mark_res_inbox.push({r, reason, only_if_gpu_written}))
+    if (g_mark_res_inbox.push({r, reason, only_if_gpu_written, false}))
         texture_sync_note_release(); // held-back work may depend on this mark (placed/mips/other)
+}
+
+void texture_sync_wake_resource(ConsoleResource* r) {
+    if (!r || !r->placed_view || r->host_written || !texture_sync_tracks(r->desc))
+        return;
+    // Caller just updated r->view_slot_refs via InterlockedExchangeAdd (full barrier).
+    if (!(*(const volatile long*)&r->sync_state & TEX_SYNC_STATE_DORMANT))
+        return;
+    if (g_mark_res_inbox.push({r, TEX_MARK_PLACED, false, true})) {
+        InterlockedIncrement64(&g_sync_wake_gen);
+        texture_sync_note_release();
+    }
 }
 
 void texture_sync_host_written(ConsoleResource* r) {
@@ -1396,10 +1502,28 @@ void texture_sync_host_written(ConsoleResource* r) {
                 host_written_add_locked(e.start, e.end, r);
                 InterlockedIncrement(&g_sync.host_written_live);
             }
-            if (e.dirty)
+            if (e.dormant_dirty) {
+                // Parked entries absorbed their marks; the copy must not lose the guest writes
+                // behind them: full urgent upload before it (record_uploads' urgent path), except
+                // the never-filled reserved case below, which reads zeros through unmapped tiles.
+                e.dormant_dirty = false;
+                if (e.loaded || !r->reserved) {
+                    bool was_dirty = e.dirty;
+                    mark_entry_dirty_locked(e);
+                    if (was_dirty)
+                        g_sync.dirty_urgent++;
+                    texture_sync_note_release();
+                    update_resource_sync_state_locked(e);
+                } else {
+                    if (e.dirty)
+                        g_sync.dirty_urgent++;
+                    update_resource_sync_state_locked(e);
+                }
+            } else if (e.dirty) {
                 g_sync.dirty_urgent++;
+            }
             // Never filled: the load zero-fills it (record_uploads), before the copy's submission runs it.
-            if (!e.loaded && !r->reserved) {
+            if (!e.loaded && !r->reserved && !e.dirty) {
                 mark_entry_dirty_locked(e);
                 texture_sync_note_release();
             }
@@ -1587,6 +1711,20 @@ u64 texture_sync_release_gen() {
 void texture_sync_note_release() {
     if (InterlockedIncrement64(&g_upload_release_gen) == 0)
         InterlockedIncrement64(&g_upload_release_gen);
+}
+
+// Real resurrections only (successful wake pushes): lets queue_execute drain uploads when
+// mirroring woke a dormant texture, without doing queue work for unrelated marks.
+
+u64 texture_sync_wake_gen() {
+    return (u64)InterlockedCompareExchange64(&g_sync_wake_gen, 0, 0);
+}
+
+u32 texture_sync_wake_urgent_count() {
+    AcquireSRWLockShared(&g_sync.lock);
+    u32 n = g_sync.wake_urgent;
+    ReleaseSRWLockShared(&g_sync.lock);
+    return n;
 }
 
 // Whether a compaction batch is selected and awaiting execution, and whether its retire point is
@@ -2742,17 +2880,20 @@ static bool bitmap_all_set(const u64* bm, u64 lo, u64 hi) {
 static bool update_tiles(TextureUploadSources* sources, SyncEntry& e, ID3D12Resource* texture,
                          bool all_mapped, bool any_mapped, const u64* mapped_bm = nullptr,
                          u64 bm_base_page = 0, u64 bm_pages = 0, u64* newly_mapped_subs = nullptr,
-                         bool* alloc_failed = nullptr) {
+                         bool* alloc_failed = nullptr, bool unmap_only = false) {
     if (newly_mapped_subs)
         *newly_mapped_subs = 0;
     if (alloc_failed)
         *alloc_failed = false;
+    if (!unmap_only)
+        e.map_pending = false; // this pass fully syncs group mapped state
     TextureTiles* t = e.tiles;
     bool any = false, changed = false, point_taken = false;
     GpuRetirePoint point; // for the unmappings, taken at the first
     // Mips no view reads (more detailed than the first viewed one) get no tiles: their memory is
     // another texture's while the title streams this one (see ConsoleResource::view_first_mip).
-    e.tiles_view_first_mip = e.resource->view_first_mip;
+    if (!unmap_only)
+        e.tiles_view_first_mip = e.resource->view_first_mip;
     u32 first_mip = e.tiles_view_first_mip == 0xFFFFFFFFu ? 0 : e.tiles_view_first_mip;
     for (u32 i = 0; i < t->group_count; i++) {
         TileGroup& g = t->groups[i];
@@ -2773,6 +2914,8 @@ static bool update_tiles(TextureUploadSources* sources, SyncEntry& e, ID3D12Reso
             }
         }
         bool want = viewed && any_mapped && group_mapped;
+        if (unmap_only && want && !g.mapped)
+            continue; // dormant: unmap only, never allocate backing (wake-up allocates)
         if (want != g.mapped) {
             u32* tiles = &t->tiles[g.first];
             if (want) {
@@ -3203,6 +3346,13 @@ static void apply_pending_demotes_locked(const PendingDemote* pending, u32 pendi
         e.strip_count = 0;
         e.strip_shift = 0;
         e.full_strip_streak = 0;
+        // Arm the whole-span watch (client 0) this demotion switches the entry to: the strip
+        // watches armed for this recording stay until the caller unwatches them after unlock,
+        // so there is no unwatched gap, and removal unwatches client 0 for strip-less entries,
+        // leaving no stray watch. Armed even when shared below: strip marks key by the other
+        // entry's resource and would never mark this one.
+        MemWatchTakeOp whole_op = {(const void*)e.start, span, true, false};
+        mem_watch_and_take_batch(&whole_op, 1, 0, nullptr);
         bool shared = false;
         sync_span_index_for_each_at_start(&g_sync.span_index, e.start, [&](const SyncSpanItem& it) {
             const SyncEntry* o = (const SyncEntry*)it.payload;
@@ -3605,6 +3755,7 @@ bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list
     u32 pending_n = 0;
     AcquireSRWLockExclusive(&g_sync.lock);
     src_set_reset_locked(sources);
+    s_rollback.count = 0; // a pass that skips record_uploads must not consume the previous pass's
     bool refused_cpu = drain_inboxes_locked(&ref_base, &ref_size);
     issue_unmaps(); // before the uploads, whose mappings may map such a group again
     unmap_removed();
@@ -3684,6 +3835,7 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuLi
     u32 pending_n = 0;
     AcquireSRWLockExclusive(&g_sync.lock);
     src_set_reset_locked(sources);
+    s_rollback.count = 0; // a pass that skips record_uploads must not consume the previous pass's
     u64 ts2 = prof ? prof_now_qpc() : 0;
     bool refused_cpu = drain_inboxes_locked(&ref_base, &ref_size);
     issue_unmaps(); // before the uploads, whose mappings may map such a group again
@@ -3804,7 +3956,7 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
         bool budget_full =
             load_count == MAX_UPLOADS || (load_count && (total >= UPLOAD_BUDGET || staged_total >= UPLOAD_BUDGET));
         if ((sources_full && !g_sync.dirty_linear) ||
-            (budget_full && !g_sync.dirty_linear && !g_sync.dirty_urgent)) {
+            (budget_full && !g_sync.dirty_linear && !g_sync.dirty_urgent && !g_sync.wake_urgent)) {
             if (hit_limit)
                 *hit_limit = true;
             u32 rem = g_sync.dirty_list_count - idx;
@@ -3821,7 +3973,32 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
                            (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : d.DepthOrArraySize);
         // A GPU copy into it is recorded (texture_sync_host_written): this load must run before the copy, at
         // its submission at the latest, and refills after it are refused, so it doesn't wait for the budget.
-        bool urgent = e.resource->host_written;
+        bool urgent = e.resource->host_written || e.wake_urgent;
+        if (!e.resource->host_written && try_park_dormant_locked(e)) {
+            // The single park decision point: drop the upload (and watch re-arming below), but a
+            // pending guest unmap still unmaps tiles now — unmap-only, never allocating backing
+            // for a dormant texture. No source room: keep the entry dirty for the next submit.
+            if (e.map_pending && e.tiles && e.resource->texture &&
+                sources->count + 4 < TEXTURE_UPLOAD_SOURCES) {
+                u64 t0 = prof ? prof_now_qpc() : 0;
+                update_tiles(sources, e, e.resource->texture, false,
+                             mem_any_mapped((const void*)e.start, e.end - e.start), nullptr, 0, 0, nullptr,
+                             nullptr, true);
+                e.map_pending = false;
+                e.tiles_dirty = true;
+                if (prof)
+                    scan_tiles += prof_now_qpc() - t0;
+                clear_entry_dirty_locked(e);
+            } else if (e.map_pending && e.tiles && e.resource->texture) {
+                if (hit_limit)
+                    *hit_limit = true;
+                g_sync.dirty_list[kept++] = e.resource;
+            } else {
+                e.map_pending = false;
+                clear_entry_dirty_locked(e);
+            }
+            continue;
+        }
         // A reserved texture can acquire extra subresources in update_tiles after this check.
         u32 est_subs = subresources;
         if (!e.linear && e.loaded && subresources <= 64 && !e.resource->reserved && e.dirty_subs != ~0ull)

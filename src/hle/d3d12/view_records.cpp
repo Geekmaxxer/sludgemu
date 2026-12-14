@@ -256,6 +256,11 @@ static void unreserve_locked(ViewRecords* t, u32 index) {
     t->free_head = index;
 }
 
+static inline void notify_ref(const ViewRecords* t, u64 keeper, s32 delta) {
+    if (t->on_ref && keeper)
+        t->on_ref(keeper, delta);
+}
+
 u64 view_records_acquire(ViewRecords* t, const ViewKey& key, u32 hash, u32* reserved) {
     *reserved = VIEW_RECORD_NONE;
     // Steady-state recording hits existing view records on the vast majority of calls: take the shared
@@ -264,10 +269,12 @@ u64 view_records_acquire(ViewRecords* t, const ViewKey& key, u32 hash, u32* rese
     u32 index = find(t, key, hash);
     if (index != VIEW_RECORD_NONE) {
         ViewRecord* r = view_record_at(t, index);
+        u64 keeper = r->key.keeper;
         u64 gr = (u64)InterlockedIncrement64(&r->gen_refs);
         touch(t, r);
         u64 id = record_id(index, (u32)(gr >> 32));
         ReleaseSRWLockShared(&t->lock);
+        notify_ref(t, keeper, 1);
         return id;
     }
     ReleaseSRWLockShared(&t->lock);
@@ -276,12 +283,14 @@ u64 view_records_acquire(ViewRecords* t, const ViewKey& key, u32 hash, u32* rese
     index = find(t, key, hash);
     if (index != VIEW_RECORD_NONE) {
         ViewRecord* r = view_record_at(t, index);
+        u64 keeper = r->key.keeper;
         u64 gr = (u64)InterlockedIncrement64(&r->gen_refs);
         // Taken again, it starts a fresh grace period: a title copy of the slot made just before the slot is
         // written again isn't mirrored yet.
         touch(t, r);
         u64 id = record_id(index, (u32)(gr >> 32));
         ReleaseSRWLockExclusive(&t->lock);
+        notify_ref(t, keeper, 1);
         return id;
     }
     u32 seq_before = t->insert_seq;
@@ -299,11 +308,13 @@ u64 view_records_insert(ViewRecords* t, u32 index, const ViewKey& key, u32 hash,
     u32 other = (r->died != t->insert_seq) ? find(t, key, hash) : VIEW_RECORD_NONE;
     if (other != VIEW_RECORD_NONE) {
         ViewRecord* o = view_record_at(t, other);
+        u64 keeper = o->key.keeper;
         u64 gr = (u64)InterlockedIncrement64(&o->gen_refs);
         touch(t, o);
         u64 id = record_id(other, (u32)(gr >> 32));
         unreserve_locked(t, index);
         ReleaseSRWLockExclusive(&t->lock);
+        notify_ref(t, keeper, 1);
         *fresh = false;
         return id;
     }
@@ -326,6 +337,7 @@ u64 view_records_insert(ViewRecords* t, u32 index, const ViewKey& key, u32 hash,
     InterlockedExchange64(&r->gen_refs, (LONG64)pack_gen_refs(gen, 1));
     u64 id = record_id(index, gen);
     ReleaseSRWLockExclusive(&t->lock);
+    notify_ref(t, key.keeper, 1);
     *fresh = true;
     return id;
 }
@@ -354,6 +366,7 @@ bool view_records_add_ref_n(ViewRecords* t, u64 id, u32 count) {
     if (!generation || index >= t->count)
         return false;
     ViewRecord* r = view_record_at(t, index);
+    u64 keeper = r->key.keeper;
     // Lock-free while refs > 0 and generation still matches `id`: atomic 64-bit CAS eliminates the
     // ABA race where `r` dies, is recycled, and becomes live in a new generation between checking
     // `generation` and incrementing `refs`.
@@ -367,6 +380,7 @@ bool view_records_add_ref_n(ViewRecords* t, u64 id, u32 count) {
         u64 next = pack_gen_refs(generation, refs + count);
         if ((u64)InterlockedCompareExchange64(&r->gen_refs, (LONG64)next, (LONG64)cur) == cur) {
             touch(t, r);
+            notify_ref(t, keeper, (s32)count);
             return true;
         }
     }
@@ -374,10 +388,13 @@ bool view_records_add_ref_n(ViewRecords* t, u64 id, u32 count) {
     AcquireSRWLockShared(&t->lock);
     bool ok = view_record_generation(r) == generation && r->state == VIEW_RECORD_LIVE;
     if (ok) {
+        keeper = r->key.keeper;
         InterlockedExchangeAdd64(&r->gen_refs, (LONG64)count);
         touch(t, r);
     }
     ReleaseSRWLockShared(&t->lock);
+    if (ok)
+        notify_ref(t, keeper, (s32)count);
     return ok;
 }
 
@@ -395,12 +412,27 @@ void view_records_release_n(ViewRecords* t, u64 id, u32 count) {
     ViewRecord* r = view_record_at(t, index);
     // The grace period starts at the last release: noted before the count can read 0 (ticks read both).
     touch(t, r);
+    // Validate ownership while the caller's refs are still held, then notify before subtracting.
+    // A post-CAS notify would race another thread dropping the last ref: the record could die
+    // (payload dropped, keeper released) before key.keeper is dereferenced. Validation with
+    // refs >= count > 0 means live with a stable key, and the notify is adjacent to it; the
+    // subtraction below is the old CAS loop, with rollback of the early notify if abandoned.
+    u64 valid = (u64) * (const volatile LONG64*)&r->gen_refs;
+    if ((u32)(valid >> 32) != generation || count > (u32)valid) {
+        LOG_E_ONCE("d3d12",
+                   "view_records_release_n validation on index %u: id_gen=%u cur_gen=%u refs=%u drop=%u",
+                   index, generation, (u32)(valid >> 32), (u32)valid, count);
+        return;
+    }
+    u64 keeper = r->key.keeper;
+    notify_ref(t, keeper, -(s32)count);
     u32 prev_refs = 0;
     for (;;) {
         u64 cur = (u64) * (const volatile LONG64*)&r->gen_refs;
         u32 cur_gen = (u32)(cur >> 32);
         u32 cur_refs = (u32)cur;
         if (cur_gen != generation || cur_refs < count) {
+            notify_ref(t, keeper, (s32)count); // roll back the early notify: nothing subtracted
             LOG_E_ONCE("d3d12",
                        "view_records_release_n mismatch on index %u: id_gen=%u cur_gen=%u refs=%u drop=%u",
                        index, generation, cur_gen, cur_refs, count);

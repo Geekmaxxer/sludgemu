@@ -887,10 +887,27 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
         }
         if (list->table_count) {
             u64 dm0 = exec_t0 ? prof_now_qpc() : 0;
+            u64 wake_gen = texture_sync_wake_gen();
             console_descriptor_mirror_tables(list->tables, list->table_count);
             if (dm0)
                 prof_record(PROF_DESC_MIRROR, prof_qpc_to_us(prof_now_qpc() - dm0), list->table_count,
                             "d3d12", "DescMirror");
+            // Mirroring above runs after this submission's uploads and may resurrect dormant
+            // textures (wake pushes). The immediate path never re-checks uploads, so drain them
+            // now, before this list's segments flush below; held-back queues keep the backlog
+            // path (upload_gen mismatch forces the same uploads in run_op), and upload_textures
+            // itself defers own-queue work into the backlog when held. Loop while wake-urgent
+            // entries remain and progress is made: past MAX_UPLOADS the rest stay urgent and
+            // front-inserted for the next submit, never skipped permanently.
+            for (;;) {
+                u32 before = texture_sync_wake_urgent_count();
+                if (!before && texture_sync_wake_gen() == wake_gen)
+                    break;
+                wake_gen = texture_sync_wake_gen();
+                upload_textures(self);
+                if (texture_sync_wake_urgent_count() >= before && texture_sync_wake_gen() == wake_gen)
+                    break;
+            }
         }
         // Bottom-level structures the list builds: instances name them from its submission on (the table is
         // uploaded before it runs). The list itself names top-level ones (see BuiltStructure). A structure

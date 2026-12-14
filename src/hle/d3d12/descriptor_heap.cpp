@@ -19,6 +19,7 @@
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/d3d12_tables.h"
 #include "hle/d3d12/target_tiles.h"
+#include "hle/d3d12/texture_sync.h"
 #include "hle/d3d12/view_records.h"
 #include "hle/d3d12/views.h"
 #include "hle/xmem/xmem.h"
@@ -997,8 +998,19 @@ static D3D12_CPU_DESCRIPTOR_HANDLE null_data_descriptor(D3D12_DESCRIPTOR_HEAP_TY
     return {g_null_cpu[0] + (u64)NULL_RAW_VIEW * g_desktop_stride[type]};
 }
 
+static void on_view_record_ref(u64 keeper, s32 delta) {
+    ConsoleResource* r = (ConsoleResource*)keeper;
+    if (!r->placed_view)
+        return;
+    long prev = InterlockedExchangeAdd(&r->view_slot_refs, (long)delta);
+    if (delta > 0 && prev <= 0 && prev + (long)delta > 0)
+        texture_sync_wake_resource(r);
+}
+
 static void init_record_table(RecordTable* t, D3D12_DESCRIPTOR_HEAP_TYPE type) {
     view_records_init(&t->records);
+    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        t->records.on_ref = on_view_record_ref;
     t->type = type;
     t->stride = g_desktop_stride[type];
     InitializeSRWLock(&t->heap_lock);
