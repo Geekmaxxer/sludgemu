@@ -111,29 +111,12 @@ struct TextureUploadSources {
     u32 count; // 0 before texture_sync_record
 };
 
-// The uploads one texture_sync_record recorded into its list, as dirty masks to restore if the
-// caller's Close of that list fails: the list's commands would never run, and the entries were
-// already cleared dirty when they were recorded. One entry per recorded texture, bounded by the
-// sources a batch can keep (each recorded texture keeps one: see TEXTURE_UPLOAD_SOURCES).
-struct SyncEntry;
-struct TextureUploadRollback {
-    struct Entry {
-        SyncEntry* entry; // pooled storage (texture_sync.cpp); compared, with `live`, at rollback
-        ConsoleResource* resource;
-        u64 lifetime; // entry allocation epoch: survives entry/resource pointer recycling (ABA)
-        u64 dirty_strips;
-        u64 dirty_subs;
-        u32 dirty_gen; // entry's at recording: any mark since (newer state) voids the rollback
-        bool was_loaded;
-    };
-    Entry entries[TEXTURE_UPLOAD_SOURCES];
-    u32 count;
-};
-
 // Records the waiting uploads into `list` (a direct or compute list of the queue counted in `slot`),
 // detiled on the GPU into the queue's `scratch` ring; textures whose memory isn't one block for the GPU
 // are copied into its `staging` ring (an upload ring) first. Both rings get gpu_ring_submitted once the
-// list is submitted. Returns whether anything was recorded.
+// list is submitted. The list is closed here, under the sync lock, before returning: if Close fails
+// the recorded uploads are marked dirty again for the next submission (they never ran) and false is
+// returned, like texture_sync_submit. Returns whether anything was recorded (and closed).
 //
 // `*number` is the queue submission the list will be: one reserved already (gpu_queue_reserve), or 0, in
 // which case one is reserved here if the list or `sources` hold anything, before other threads can let go
@@ -145,13 +128,7 @@ struct TextureUploadRollback {
 // before this returns: the list's submission, and any other title submission counted after, waits for
 // them (gpu_queue_follow_tiles). Tiles unmapped there go back to the pool once that work finished.
 bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list,
-                         TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging,
-                         TextureUploadRollback* rollback = nullptr);
-
-// Marks every upload in `rollback` dirty again (see TextureUploadRollback): for a caller whose
-// Close of the list texture_sync_record filled failed, so the recorded uploads are retried with
-// the next submission instead of being lost. Call before executing the reserved number empty.
-void texture_sync_rollback_uploads(const TextureUploadRollback* rollback);
+                         TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging);
 
 // As texture_sync_record, for uploads on a queue of their own that waits for nothing (the tile queue,
 // gpu_tile_queue, which title queues follow): acquires a command list from `lists` lazily only when uploads

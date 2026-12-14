@@ -109,19 +109,10 @@ static void run_uploads(ConsoleCommandQueue* self, u64 number) {
     if (list) {
         self->scratch.slot = self->staging.slot = self->slot;
         self->staging.upload = true;
-        // Per-thread: queues run concurrently on their own threads, and the buffer is only
-        // filled and consumed (on Close failure) within this call, never nested.
-        thread_local TextureUploadRollback rollback;
-        recorded =
-            texture_sync_record(self->slot, &number, list, &sources, &self->scratch, &self->staging, &rollback);
-        HRESULT hr = list->Close();
-        if (FAILED(hr)) {
-            // The recorded uploads never ran: mark them dirty again for the next submission
-            // instead of losing them with the unsubmitted list.
-            if (recorded)
-                texture_sync_rollback_uploads(&rollback);
-            recorded = false;
-        } // one not submitted is taken again by the next begin
+        // texture_sync_record closes the list under the sync lock (re-dirtying the uploads
+        // if Close fails, and returning false then); an unsubmitted list is taken again by
+        // the pool's next begin.
+        recorded = texture_sync_record(self->slot, &number, list, &sources, &self->scratch, &self->staging);
     }
     if (number) {
         ID3D12CommandList* lists[1] = {list};

@@ -44,12 +44,6 @@ struct SyncEntry {
     u64 dirty_strips;     // bitmask of dirty strips (~0ull = full texture)
     u64 dirty_subs;       // bitmask of dirty subresources for loaded non-linear textures (~0ull = all)
     SyncEntry* pool_next; // freelist link when pooled
-    bool live;            // false while on the freelist: pooled storage outlives its texture, so
-                          // holders of an entry pointer check this before touching it (see
-                          // TextureUploadRollback in texture_sync.h)
-    u64 lifetime;         // allocation epoch from g_sync.entry_lifetime_gen: pooled storage and
-                          // the resource pointer can both recycle to the same addresses, so a
-                          // delayed rollback must match this, not just live + resource
     u32 no_direct_map_epoch; // g_sync.map_epoch when plan_copy_from_title_memory failed with df=7/8
     u32 no_direct_win_gen;   // gpu_window_generation() at that failure (required for df=8 closed chunk)
     u32 tiles_view_first_mip; // cached view_first_mip at last clean update_tiles()
@@ -315,7 +309,6 @@ static struct {
     u32 pool_chunk_cap;
     u32 pool_next_in_chunk;
     SyncEntry* free_entry_head;
-    u64 entry_lifetime_gen; // bumped per entry allocation (under lock), never reused
     ConsoleResource** dirty_list; // dirty entries in mark order (under lock); count matches dirty
     u32 dirty_list_count;
     u32 dirty_list_capacity;
@@ -536,7 +529,6 @@ static SyncEntry* alloc_sync_entry_locked() {
 static void free_sync_entry_locked(SyncEntry* e) {
     if (!e)
         return;
-    e->live = false;
     e->pool_next = g_sync.free_entry_head;
     g_sync.free_entry_head = e;
 }
@@ -1018,8 +1010,6 @@ static bool drain_inboxes_locked(u64* refused_base_out = nullptr, u64* refused_s
         e->tiles_view_first_mip = 0xFFFFFFFFu;
         e->tiled_idx = 0xFFFFFFFFu;
         e->tiles_dirty = true;
-        e->live = true;
-        e->lifetime = ++g_sync.entry_lifetime_gen;
         if (!sync_span_index_insert(&g_sync.span_index, item.start, item.end, e)) {
             free_sync_entry_locked(e);
             LOG_E("d3d12", "out of memory tracking textures; texture at 0x%llx won't get its contents",
@@ -2985,6 +2975,25 @@ static ID3D12GraphicsCommandList8* upload_list_get(UploadListAcquire* acq) {
     return acq->list;
 }
 
+// The uploads record_uploads cleared dirty for the list being recorded, with the masks it
+// cleared, so a failed Close (the commands never run) can mark them dirty again instead of
+// losing them with the list. Bounded by the kept sources: every remembered upload kept its
+// texture in `sources`, and entries are per-resource. One shared buffer: recording and its
+// rollback both run under the sync lock (texture_sync_record and texture_sync_submit), so
+// fills and consumes never interleave.
+struct TextureUploadRollback {
+    struct Entry {
+        SyncEntry* entry;
+        u64 dirty_strips;
+        u64 dirty_subs;
+        bool was_loaded;
+    };
+    Entry entries[TEXTURE_UPLOAD_SOURCES];
+    u32 count;
+};
+
+static TextureUploadRollback s_rollback;
+
 // Remembers one upload record_uploads cleared dirty for the list being recorded, with the masks
 // it cleared, so a failed Close (the commands never run) can mark it dirty again instead of
 // losing the upload. Bounded by the kept sources: every remembered upload kept its texture in
@@ -2997,25 +3006,21 @@ static void rollback_append(TextureUploadRollback* rollback, SyncEntry& e, u64 d
         LOG_E("d3d12", "texture uploads: rollback list full; an upload may be lost on Close failure");
         return;
     }
-    rollback->entries[rollback->count++] =
-        {&e, e.resource, e.lifetime, dirty_strips, dirty_subs, e.dirty_gen, e.loaded};
+    rollback->entries[rollback->count++] = {&e, dirty_strips, dirty_subs, e.loaded};
 }
 
 // Sync lock held.
 static void rollback_recorded_locked(const TextureUploadRollback* rollback) {
     if (!rollback)
         return;
+    // The sync lock has been held continuously since these uploads were recorded, so the
+    // entries are exactly as recorded: no mark, removal or host-written transition (all take
+    // this lock) can have intervened, and re-marking cannot replay over newer state or a
+    // GPU copy recorded meanwhile. Urgent (host-written) entries re-mark as urgent here;
+    // a host-written transition after this rollback sees the restored dirty state.
     for (u32 i = 0; i != rollback->count; i++) {
         const TextureUploadRollback::Entry& rec = rollback->entries[i];
-        // Pooled storage, never the resource pointer itself (the resource may be gone by the
-        // time a caller's Close fails): live + lifetime + same resource are compare-only, and
-        // dirty_gen + still-clean prove no newer mark or successful upload intervened since
-        // the failed recording -- a later rollback from another queue must never overwrite
-        // that newer state (entries are only re-marked here while still exactly as recorded).
         SyncEntry* e = rec.entry;
-        if (!e || !e->live || e->lifetime != rec.lifetime || e->resource != rec.resource ||
-            e->dirty_gen != rec.dirty_gen || e->dirty)
-            continue;
         e->loaded = rec.was_loaded;
         mark_entry_dirty_locked(*e, (TextureMarkReason)e->last_mark_reason, rec.dirty_strips,
                                 rec.dirty_subs);
@@ -3386,13 +3391,15 @@ static u64 compact_draining_tiles_locked() {
 }
 
 bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list,
-                         TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging,
-                         TextureUploadRollback* rollback) {
+                         TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging) {
     report_refused();
     mem_poll_device_writes(); // finished ones mark their textures
     if (!g_sync.removed_count && !g_sync.dirty && !g_sync.pending_count && !g_add_inbox.pending &&
-        !g_mark_res_inbox.pending && !g_watch_inbox.pending && !g_strip_watch_inbox.pending)
+        !g_mark_res_inbox.pending && !g_watch_inbox.pending && !g_strip_watch_inbox.pending) {
+        if (list)
+            list->Close(); // nothing recorded: the caller's pool takes the closed list again
         return false;
+    }
     u64 ref_base = 0, ref_size = 0;
     DemotedStrip demoted[16];
     u32 demoted_n = 0;
@@ -3403,9 +3410,21 @@ bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list
     unmap_removed();
     UploadListAcquire acq = {nullptr, slot, list, 0, list == nullptr};
     bool recorded = g_sync.dirty && record_uploads(&acq, sources, scratch, staging, false, nullptr, nullptr,
-                                                   demoted, &demoted_n, ARRAY_COUNT(demoted), rollback);
+                                                   demoted, &demoted_n, ARRAY_COUNT(demoted), &s_rollback);
     submit_tile_changes();
     drop_unmaps();
+    // Closed here, still under the lock (as in texture_sync_submit): on failure the recorded
+    // uploads are marked dirty again below for the next submission instead of being lost with
+    // the unclosed list. The caller executes `*number` with the closed list, or empty.
+    if (list) {
+        HRESULT hr = list->Close();
+        if (FAILED(hr)) {
+            if (!gpu_device_lost(hr))
+                LOG_E("d3d12", "texture uploads: cannot close list (0x%08lx)", (unsigned long)hr);
+            rollback_recorded_locked(&s_rollback);
+            recorded = false;
+        }
+    }
     // Numbered before other threads go on: memory of a texture let go of meanwhile (texture_sync_remove
     // waits for the lock, and comes before the texture's memory is retired) is then retired against a
     // point that includes these uploads.
@@ -3421,14 +3440,6 @@ bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list
         log_sync_stats(snap);
     console_memory_check(); // textures made meanwhile, tiles mapped now
     return recorded;
-}
-
-void texture_sync_rollback_uploads(const TextureUploadRollback* rollback) {
-    if (!rollback || !rollback->count)
-        return;
-    AcquireSRWLockExclusive(&g_sync.lock);
-    rollback_recorded_locked(rollback);
-    ReleaseSRWLockExclusive(&g_sync.lock);
 }
 
 bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuListPool* lists,
@@ -3468,10 +3479,9 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuLi
     PtDependency dependency = PtDependency::None;
     bool hit_limit = false;
     UploadListAcquire acq = {lists, slot, nullptr, 0, lists == nullptr};
-    static TextureUploadRollback rollback; // filled and consumed under the sync lock in this call
     bool recorded =
         g_sync.dirty && record_uploads(&acq, sources, scratch, staging, true, &dependency,
-                                       &hit_limit, demoted, &demoted_n, ARRAY_COUNT(demoted), &rollback);
+                                       &hit_limit, demoted, &demoted_n, ARRAY_COUNT(demoted), &s_rollback);
     u64 ts4 = prof ? prof_now_qpc() : 0;
     submit_tile_changes(); // on the same queue: the mappings run before the uploads
     drop_unmaps();
@@ -3484,7 +3494,7 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuLi
                 LOG_E("d3d12", "texture uploads: cannot close list (0x%08lx)", (unsigned long)hr);
             // The recorded uploads never ran: mark them dirty again for the next submission
             // instead of losing them with the discarded list. Still under the sync lock.
-            rollback_recorded_locked(&rollback);
+            rollback_recorded_locked(&s_rollback);
             hit_limit = true;
             gpu_list_pool_discard(lists, acq.entry);
             recorded = false;
