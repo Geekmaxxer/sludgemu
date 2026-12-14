@@ -55,6 +55,7 @@ struct SyncEntry {
     bool dormant_dirty;       // placed_view parked with view_slot_refs == 0; wake-up queues full upload
     bool map_pending;         // a TEX_MARK_MAP arrived whose tile unmapping no submit has processed yet
     bool wake_urgent;         // resurrected from dormant: full upload must not wait behind the budget
+    u32 wake_seq;             // drain batch that woke this entry (single-partition priority key)
 };
 
 struct StripEntryRef {
@@ -327,6 +328,7 @@ static struct {
     u32 dirty_linear; // dirty entries with e.linear (under lock)
     u32 dirty_urgent; // dirty entries with e.resource->host_written (under lock)
     u32 wake_urgent;  // dirty entries resurrected from dormant (under lock)
+    u32 wake_seq_counter; // last drain batch stamp for wake priority partitioning (under lock)
     volatile long dirty; // entries marked and not uploaded yet
     volatile LONG64 placed_skipped_fast; // lock-free placed-texture skips folded into stats.placed_skipped
     // Removed textures whose tiles are still mapped (with a reference to each texture): the next
@@ -1025,6 +1027,19 @@ static void dirty_list_remove(ConsoleResource* r) {
     }
 }
 
+// Restores wake urgency on an entry whose planned upload was undone (Close-failure rollback,
+// ring-alloc retry): the clear at plan time already dropped flag+counter, so re-marking alone
+// would lose it (host-written urgency re-derives from host_written; wake urgency does not).
+// Front position too: this is the rare path, per-entry memmove is fine here.
+static void restore_wake_urgent_locked(SyncEntry& e) {
+    if (e.wake_urgent)
+        return;
+    e.wake_urgent = true;
+    g_sync.wake_urgent++;
+    dirty_list_remove(e.resource);
+    dirty_list_push_front(e.resource);
+}
+
 static void push_watch_op(MemWatchTakeOp** ops, u32* cap_p, u32* count, u64 start, u64 size) {
     if (*count == *cap_p) {
         u32 cap = *cap_p ? *cap_p * 2 : 64;
@@ -1108,6 +1123,7 @@ static bool drain_inboxes_locked(u64* refused_base_out = nullptr, u64* refused_s
 
     MarkResInboxItem* mark_batch = nullptr;
     u32 mark_n = g_mark_res_inbox.drain_locked(&mark_batch);
+    u32 wake_seq = 0; // this drain's wake batch stamp (assigned on first wake below)
     for (u32 k = 0; k < mark_n; k++) {
         const MarkResInboxItem& item = mark_batch[k];
         ConsoleResource* r = item.resource;
@@ -1126,8 +1142,12 @@ static bool drain_inboxes_locked(u64* refused_base_out = nullptr, u64* refused_s
                 e->wake_urgent = true;
                 g_sync.wake_urgent++;
             }
-            dirty_list_remove(r);
-            dirty_list_push_front(r);
+            if (!wake_seq) {
+                wake_seq = ++g_sync.wake_seq_counter;
+                if (!wake_seq)
+                    wake_seq = ++g_sync.wake_seq_counter;
+            }
+            e->wake_seq = wake_seq; // priority applied by the single partition after this loop
         } else if (e->dormant_dirty && item.reason == TEX_MARK_MAP) {
             mark_entry_dirty_locked(*e, item.reason); // dirties + map_pending, stays dormant
         } else if (e->dormant_dirty) {
@@ -1140,6 +1160,29 @@ static bool drain_inboxes_locked(u64* refused_base_out = nullptr, u64* refused_s
                 mark_entry_dirty_locked(*e, item.reason);
             }
         }
+    }
+
+    if (wake_seq && g_sync.dirty_list_count) {
+        // Single stable partition: woken entries first (relative order preserved on both
+        // sides), replacing per-wake remove+front memmoves (quadratic under the sync lock
+        // when mirroring resurrects hundreds of dormant textures in one drain).
+        ConsoleResource** tmp =
+            (ConsoleResource**)malloc((usize)g_sync.dirty_list_count * sizeof(ConsoleResource*));
+        if (!tmp)
+            FATAL("out of memory partitioning woken textures");
+        u32 t = 0;
+        for (u32 i = 0; i < g_sync.dirty_list_count; i++) {
+            SyncEntry* we = find_entry_locked(g_sync.dirty_list[i]);
+            if (we && we->wake_seq == wake_seq)
+                tmp[t++] = g_sync.dirty_list[i];
+        }
+        for (u32 i = 0; i < g_sync.dirty_list_count; i++) {
+            SyncEntry* we = find_entry_locked(g_sync.dirty_list[i]);
+            if (!we || we->wake_seq != wake_seq)
+                tmp[t++] = g_sync.dirty_list[i];
+        }
+        memcpy(g_sync.dirty_list, tmp, (usize)g_sync.dirty_list_count * sizeof(ConsoleResource*));
+        free(tmp);
     }
 
     bool refused_cpu = false;
@@ -2973,6 +3016,7 @@ struct Load {
     bool zero_filled;         // loaded with zeros (stats deferred to Close success: see rollback)
     bool pt_local;            // detiled load reads a page-table source (stats deferred likewise)
     bool win_local;           // detiled load reads a window source (stats deferred likewise)
+    bool wake_urgent;         // entry was wake-urgent when planned: restore on rollback/retry
 };
 
 // The span of a texture's memory `count` planned subresources read, [start, end) from its start, the
@@ -3212,6 +3256,7 @@ struct TextureUploadRollback {
         bool pt_source;
         bool win_source;
         bool zero_filled;
+        bool wake_urgent; // entry's wake urgency at plan time, restored by rollback
         u8 reason;
         u32 subresources;
         u64 staged_bytes;
@@ -3229,7 +3274,7 @@ static TextureUploadRollback s_rollback;
 // `sources` (plan_copy_from_title_memory / the load paths), and entries are per-resource.
 static void rollback_append(TextureUploadRollback* rollback, SyncEntry& e, u64 dirty_strips,
                             u64 dirty_subs, const Load* ld = nullptr, bool direct_pt = false,
-                            u64 staged_bytes = 0, u64 direct_bytes = 0) {
+                            u64 staged_bytes = 0, u64 direct_bytes = 0, bool wake_urgent = false) {
     if (!rollback)
         return;
     if (rollback->count >= TEXTURE_UPLOAD_SOURCES) {
@@ -3257,6 +3302,7 @@ static void rollback_append(TextureUploadRollback* rollback, SyncEntry& e, u64 d
     } else {
         rec.pt_source = direct_pt;
     }
+    rec.wake_urgent = ld ? ld->wake_urgent : wake_urgent;
     rollback->entries[rollback->count++] = rec;
 }
 
@@ -3280,6 +3326,8 @@ static void rollback_recorded_locked(const TextureUploadRollback* rollback) {
         g_sync.stats.mark_attempts[rec.reason]--;
         if (newly)
             g_sync.stats.marks_new[rec.reason]--;
+        if (rec.wake_urgent)
+            restore_wake_urgent_locked(*e);
     }
 }
 
@@ -4046,6 +4094,7 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
             trace_contents(full ? "loading (or deferred)" : "loading", e);
         u64 entry_dirty_strips = e.dirty_strips;
         u64 entry_dirty_subs = e.loaded ? e.dirty_subs : ~0ull;
+        bool entry_wake_urgent = e.wake_urgent; // captured before any clear below (rollback/retry)
         u8 dir_fail = 0;
         ConsoleTextureLayout cached_layout;
         bool cached_layout_valid = false;
@@ -4105,7 +4154,7 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
                     push_entry_watches(e, entry_dirty_strips, &watch_count, &strip_watch_count);
                     clear_entry_dirty_locked(e);
                     rollback_append(rollback, e, entry_dirty_strips, entry_dirty_subs, nullptr,
-                                    direct_pt);
+                                    direct_pt, 0, 0, entry_wake_urgent);
                     e.loaded = true;
                     update_resource_sync_state_locked(e);
                     copied = true;
@@ -4194,7 +4243,7 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
                 keep_source(sources, texture);
                 loads[load_count++] = {&e,   texture,  lin_end - lin_start, copy_count, lin_count,
                                        true, dir_fail, entry_dirty_strips,  ~0ull, zero_fill, false,
-                                       false};
+                                       false, entry_wake_urgent};
                 copy_count += lin_count;
                 staged_total = lin_end;
                 continue;
@@ -4333,7 +4382,7 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
             scan_trans += prof_now_qpc() - t_tr;
         loads[load_count++] = {&e,   texture, 0,    copy_count, count, false, dir_fail,
                                entry_dirty_strips, entry_dirty_subs, zero_fill, used_pt_local,
-                               used_win_local};
+                               used_win_local, entry_wake_urgent};
         staged_total = staged_cursor;
         copy_count += count;
         total = offset;
@@ -4372,9 +4421,12 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
                        !upload_list_get(acq))) {
         if (hit_limit)
             *hit_limit = true;
-        for (u32 l = 0; l < load_count; l++) // with the next submission
+        for (u32 l = 0; l < load_count; l++) { // with the next submission
             mark_entry_dirty_locked(*loads[l].entry, (TextureMarkReason)loads[l].entry->last_mark_reason,
                                     loads[l].dirty_strips, loads[l].dirty_subs);
+            if (loads[l].wake_urgent)
+                restore_wake_urgent_locked(*loads[l].entry);
+        }
         load_count = 0;
     }
     u64 r_alloc = prof ? prof_now_qpc() : 0;

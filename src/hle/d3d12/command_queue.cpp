@@ -308,6 +308,22 @@ static bool backlog_op_needs_uploads(const ConsoleCommandQueue* self, const Back
                                      backlog_uploads_pending, nullptr);
 }
 
+// Wake drain: first pass unconditional, then repeat only while the wake-urgent remainder
+// strictly shrinks. Termination is progress-bounded (no arbitrary pass cap); concurrent
+// replenishment that outpaces a pass stops the loop instead of spinning this submission
+// (new wakes are drained by their own submissions; leftovers stay urgent/front-inserted).
+template <typename PassFn>
+static void drain_wake_uploads(PassFn pass) {
+    pass();
+    for (u32 prev = texture_sync_wake_urgent_count(); prev;) {
+        pass();
+        u32 now = texture_sync_wake_urgent_count();
+        if (now >= prev)
+            break;
+        prev = now;
+    }
+}
+
 // Hands one held-back op to the desktop queue. Queue lock held.
 static void run_op(BacklogOp& op, void* ctx_ptr) {
     BacklogRunCtx* ctx = (BacklogRunCtx*)ctx_ptr;
@@ -316,8 +332,14 @@ static void run_op(BacklogOp& op, void* ctx_ptr) {
     // fence/counter signal or storage request): those uploads go first, on the tile queue, which the work
     // follows.
     if (!ctx->uploaded && backlog_op_needs_uploads(self, op)) {
-        if (run_uploads_on_tile_queue(false))
-            ctx->uploaded = true;
+        bool ran = false;
+        drain_wake_uploads([&] { ran = run_uploads_on_tile_queue(false); });
+        ctx->uploaded = ran;
+    } else if (texture_sync_wake_urgent_count()) {
+        // An earlier capped pass (or the wakeup try-pass) left wake-urgent entries:
+        // ctx->uploaded only proves a pass ran, not that it drained. This op must not
+        // execute ahead of them.
+        drain_wake_uploads([&] { run_uploads_on_tile_queue(false); });
     }
     switch (op.kind) {
     case BACKLOG_EXECUTE:
@@ -840,6 +862,11 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
     backlog_run(self, tile_uploads_done && tile_uploads_drained); // what can go now goes first
     if (!tile_uploads_done)
         upload_textures(self);
+    // Wake-urgent leftovers from capped passes above (or wakes pushed by recording threads
+    // since): drain them before any list below flushes — lists without descriptor tables
+    // get the same protection here that mirrored lists get after mirror_tables.
+    if (texture_sync_wake_urgent_count())
+        drain_wake_uploads([&] { upload_textures(self); });
     // What a burst of uploads grew the rings to goes back (their regions taken so far are submitted).
     gpu_ring_trim(&self->scratch);
     gpu_ring_trim(&self->staging);
@@ -896,18 +923,11 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
             // textures (wake pushes). The immediate path never re-checks uploads, so drain them
             // now, before this list's segments flush below; held-back queues keep the backlog
             // path (upload_gen mismatch forces the same uploads in run_op), and upload_textures
-            // itself defers own-queue work into the backlog when held. Loop while wake-urgent
-            // entries remain and progress is made: past MAX_UPLOADS the rest stay urgent and
+            // itself defers own-queue work into the backlog when held. Drain wakes in strictly-decreasing
+            // passes: past MAX_UPLOADS the rest stay urgent and
             // front-inserted for the next submit, never skipped permanently.
-            for (;;) {
-                u32 before = texture_sync_wake_urgent_count();
-                if (!before && texture_sync_wake_gen() == wake_gen)
-                    break;
-                wake_gen = texture_sync_wake_gen();
-                upload_textures(self);
-                if (texture_sync_wake_urgent_count() >= before && texture_sync_wake_gen() == wake_gen)
-                    break;
-            }
+            if (texture_sync_wake_urgent_count() || texture_sync_wake_gen() != wake_gen)
+                drain_wake_uploads([&] { upload_textures(self); });
         }
         // Bottom-level structures the list builds: instances name them from its submission on (the table is
         // uploaded before it runs). The list itself names top-level ones (see BuiltStructure). A structure
