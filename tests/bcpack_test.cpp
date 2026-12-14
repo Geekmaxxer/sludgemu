@@ -2,6 +2,7 @@
 // past the stream or write past the blocks. (Exactness is checked against the reference codec
 // outside this repository: its output can't be shipped here.)
 
+#include <stdlib.h>
 #include <string.h>
 #include <windows.h>
 
@@ -42,7 +43,86 @@ static u64 next_random() {
     return g_rng;
 }
 
+static u64 fnv1a_64(const u8* data, u64 size) {
+    u64 h = 14695981039346656037ull;
+    for (u64 i = 0; i < size; i++) {
+        h ^= data[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+// Deterministic valid-stream generator: for BC1-BC5 every record byte is valid, so varied short/long
+// fragments exercise headers, reset_state, r=0..3, capped >8-byte rounds, and syms_left==0 tails.
+// For BC6H/BC7 (16 lanes, lane 15 holds mode/config), setting all bytes in the header window to
+// r=3/long_len=1/dist=15 keeps lane 15 producing 0..1 (valid BC6H modes 1..2 and valid BC7 configs
+// 0/1/32/33) across the entire stream while still exercising all 16 lanes in PHASE_DATA.
+static void fill_valid_stream(u32 format, u8* buf, u64 size, u64 seed) {
+    u64 s = seed;
+    auto next_u8 = [&]() -> u8 {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        return (u8)((s >> 24) | 1u); // non-zero avoids state == (1<<24) stall
+    };
+    if (format <= 5) {
+        for (u64 i = 0; i < size; i++)
+            buf[i] = next_u8();
+        // Seed initial header bytes across varied distributions, reset_state, short/long lengths, and r.
+        for (u64 i = 0; i < 64 && i < size; i++) {
+            u8 dist = (u8)((i * 5 + format) & 15u);
+            u8 reset = (u8)((i & 1u) << 4);
+            u8 long_len = (u8)(((i >> 1) & 1u) << 5);
+            u8 shrink = (u8)((i & 3u) << 6);
+            if ((i & 7u) < 4)
+                buf[i] = (u8)(dist | reset | long_len | shrink);
+        }
+    } else {
+        // Long-fragment header (0xEF: r=3, long_len=1, reset=0, dist=15 -> 61680 B payload when len=0xEFEF)
+        // across all initial multiplexed header/length rounds, followed by mixed payload bytes.
+        for (u64 i = 0; i < size; i++)
+            buf[i] = next_u8();
+        for (u64 i = 0; i < 128 && i < size; i++)
+            buf[i] = 0xEFu;
+    }
+}
+
+static void test_bcpack_valid_golden() {
+    static const u64 k_golden[7] = {
+        0xd72cb65d906f2be3ull, // BC1
+        0xefc823016d2eaca9ull, // BC2
+        0xab3f5cdb669cec85ull, // BC3
+        0x354ec0be7edf9173ull, // BC4
+        0x9fee05f68fb10c18ull, // BC5
+        0x880f1fd66bd09f7dull, // BC6H
+        0x8d66375bc4f7322bull, // BC7
+    };
+    static const u64 k_hash_blocks = 1024;
+    for (u32 format = 1; format <= 7; format++) {
+        u64 block_size = (format == 1 || format == 4) ? 8 : 16;
+        u64 dst_size = k_hash_blocks * block_size;
+        u64 src_size = k_hash_blocks * 48;
+        u8* src = (u8*)malloc(src_size);
+        u8* dst = (u8*)malloc(dst_size);
+        CHECK(src && dst);
+        if (!src || !dst) {
+            free(src);
+            free(dst);
+            return;
+        }
+        fill_valid_stream(format, src, src_size, 0x123456789ABCDEF0ull + format * 0x9E3779B97F4A7C15ull);
+        memset(dst, 0xCC, dst_size);
+        bool ok = bcpack_decode(format, src, src_size, dst, dst_size);
+        CHECK(ok);
+        u64 h = fnv1a_64(dst, dst_size);
+        CHECK(h == k_golden[format - 1]);
+        free(src);
+        free(dst);
+    }
+}
+
 void test_bcpack() {
+    test_bcpack_valid_golden();
     u8 block[16] = {};
     // arguments
     CHECK(!bcpack_decode(0, block, sizeof(block), block, 16));
