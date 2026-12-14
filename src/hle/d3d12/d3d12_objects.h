@@ -580,7 +580,10 @@ struct ConsoleResource {
     struct TargetReadback* volatile readback;
     // Mirrored texture_sync state for lock-free placed-texture fast path (texture_sync.cpp).
     u64 sync_size;
-    volatile u8 sync_state;
+    volatile long sync_state;
+    // Live descriptor-slot references across all ViewRecords keeping this placed_view resource.
+    // Zero while the resource lingers only in ViewRecord grace periods (texture_sync.cpp).
+    volatile long view_slot_refs;
     u32 swizzle;                  // cached placed_target_swizzle(desc) for non-buffer resources
     struct SyncEntry* sync_entry; // owned under g_sync.lock (texture_sync.cpp)
     ConsoleResource* placed_next; // intrusive hash chain under g_placed.lock (resource.cpp)

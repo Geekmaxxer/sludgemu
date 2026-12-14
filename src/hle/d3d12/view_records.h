@@ -87,6 +87,10 @@ static_assert(
     sizeof(ViewRecord) == 192 && offsetof(ViewRecord, gen_refs) == 128,
     "ViewRecord splits read-only key/hash/next from mutable gen_refs/state across 64-byte cachelines");
 
+// Optional callback fired on every ViewRecord refcount change (delta > 0 on acquire/insert/add_ref,
+// delta < 0 on release) for records with a non-zero `key.keeper`.
+typedef void (*ViewRecordRefCallback)(u64 keeper, s32 delta);
+
 struct ViewRecords {
     alignas(64) SRWLOCK lock;
     alignas(64) u32* buckets; // hash chain heads
@@ -95,6 +99,7 @@ struct ViewRecords {
     u32 live;
     u32 free_head;  // free list through `next`
     u32 insert_seq; // bumped on every fresh insert under `lock`; lets insert skip redundant find()
+    ViewRecordRefCallback on_ref;
     // Records whose last reference was dropped since the last tick: a lock-free stack through orphan_next
     // (VIEW_RECORD_NONE: empty), which the tick moves to `orphans`.
     alignas(64) volatile long pending;

@@ -449,11 +449,94 @@ static void test_generation_aba_and_release_guard() {
     view_records_free(&t);
 }
 
+static struct {
+    u64 keeper;
+    s32 total;
+    u32 calls;
+    u32 wakes;
+} g_ref_cb_state;
+
+static void test_ref_cb(u64 keeper, s32 delta) {
+    if (keeper == g_ref_cb_state.keeper) {
+        s32 prev = g_ref_cb_state.total;
+        g_ref_cb_state.total += delta;
+        g_ref_cb_state.calls++;
+        if (delta > 0 && prev <= 0 && prev + delta > 0)
+            g_ref_cb_state.wakes++;
+    }
+}
+
+static void test_on_ref_callback() {
+    ViewRecords t;
+    view_records_init(&t);
+    t.on_ref = test_ref_cb;
+
+    ViewKey a = key_of(301), b = key_of(302), zero_k = key_of(303);
+    b.keeper = a.keeper; // two distinct views sharing one keeper resource
+    zero_k.keeper = 0;   // null keeper must not fire callback
+
+    g_ref_cb_state = {a.keeper, 0, 0, 0};
+
+    // Fresh insert -> +1 (wake #1), acquire dedup -> +1, second view on same keeper -> +1.
+    u64 ia = make(&t, a);
+    CHECK(g_ref_cb_state.total == 1 && g_ref_cb_state.wakes == 1);
+    u32 res = 0;
+    CHECK(view_records_acquire(&t, a, view_key_hash(a), &res) == ia);
+    CHECK(g_ref_cb_state.total == 2 && g_ref_cb_state.wakes == 1);
+    u64 ib = make(&t, b);
+    CHECK(ib != ia && g_ref_cb_state.total == 3 && g_ref_cb_state.wakes == 1);
+
+    // Insert race dedup (two threads reserving for the same key) -> +1 on the winning record.
+    u32 r1 = 0, r2 = 0;
+    ViewKey c = key_of(304);
+    c.keeper = a.keeper;
+    CHECK(view_records_acquire(&t, c, view_key_hash(c), &r1) == 0 && r1 != VIEW_RECORD_NONE);
+    CHECK(view_records_acquire(&t, c, view_key_hash(c), &r2) == 0 && r2 != VIEW_RECORD_NONE);
+    bool fresh1 = false, fresh2 = false;
+    u64 ic1 = view_records_insert(&t, r1, c, view_key_hash(c), &fresh1);
+    u64 ic2 = view_records_insert(&t, r2, c, view_key_hash(c), &fresh2);
+    CHECK(fresh1 && !fresh2 && ic1 == ic2 && g_ref_cb_state.total == 5);
+
+    // Null keeper produces zero callback calls.
+    u32 before_zero = g_ref_cb_state.calls;
+    u64 iz = make(&t, zero_k);
+    view_records_release(&t, iz);
+    CHECK(g_ref_cb_state.calls == before_zero);
+
+    // Batched add_ref_n & release_n drop total cleanly to 0 across all records sharing the keeper.
+    CHECK(view_records_add_ref_n(&t, ia, 3));
+    CHECK(g_ref_cb_state.total == 8);
+    view_records_release_n(&t, ia, 5);
+    CHECK(g_ref_cb_state.total == 3);
+    view_records_release(&t, ib);
+    view_records_release_n(&t, ic1, 2);
+    CHECK(g_ref_cb_state.total == 0);
+
+    // Rejected over-release must not decrement callback total.
+    view_records_release(&t, ia);
+    CHECK(g_ref_cb_state.total == 0);
+
+    // Resurrection from 0 via add_ref_n fires wake #2.
+    CHECK(view_records_add_ref_n(&t, ib, 2));
+    CHECK(g_ref_cb_state.total == 2 && g_ref_cb_state.wakes == 2);
+    view_records_release_n(&t, ib, 2);
+    CHECK(g_ref_cb_state.total == 0);
+
+    // Resurrection from 0 via acquire fires wake #3.
+    CHECK(view_records_acquire(&t, a, view_key_hash(a), &res) == ia);
+    CHECK(g_ref_cb_state.total == 1 && g_ref_cb_state.wakes == 3);
+    view_records_release(&t, ia);
+    CHECK(g_ref_cb_state.total == 0);
+
+    view_records_free(&t);
+}
+
 void test_view_records() {
     test_key_descriptions();
     test_dedup_and_references();
     test_add_ref_n();
     test_generation_aba_and_release_guard();
+    test_on_ref_callback();
     test_grace_and_recycling();
     test_taken_again_restarts_grace();
     test_listing();

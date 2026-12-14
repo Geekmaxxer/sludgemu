@@ -66,6 +66,11 @@ void texture_sync_mark(u64 address, u64 size, TextureMarkReason reason = TEX_MAR
 void texture_sync_mark_resource(ConsoleResource* r, TextureMarkReason reason,
                                 bool only_if_gpu_written = false);
 
+// Wakes a placed_view texture parked dormant while its ViewRecord had zero slot references,
+// queueing a full upload before any submission that mirrors the resurrected view. Cheap no-op
+// when not dormant.
+void texture_sync_wake_resource(ConsoleResource* r);
+
 // A copy or resolve into `r` (a texture this keeps, texture_sync_tracks) was recorded. On console the copy
 // writes the texture's memory; here it writes the desktop texture only, so from then on nothing refills the
 // texture from title memory, which still holds what was there before the copy: marks of its memory (CPU
