@@ -105,8 +105,7 @@ struct TiLazyVgpr {
 // time (has: any; instance: an instance node), and the values the walk's base and ray registers had where
 // the region was entered (instance nodes start from them) with the top-level structure's address >> 8.
 struct TiFeed {
-    IrVar entered, active, phase, was_triangle, t_before, triangle, results[4], fed_results[4], node, has,
-        instance, base[2], ray[9], tlas;
+    IrVar active, phase, was_triangle, t_before, triangle, results[4], fed_results[4], base[2], ray[9], tlas;
 };
 
 struct IrTranslator {
@@ -387,24 +386,19 @@ struct IrTranslator {
 // One instruction (both halves are the caller's business: see emit_lanes). Dispatches by encoding.
 bool ti_emit_instruction(IrTranslator& x, const RdnaInst& in);
 // Lifted ray queries (translate_ir_rt.cpp). ti_rt_redirect: before block order is decided, each lifted
-// region's header jumps straight to its exit (the rest of the region is left out). ti_rt_prologue: the
+// region's header jumps straight to its exit (the rest of the region is left out), but for fed regions,
+// which keep their code (x.rt_feeds). ti_rt_prologue: the
 // desktop ray query objects. ti_rt_lifted_header: whether a program block is a lifted region's header (and
-// which query); ti_rt_emit emits the query there, instead of the block.
+// which query); ti_rt_emit emits the query there, instead of the block, or a fed region's feeder, before it.
 void ti_rt_redirect(IrTranslator& x);
 void ti_rt_prologue(IrTranslator& x);
 bool ti_rt_lifted_header(const IrTranslator& x, u32 block, u32* query);
-// Emits the query (or a fed region's feeder) in place of the header. Fed regions: returns the condition
-// (i1, uniform) under which the header goes to the fed block (its next[0]) rather than the exit (next[1]);
-// IR_NONE for the others, whose header only jumps to the exit.
-IrVal ti_rt_emit(IrTranslator& x, u32 query);
-// Fed regions: the desktop query ends their loop, which walks two nodes per candidate; ti_rt_cap_feeds
-// gives their headers the compute cap whatever the stage, after the block order is decided.
-// ti_rt_fed_block: whether a program block is a fed region's fed block, where ti_rt_feed_enter writes the
-// fed node in before the block's code. ti_rt_fed_intersection: emits a fed region's intersection (the fed
+void ti_rt_emit(IrTranslator& x, u32 query);
+// Fed regions: their loop walks two nodes per candidate of the desktop query; ti_rt_cap_feeds gives their
+// headers the compute cap whatever the stage, after the block order is decided (the feeder also tells by the
+// loop's counter when it is entered). ti_rt_fed_intersection: emits a fed region's intersection (the fed
 // results); false for other instructions.
 void ti_rt_cap_feeds(IrTranslator& x);
-bool ti_rt_fed_block(const IrTranslator& x, u32 block, u32* query);
-void ti_rt_feed_enter(IrTranslator& x, u32 query);
 bool ti_rt_fed_intersection(IrTranslator& x, const RdnaInst& in);
 
 // `f` as a 16-bit float in the low bits, rounded on the bits toward zero (`rtz`) or to nearest even. The host's

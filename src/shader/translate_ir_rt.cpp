@@ -7,14 +7,14 @@
 //
 // Regions with any-hit code of the title's in them (RtQuery::feed) keep their code: what the title does
 // with a candidate triangle (decide whether it counts, keep hits of its own) runs as the console runs it.
-// The desktop query takes every triangle as a candidate (RAY_FLAG_FORCE_NON_OPAQUE); its header becomes a
-// feeder, which hands each candidate to the walk the way the console traversal reaches it: its instance
+// The desktop query takes every triangle as a candidate (RAY_FLAG_FORCE_NON_OPAQUE); a feeder in front of
+// the header's code hands each candidate to the walk the way the console traversal reaches it: its instance
 // node first (the walk moves the ray into the instance's space and notes the instance), then its triangle
-// node, with the intersection results the hardware would give for it. Fed nodes start at the
-// intersection's block (the stack's pop before it is the desktop query's work now), and every way out of
-// or around the walk goes back to the feeder. Where the walk took the triangle (its committed distance
-// changed), the desktop query commits it too, so that it reports nothing farther from then on. The walk's
-// registers hold the outcome when the desktop query has no more candidates, as on console.
+// node, with the intersection results the hardware would give for it. Where the walk took the triangle (its
+// committed distance changed), the desktop query commits it too, so that it reports nothing farther from
+// then on. A lane whose query has no more candidates gets no node: the walk then pops its stack, which fed
+// nodes leave empty, and ends by itself. So every walk runs at least once, as on console, and leaves in its
+// registers what it leaves there (how many nodes it took, whether it gave up), also where it met nothing.
 //
 // Each desktop thread runs a console lane per half (two for wave64 programs on wave32 desktop waves), so
 // each query has a desktop ray query object per half, allocated in the prologue (where it dominates every
@@ -56,23 +56,10 @@ void ti_rt_redirect(IrTranslator& x) {
         const RtQuery& query = rt->queries[q];
         Block& header = p.blocks[query.header];
         x.rt_feeds[q] = query.feed && x.t.lanes == 1 && p.block_count <= FEED_MAX_BLOCKS;
-        if (!x.rt_feeds[q]) {
-            header.next[0] = (s32)query.exit;
-            header.next[1] = -1;
+        if (x.rt_feeds[q])
             continue;
-        }
-        // The feeder goes on to the fed block, or out; the walk's ways out and around come back to it.
-        for (u32 b = 0; b < p.block_count; b++) {
-            if (b == query.header || !rt_loop_holds(rt->flow, query.loop, b))
-                continue;
-            for (u32 k = 0; k < 2; k++) {
-                s32 next = p.blocks[b].next[k];
-                if (next >= 0 && !rt_loop_holds(rt->flow, query.loop, (u32)next))
-                    p.blocks[b].next[k] = (s32)query.header;
-            }
-        }
-        header.next[0] = (s32)query.feed_block;
-        header.next[1] = (s32)query.exit;
+        header.next[0] = (s32)query.exit;
+        header.next[1] = -1;
     }
 }
 
@@ -95,19 +82,8 @@ bool ti_rt_lifted_header(const IrTranslator& x, u32 block, u32* query) {
     return false;
 }
 
-bool ti_rt_fed_block(const IrTranslator& x, u32 block, u32* query) {
-    const RtAnalysis* rt = x.t.rt;
-    for (u32 q = 0; rt && q < rt->query_count; q++)
-        if (x.rt_feeds[q] && rt->queries[q].feed_block == block) {
-            *query = q;
-            return true;
-        }
-    return false;
-}
-
 static void feed_variables(IrTranslator& x, TiFeed& f) {
     IrModule* m = x.m;
-    f.entered = ir_var(m, IR_I1);
     f.active = ir_var(m, IR_I1);
     f.phase = ir_var(m, IR_I32);
     f.was_triangle = ir_var(m, IR_I1);
@@ -117,16 +93,12 @@ static void feed_variables(IrTranslator& x, TiFeed& f) {
         f.results[k] = ir_var(m, IR_I32);
         f.fed_results[k] = ir_var(m, IR_I32);
     }
-    f.node = ir_var(m, IR_I32);
-    f.has = ir_var(m, IR_I1);
-    f.instance = ir_var(m, IR_I1);
     for (u32 k = 0; k < 2; k++)
         f.base[k] = ir_var(m, IR_I32);
     for (u32 k = 0; k < 9; k++)
         f.ray[k] = ir_var(m, IR_I32);
     f.tlas = ir_var(m, IR_I32);
     // Nothing reads them unwritten.
-    ir_var_write(m, f.entered, x.kbool(false));
     ir_var_write(m, f.active, x.kbool(false));
     ir_var_write(m, f.phase, x.k(0));
     ir_var_write(m, f.was_triangle, x.kbool(false));
@@ -136,9 +108,6 @@ static void feed_variables(IrTranslator& x, TiFeed& f) {
         ir_var_write(m, f.results[k], x.k(BVH_INVALID_NODE));
         ir_var_write(m, f.fed_results[k], x.k(BVH_INVALID_NODE));
     }
-    ir_var_write(m, f.node, x.k(0));
-    ir_var_write(m, f.has, x.kbool(false));
-    ir_var_write(m, f.instance, x.kbool(false));
     for (u32 k = 0; k < 2; k++)
         ir_var_write(m, f.base[k], x.k(0));
     for (u32 k = 0; k < 9; k++)
@@ -258,18 +227,17 @@ enum CandidateValue {
 };
 
 // A fed region's feeder (see the top): on entering the region, notes where the walk starts from and starts
-// the desktop query; then, per lane, commits the triangle the walk took, and picks the node fed next: the
-// pending candidate's triangle node, or the next candidate's instance node. Returns whether any lane's
-// query still runs (the fed block runs next; else the region is done).
-static IrVal emit_feeder(IrTranslator& x, u32 index) {
+// the desktop query; then, per lane still walking, commits the triangle the walk took, and writes the node
+// it visits next: the pending candidate's triangle node, the next candidate's instance node, or none.
+static void emit_feeder(IrTranslator& x, u32 index) {
     IrModule* m = x.m;
     const RtQuery& q = x.t.rt->queries[index];
     TiFeed& f = x.rt_feed[index];
     IrVal rq = x.rt_query[index][0];
     IrVal live = ti_exec_cond(x);
-    IrVal entering = x.lnot(ir_var_read(m, f.entered));
+    IrVal entering = x.eq(ir_var_read(m, x.loop_counter[q.header]), x.k(0));
     // Entering: the lanes EXEC holds run a query; the walk's base and ray as they start, for instance nodes.
-    IrVal active = x.sel(entering, live, ir_var_read(m, f.active));
+    IrVal active = x.land(live, x.lor(entering, ir_var_read(m, f.active)));
     for (u32 k = 0; k < 2; k++) {
         IrVal now = ti_vgpr(x, q.feed_base - REG_VGPR(0) + k);
         ir_var_write(m, f.base[k], x.sel(entering, now, ir_var_read(m, f.base[k])));
@@ -343,10 +311,12 @@ static IrVal emit_feeder(IrTranslator& x, u32 index) {
         as_bits(x, x.fmul(as_float(x, cv[C_I]), sign)),
         as_bits(x, x.fmul(as_float(x, cv[C_J]), sign)),
     };
-    // A lane without a candidate is done; one with a procedural candidate goes on.
-    IrVal still = x.land(active, x.lor(x.lnot(proceed), any_candidate));
+    // A lane without a candidate is done; one with a procedural candidate goes on, past a box that holds
+    // nothing.
     IrVal instance = candidate;
-    ir_var_write(m, f.node, x.sel(instance, instance_pointer(x, cv[C_INDEX]), ir_var_read(m, f.triangle)));
+    IrVal next = x.sel(any_candidate, x.k(SHADER_RT_ROOT_POINTER), x.k(BVH_INVALID_NODE));
+    next = x.sel(instance, instance_pointer(x, cv[C_INDEX]), next);
+    next = x.sel(triangle_next, ir_var_read(m, f.triangle), next);
     for (u32 k = 0; k < 4; k++) {
         IrVal pending = ir_var_read(m, f.results[k]);
         ir_var_write(m, f.fed_results[k], x.sel(triangle_next, pending, x.k(BVH_INVALID_NODE)));
@@ -356,25 +326,10 @@ static IrVal emit_feeder(IrTranslator& x, u32 index) {
     ir_var_write(m, f.phase, x.sel(instance, x.k(1), x.sel(triangle_next, x.k(0), phase)));
     ir_var_write(m, f.was_triangle, triangle_next);
     ir_var_write(m, f.t_before, x.sel(triangle_next, t_now, ir_var_read(m, f.t_before)));
-    ir_var_write(m, f.has, x.lor(instance, triangle_next));
-    ir_var_write(m, f.instance, instance);
-    ir_var_write(m, f.active, still);
-    IrVal any = ti_wave_any(x, still);
-    ir_var_write(m, f.entered, any);
-    return any;
-}
-
-void ti_rt_feed_enter(IrTranslator& x, u32 index) {
-    const RtQuery& q = x.t.rt->queries[index];
-    TiFeed& f = x.rt_feed[index];
-    IrModule* m = x.m;
-    ti_flush_lazy_vgprs(x);
-    IrVal has = ir_var_read(m, f.has);
-    IrVal instance = ir_var_read(m, f.instance);
-    // The lanes fed a node run the walk; an instance node starts from the walk's base and ray as they were.
-    ir_var_write(m, x.sgpr_var[SRC_EXEC_LO], x.mask_of(has));
+    ir_var_write(m, f.active, x.lor(triangle_next, any_candidate));
+    // An instance node starts from the walk's base and ray as they were.
     u32 node = q.feed_node - REG_VGPR(0);
-    ir_var_write(m, x.vgpr_var[node][0], x.sel(has, ir_var_read(m, f.node), ti_vgpr(x, node)));
+    ir_var_write(m, x.vgpr_var[node][0], x.sel(live, next, ti_vgpr(x, node)));
     for (u32 k = 0; k < 2; k++) {
         u32 reg = q.feed_base - REG_VGPR(0) + k;
         ir_var_write(m, x.vgpr_var[reg][0], x.sel(instance, ir_var_read(m, f.base[k]), ti_vgpr(x, reg)));
@@ -400,7 +355,7 @@ bool ti_rt_fed_intersection(IrTranslator& x, const RdnaInst& in) {
     return false;
 }
 
-IrVal ti_rt_emit(IrTranslator& x, u32 index) {
+void ti_rt_emit(IrTranslator& x, u32 index) {
     Translator& t = x.t;
     const RtQuery& q = t.rt->queries[index];
     t.tags = t.block_entry[q.header];
@@ -409,7 +364,8 @@ IrVal ti_rt_emit(IrTranslator& x, u32 index) {
     x.lazy_vgpr_ok = false;
     if (x.rt_feeds[index]) {
         t.half = 0;
-        return emit_feeder(x, index);
+        emit_feeder(x, index);
+        return;
     }
     for (u32 h = 0; h < t.lanes && !t.failed; h++) {
         t.half = h;
@@ -492,5 +448,4 @@ IrVal ti_rt_emit(IrTranslator& x, u32 index) {
         }
     }
     t.half = 0;
-    return IR_NONE;
 }

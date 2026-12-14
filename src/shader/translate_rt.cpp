@@ -1170,10 +1170,23 @@ static bool written_between(const RtAnalysis& a, u32 reg, u32 first, u32 at) {
     return false;
 }
 
-// Whether a ShortStack region can take fed nodes (see RtQuery::feed): its intersection's block computes the
+// Whether the region's header tests for a node to visit (a positive node pointer in `reg`) before it pops
+// one from the stack.
+static bool header_tests_node(const Program& p, u32 header, u32 reg) {
+    for (u32 i = p.blocks[header].first; i < p.blocks[header].end; i++) {
+        const RdnaInst& in = p.insts[i];
+        u32 one = 0;
+        if (in.op == OP_V_CMPX_GT_I32 && operand_constant(in.src[0], &one) && one == 1 &&
+            operand_register(in.src[1]) == reg)
+            return true;
+    }
+    return false;
+}
+
+// Whether a ShortStack region can take fed nodes (see RtQuery::feed): its header visits the node its node
+// register holds, popping the stack only where that holds none, its intersection's block computes the
 // intersection's address from the node pointer and the base as they are where the block starts, and no path
-// through one iteration comes back to that block but through the header (the code before it, the stack's
-// pop, is what feeding leaves out).
+// through one iteration comes back to that block but through the header.
 static void find_feed(const Translator& t, const RtAnalysis& a, RtQuery& q) {
     const Program& p = t.program;
     const RtFlow& f = a.flow;
@@ -1184,7 +1197,8 @@ static void find_feed(const Translator& t, const RtAnalysis& a, RtQuery& q) {
     u32 block = p.block_of[q.ix[0]];
     u32 first = p.blocks[block].first;
     if (block == q.header || q.node_reg[0] == ~0u || p.block_of[q.node_at[0]] != block ||
-        written_between(a, q.node_reg[0], first, q.node_at[0]))
+        written_between(a, q.node_reg[0], first, q.node_at[0]) ||
+        !header_tests_node(p, q.header, q.node_reg[0]))
         return;
     // The base: the add's other operand, a 64-bit shift in this block of a register pair from before it.
     const RdnaInst& add = p.insts[q.node_at[0]];
@@ -1235,7 +1249,6 @@ static void find_feed(const Translator& t, const RtAnalysis& a, RtQuery& q) {
     free(stack);
     if (back)
         return;
-    q.feed_block = block;
     q.feed_node = (u16)q.node_reg[0];
     q.feed_base = (u16)base;
     q.feed_tmax = (u16)ix_address(ix, 2);
