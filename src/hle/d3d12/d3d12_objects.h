@@ -425,9 +425,10 @@ struct ConsoleCommandList {
     // directory's bottom-level table names them when the list is submitted, not before (instances of a
     // structure not built yet would name whatever its memory holds); the list itself changes top-level
     // entries (gpu_directory_record_structure), whose old views are released when it is first submitted.
-    // `lease`/`source_lease` pin the desktop ranges the recording names (destination, and copy/update
-    // source) from recording until the submission that runs it, so an unrelated retire cannot hand the
-    // memory to a newer structure first (gpu/rt_structures.h); re-acquired on replay, released at reset.
+    // `lease`/`source_lease` lease the desktop ranges the recording names (destination, and copy/update
+    // source) from recording until this list is reset or destroyed, so an unrelated retire cannot hand
+    // the memory to a newer structure while this recording may still run or replay (gpu/rt_structures.h);
+    // a parent executing a bundle holds its own references on the bundle's leases.
     // Reused across resets.
     struct BuiltStructure {
         u64 address;  // the title's

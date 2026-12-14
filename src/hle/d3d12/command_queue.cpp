@@ -896,12 +896,10 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
         // Bottom-level structures the list builds: instances name them from its submission on (the table is
         // uploaded before it runs). The list itself names top-level ones (see BuiltStructure). A structure
         // dropped since it was targeted was unmapped under the recording in flight: publishing nothing is
-        // what its entry must keep saying (rt_structure_publish_bottom). The leases are (re-)acquired first,
-        // so a replayed list re-pins the ranges its recording names before they run again.
+        // what its entry must keep saying (rt_structure_publish_bottom). Their leases stay held across
+        // submissions and replays until the list is reset (see RtLease in rt_structures.h).
         for (u32 s = 0; s < list->built_structure_count; s++) {
-            ConsoleCommandList::BuiltStructure& bs = list->built_structures[s];
-            rt_lease_acquire(&bs.lease);
-            rt_lease_acquire(&bs.source_lease);
+            const ConsoleCommandList::BuiltStructure& bs = list->built_structures[s];
             if (!bs.top)
                 rt_structure_publish_bottom(bs.address, bs.location, bs.nodes);
         }
@@ -969,15 +967,10 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
     for (UINT i = 0; i < count; i++) {
         if (lists[i]) {
             // Views top-level entries named before the list changed them: free of work submitted until now.
-            // Lease pins likewise: every list of this call has been handed to its queue (held-back ones
-            // have their submission number reserved, which the retire point below covers), so the drain
-            // after this loop may retire the ranges they named.
             for (u32 s = 0; s < lists[i]->built_structure_count; s++) {
                 ConsoleCommandList::BuiltStructure& bs = lists[i]->built_structures[s];
                 gpu_directory_release_structure_view(bs.old_view);
                 bs.old_view = 0; // a list run again changes the entries to what they are already
-                rt_lease_release(&bs.lease);
-                rt_lease_release(&bs.source_lease);
             }
             lists[i]->submitted_slot = self->slot;
             lists[i]->submitted_generation = self->generation;

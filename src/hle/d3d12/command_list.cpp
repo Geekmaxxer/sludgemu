@@ -1601,6 +1601,31 @@ static void WINAPI list_execute_bundle(ConsoleCommandList* self, ConsoleCommandL
         const ConsoleCommandList::TableUse& use = bundle->tables[t];
         list_note_table(self, use.heap, use.first, use.count, use.desktop_first);
     }
+    // Its acceleration structures likewise: this parent takes its own references on their leases and
+    // notes its own entries (their top-level views stay the bundle's: recorded on its desktop list),
+    // so the ranges stay held while either list may replay the recording — the bundle's reset
+    // releases only the bundle's references (and retires its captured segment instance into the
+    // parents' refs above), never a parent's. On OOM the references leak (never retire) rather than
+    // free memory the recorded bundle names.
+    for (u32 b = 0; b < bundle->built_structure_count; b++) {
+        const ConsoleCommandList::BuiltStructure& bs = bundle->built_structures[b];
+        ConsoleCommandList::BuiltStructure copy = {bs.address, bs.location, bs.nodes, 0, bs.top,
+                                                   bs.lease, bs.source_lease};
+        rt_lease_acquire(&copy.lease);
+        rt_lease_acquire(&copy.source_lease);
+        if (self->built_structure_count == self->built_structure_capacity) {
+            u32 capacity = self->built_structure_capacity ? self->built_structure_capacity * 2 : 16;
+            void* grown = realloc(self->built_structures, capacity * sizeof(*self->built_structures));
+            if (!grown) {
+                LOG_E("d3d12",
+                      "out of memory noting a bundle's acceleration structures; their memory stays held");
+                continue;
+            }
+            self->built_structures = (ConsoleCommandList::BuiltStructure*)grown;
+            self->built_structure_capacity = capacity;
+        }
+        self->built_structures[self->built_structure_count++] = copy;
+    }
     apply_state(self);
 }
 

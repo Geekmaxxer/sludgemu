@@ -296,16 +296,18 @@ struct ConsoleBatchedBuildDesc {
 static_assert(sizeof(ConsoleBatchedBuildDesc) == 80, "console batched build description layout");
 
 // A desktop structure the recording builds, copies into or drops (see ConsoleCommandList::BuiltStructure).
-// Takes over both leases (releasing them itself if the note cannot be stored).
+// Takes over both leases. On OOM they are deliberately not released: the build or copy is already
+// recorded naming their ranges, so freeing the hold would let the memory be recycled under recorded
+// work; the references leak instead (those ranges merely never retire) until the process ends.
 static void note_structure(ConsoleCommandList* list, u64 address, u64 location, u64 nodes, bool top,
                            u32 old_view, RtLease lease, RtLease source_lease) {
     if (list->built_structure_count == list->built_structure_capacity) {
         u32 capacity = list->built_structure_capacity ? list->built_structure_capacity * 2 : 16;
         void* grown = realloc(list->built_structures, capacity * sizeof(*list->built_structures));
         if (!grown) {
-            LOG_E("d3d12", "out of memory noting an acceleration structure build; its rays miss");
-            rt_lease_release(&lease);
-            rt_lease_release(&source_lease);
+            LOG_E("d3d12",
+                  "out of memory noting an acceleration structure build; its rays miss (its memory stays "
+                  "held for the recording's whole lifetime)");
             return;
         }
         list->built_structures = (ConsoleCommandList::BuiltStructure*)grown;
@@ -543,15 +545,19 @@ static bool prepare_build(BvhBuilder* self, ConsoleCommandList* list,
         free(out->geometries);
         return false;
     }
-    // The target may have taken the source's place (an update into memory over it). A source kept pins
-    // its ranges for the recording (the destination lease already covers a source at the destination).
+    // The target may have taken the source's place (an update into memory over it): an update runs only
+    // from the structure captured before it, still found at the source address afterwards — and for a
+    // same-address update the target must have kept that very structure (location still the captured
+    // source), not replaced it with a new, empty one; otherwise build afresh below. A source kept pins
+    // its ranges for the recording.
     u64 still = 0;
-    RtLease source_lease = {};
-    if (update && source_address != b.DestAccelerationStructureData) {
+    RtLease source_lease = {~0u, 0};
+    if (update) {
         RtLease found_lease;
         if (!rt_structure_find(source_address, &still, &capacity, &source_bytes, &source_top, nullptr,
                                &found_lease) ||
-            still != source) {
+            still != source || source_top != top ||
+            (source_address == b.DestAccelerationStructureData && location != source)) {
             rt_lease_release(&found_lease);
             update = false;
         } else {

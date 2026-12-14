@@ -65,35 +65,28 @@ inline bool rt_block_should_reclaim(bool live, bool empty, u32* spares_kept, u32
     return true;
 }
 
-// One pinned range of desktop structure memory (see RtLease): in block `block` of heap `heap` (0:
-// structures, 1: nodes — the HeapKind values in rt_structures.cpp) at `offset`, or the whole own buffer
-// `own` (`block`/`offset` unused then). Opaque to callers, who only store leases and hand them back.
-struct RtLeaseRange {
-    u32 heap;
-    u32 block;
-    u64 offset;
-    u64 bytes;
-    ID3D12Resource* own;
-};
-
-// A recorded list's hold on the desktop memory its builds and copies name (destination from
-// rt_structure_target, copy/update source from rt_structure_find): while pinned, that memory is not
-// retired or reused, however it was dropped meanwhile — a mapping change on another thread, or an
-// unrelated submission draining drops, must not hand the range to a newer structure while the recording
-// that named its old desktop address is still unsubmitted (or held back, or to be replayed). The
-// recording keeps the lease in its BuiltStructure: pinned at target/find time, released just after the
-// submission that runs it (the retire point taken then covers that submission, held-back numbers
-// included), re-acquired from the stored ranges when the list is executed again, and released at
-// reset/destroy if still pinned. rt_lease_acquire/rt_lease_release are idempotent via `pinned` (a
-// zero lease pins nothing); a lease is moved by copying it and not releasing the copy.
+// A recorded list's hold on one structure's desktop memory (destination from rt_structure_target, copy/
+// update source from rt_structure_find): a token naming the structure's slot in a stable pool inside
+// rt_structures.cpp, with the generation that slot's current occupant was allocated at. The pool entry
+// carries one refcount shared by the structure's ranges (desktop and stand-in nodes) and by every list
+// that recorded a reference to it: while the count is nonzero the ranges are not retired or reused,
+// however the structure was dropped meanwhile — a mapping change on another thread, or an unrelated
+// submission draining drops, must not hand the memory to a newer structure while a recording that named
+// its old desktop address may still run. Releasing at submission would not suffice: a replay then
+// re-pins a range that may already have been recycled. So a lease is taken at target/find time, kept in
+// the recording's BuiltStructure across submissions and replays, and released only when the recording
+// is reset or destroyed; the drain after that release takes its retire point then, which covers any
+// backlog reservation the recording's submissions already made. A parent list executing a bundle takes
+// its own additional references on the bundle's leases (rt_lease_acquire) and releases them at its own
+// reset, so the ranges stay pinned while either may replay. index ~0u: no lease.
 struct RtLease {
-    RtLeaseRange ranges[2]; // the structure's desktop memory, then its stand-in nodes (0 if none)
-    u32 count;
-    bool pinned;
+    u32 index;
+    u32 gen;
 };
 
-// Pins (or, when `pinned` is already set, leaves pinned) the lease's ranges; releases them (or, when not
-// pinned, does nothing) and clears `pinned` — the ranges stay stored, so a replayed list re-acquires.
+// Adds a reference for a copied lease (a bundle-inheriting parent's copy), if it still names the
+// occupant it was taken on. rt_lease_release drops one reference and clears the token; releasing a
+// stale or empty token does nothing. A lease is moved by copying it and not releasing the copy.
 void rt_lease_acquire(RtLease* lease);
 void rt_lease_release(RtLease* lease);
 
@@ -140,7 +133,7 @@ bool rt_structure_publish_bottom(u64 address, u64 location, u64 nodes);
 // is done with it. Called after every queue submission, built structures or not, so structures a mapping
 // change dropped while only traces were submitted still retire (and empty blocks are still reclaimed)
 // instead of stalling until the next build; cheap (one atomic read) while nothing dropped or retiring is
-// pending. Ranges a recording still pins (RtLease) stay in `dropped` until their list is submitted.
+// pending. Ranges a recording still leases (RtLease) stay in `dropped` until it is reset or destroyed.
 void rt_structures_submitted();
 
 // The desktop structure of title structure `address`: its location, capacity, title memory, level and
