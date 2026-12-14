@@ -270,6 +270,9 @@ struct Helper {
     u32* made_entries;   // entries this helper reported WARM_MADE since starting
     u32 made_count;
     u32 made_cap;
+    u64 cpu_time;        // its CPU time (100 ns units) at cpu_at
+    u64 cpu_at;          // GetTickCount64 of the last CPU time sample, 0 before the first
+    bool compiling;      // used at least a quarter of a core over the last sample window
 };
 
 struct Pool {
@@ -603,6 +606,28 @@ static void on_reply(Pool* pool, Helper* h) {
     hand_next(pool, h);
 }
 
+// A helper silent on one pipeline but still using CPU is compiling, only slowly: a cold compile of a
+// giant program among many helpers on a busy CPU takes minutes. Only an idle helper is hung; one that
+// keeps compiling for many times the silence is a runaway.
+#define HELPER_CPU_SAMPLE_MS 10000u
+#define HELPER_RUNAWAY_FACTOR 5u
+
+static void sample_cpu(Helper* h, u64 now) {
+    if (h->cpu_at && now - h->cpu_at < HELPER_CPU_SAMPLE_MS)
+        return;
+    FILETIME created, exited, kernel, user;
+    if (!GetProcessTimes(h->process, &created, &exited, &kernel, &user)) {
+        h->compiling = false;
+        return;
+    }
+    u64 cpu = (((u64)kernel.dwHighDateTime << 32) | kernel.dwLowDateTime) +
+              (((u64)user.dwHighDateTime << 32) | user.dwLowDateTime);
+    if (h->cpu_at)
+        h->compiling = (cpu - h->cpu_time) * 4 >= (now - h->cpu_at) * 10000;
+    h->cpu_time = cpu;
+    h->cpu_at = now;
+}
+
 // Looks at a helper after a wait: replies, a broken pipe, silence, its end.
 static void look_at(Pool* pool, Helper* h) {
     const WarmPool& d = *pool->desc;
@@ -655,7 +680,13 @@ static void look_at(Pool* pool, Helper* h) {
             if (h->inflight_since[k] < oldest)
                 oldest = h->inflight_since[k];
     }
-    if (GetTickCount64() - oldest > d.silence_ms && !h->stopped) {
+    u64 now = GetTickCount64();
+    bool working = false;
+    if (h->ready && h->inflight_count > 0) {
+        sample_cpu(h, now);
+        working = h->compiling && now - oldest <= (u64)d.silence_ms * HELPER_RUNAWAY_FACTOR;
+    }
+    if (now - oldest > d.silence_ms && !working && !h->stopped) {
         // Hung in the driver (or starting): stopped, which breaks the pipe; the next look reports it.
         h->stopped = true;
         h->terminated = true;
