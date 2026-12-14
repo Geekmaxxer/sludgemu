@@ -185,17 +185,79 @@ static IrVal view_offset(IrTranslator& x, u32 reg, IrVal offset) {
     return x.add(clamped, bias);
 }
 
+// Per-lane active mask for write-miss checks: whole-wave callers (hoisted out of emit_element_run before
+// emit_lanes) combine both halves for 2-lane-per-thread wave64 programs.
+static IrVal write_miss_active(IrTranslator& x, bool whole_wave_call) {
+    if (whole_wave_call && x.t.exact && x.t.lanes == 2 && x.subwave_base == IR_NONE) {
+        IrVal e0 = x.ne(ti_sgpr(x, SRC_EXEC_LO), x.k(0));
+        IrVal e1 = x.ne(ti_sgpr(x, SRC_EXEC_HI), x.k(0));
+        return x.lor(e0, e1);
+    }
+    return ti_exec_cond(x);
+}
+
+// Per-lane predicate for election ballots: this lane's own bit of EXEC half `exec_reg` (the
+// uniform EXEC != 0 test ballots every lane alike and would elect an inactive lane 0).
+static IrVal write_miss_lane_pred(IrTranslator& x, IrVal read_only, u32 exec_reg) {
+    IrVal lane = x.t.wave_lanes > 32 ? x.band(x.lane, x.k(31)) : x.lane;
+    IrVal bit = x.band(ti_sgpr(x, exec_reg), x.shl(x.k(1), lane));
+    return x.land(read_only, x.ne(bit, x.k(0)));
+}
+
+// The lane that notes: the first ACTIVE lane (ballot of read_only and its own EXEC bit), never an
+// inactive lane 0. Whole-wave hoists in exact wave64 elect across both halves (the low half
+// first); per-half notes elect within their half, as do mesh subwaves (ti_ballot_for is
+// subwave-aware).
+static IrVal write_miss_first_active(IrTranslator& x, IrVal read_only, IrVal active,
+                                     bool whole_wave_call) {
+    if (whole_wave_call && x.t.exact && x.t.lanes == 2 && x.subwave_base == IR_NONE) {
+        IrVal lo = ti_ballot_for(x, write_miss_lane_pred(x, read_only, SRC_EXEC_LO));
+        IrVal hi = ti_ballot_for(x, write_miss_lane_pred(x, read_only, SRC_EXEC_HI));
+        return x.lor(ti_first_in_ballot(x, lo),
+                     x.land(x.eq(lo, x.k(0)), ti_first_in_ballot(x, hi)));
+    }
+    return ti_first_active_lane(
+        x, write_miss_lane_pred(x, read_only, SRC_EXEC_LO + lane_mask_part(x.t)));
+}
+
 // Before a store or atomic (at code offset `site`) through the heap buffer descriptor in `reg`: where the
 // slot's shadow record says the host registered the view's memory for GPU reads only
-// (SHADER_SHADOW_READ_ONLY) and a lane runs the instruction, the wave's first such lane notes the program
-// in its miss record entry (SHADER_WRITE_MISS_OFFSET). A uniform branch on a value the access mostly reads
-// anyway (the bias shares the dword); the noting itself only runs where the host's registration is wrong.
-static void note_read_only_store(IrTranslator& x, u32 reg, u32 site) {
+// (SHADER_SHADOW_READ_ONLY) and any lane runs the instruction, the wave's first active lane notes the
+// program in its miss record entry (SHADER_WRITE_MISS_OFFSET). Repeat checks of the same (descriptor,
+// active) pair in one program block are skipped, and typed buffer runs hoist the check out of
+// emit_element_run's 3-way switch.
+static void note_read_only_store(IrTranslator& x, u32 reg, u32 site, bool whole_wave_call) {
+    IrVal active = write_miss_active(x, whole_wave_call);
+    u64 c = 0;
+    if (ir_const_value(x.m, active, &c) && !c)
+        return;
+    IrVal descriptor = ti_sgpr(x, reg);
+    // Dedup key: the whole-wave active in exact wave64, so a hoisted typed-run note (or an atomic
+    // in one half) and a per-half note for the same descriptor share one wave count. EXEC writes
+    // between stores change this SSA (and ti_emit_one flushes the cache), so no dedup spans them.
+    IrVal key_active = active;
+    if (x.t.exact && x.t.lanes == 2 && x.subwave_base == IR_NONE)
+        key_active = write_miss_active(x, true);
+    bool can_cache = !x.element_forced && !x.view_forced && x.guard_join == IR_NO_BLOCK;
+    if (can_cache) {
+        if (x.write_miss_cache_block != x.block + 1) {
+            x.write_miss_cache_block = x.block + 1;
+            x.write_miss_cache_count = 0;
+        }
+        for (u32 i = 0; i < x.write_miss_cache_count; i++)
+            if (x.write_miss_cache_descriptor[i] == descriptor &&
+                x.write_miss_cache_exec[i] == key_active)
+                return;
+        if (x.write_miss_cache_count < TI_MAX_WRITE_MISS_CACHE) {
+            x.write_miss_cache_descriptor[x.write_miss_cache_count] = descriptor;
+            x.write_miss_cache_exec[x.write_miss_cache_count++] = key_active;
+        }
+    }
     IrVal read_only = x.ne(x.band(shadow_kind_dword(x, reg), x.k(SHADER_SHADOW_READ_ONLY)), x.k(0));
-    IrVal slot = ti_heap_slot(x, ti_sgpr(x, reg));
-    ti_begin_guard(x, x.land(read_only, ti_exec_cond(x)));
-    IrBlock first = ir_block(x.m), join = ir_block(x.m);
-    ir_cbr(x.m, ir_dxop(x.m, DXOP_WaveIsFirstLane, IR_VOID, nullptr, 0), first, join);
+    IrVal elected = write_miss_first_active(x, read_only, active, whole_wave_call);
+    ti_begin_guard(x, ti_wave_any(x, x.land(read_only, active)));
+    IrBlock first = ir_block(x.m), owned = ir_block(x.m), join = ir_block(x.m);
+    ir_cbr(x.m, elected, first, join);
     ir_seal(x.m, first);
     ir_set_block(x.m, first);
     IrVal handle = ti_directory_misses(x);
@@ -203,15 +265,16 @@ static void note_read_only_store(IrTranslator& x, u32 reg, u32 site) {
     u32 entry = write_miss_entry(x.t), tag = x.t.code_tag;
     IrVal claim[6] = {handle, x.k(entry), undef, undef, x.k(0), x.k(tag)};
     IrVal owner = ir_dxop(x.m, DXOP_AtomicCompareExchange, IR_I32, claim, 6);
-    // Another program's entry: the compare value ~0 never matches (slots and offsets are smaller), and adding
-    // 0 changes nothing, so no branch is needed.
     IrVal mine = x.lor(x.eq(owner, x.k(0)), x.eq(owner, x.k(tag)));
-    IrVal empty = x.sel(mine, x.k(0), x.k(0xFFFFFFFFu));
-    IrVal first_slot[6] = {handle, x.k(entry + 4), undef, undef, empty, x.add(slot, x.k(1))};
+    ir_cbr(x.m, mine, owned, join);
+    ir_seal(x.m, owned);
+    ir_set_block(x.m, owned);
+    IrVal slot = ti_heap_slot(x, descriptor);
+    IrVal first_slot[6] = {handle, x.k(entry + 4), undef, undef, x.k(0), x.add(slot, x.k(1))};
     ir_dxop(x.m, DXOP_AtomicCompareExchange, IR_I32, first_slot, 6);
-    IrVal count[6] = {handle, x.k(DX_ATOMIC_ADD), x.k(entry + 8), undef, undef, x.sel(mine, x.k(1), x.k(0))};
+    IrVal count[6] = {handle, x.k(DX_ATOMIC_ADD), x.k(entry + 8), undef, undef, x.k(1)};
     ir_dxop(x.m, DXOP_AtomicBinOp, IR_I32, count, 6);
-    IrVal first_site[6] = {handle, x.k(entry + 12), undef, undef, empty, x.k(site + 1)};
+    IrVal first_site[6] = {handle, x.k(entry + 12), undef, undef, x.k(0), x.k(site + 1)};
     ir_dxop(x.m, DXOP_AtomicCompareExchange, IR_I32, first_site, 6);
     ir_br(x.m, join);
     ir_seal(x.m, join);
@@ -478,10 +541,14 @@ static void emit_branchless_load(IrTranslator& x, u32 i, IrVal element) {
 static void emit_element_run(IrTranslator& x, u32 reg, u32 first, u32 end) {
     Translator& t = x.t;
     bool elements = false, buffers = false;
+    u32 first_write_site = ~0u;
     for (u32 i = first; i < end; i++) {
         const RdnaInst& in = t.program.insts[i];
-        buffers |= typed_buffer_access(in);
-        elements |= (in.enc == ENC_MIMG && image_takes_element(image_form(in.op))) || typed_buffer_access(in);
+        bool typed_buf = typed_buffer_access(in);
+        buffers |= typed_buf;
+        elements |= (in.enc == ENC_MIMG && image_takes_element(image_form(in.op))) || typed_buf;
+        if (typed_buf && (is_store(in.op) || is_buffer_atomic(in.op)) && first_write_site == ~0u)
+            first_write_site = in.offset;
     }
     if (!elements || x.element_forced) {
         for (u32 i = first; i < end && !t.failed; i++)
@@ -489,6 +556,8 @@ static void emit_element_run(IrTranslator& x, u32 reg, u32 first, u32 end) {
         return;
     }
     ti_flush_lazy_vgprs(x);
+    if (first_write_site != ~0u)
+        note_read_only_store(x, reg, first_write_site, true);
     IrVal element = shadow_element(x, reg);
     if (x.flat && buffers && end == first + 1 && t.lanes == 1 && !is_store(t.program.insts[first].op)) {
         emit_branchless_load(x, first, element);
@@ -511,6 +580,8 @@ static void emit_element_run(IrTranslator& x, u32 reg, u32 first, u32 end) {
         ir_seal(x.m, arms[a]);
     x.element_tags = t.tags;
     x.element_forced = true;
+    bool prev_noted = x.element_write_miss_noted;
+    x.element_write_miss_noted = first_write_site != ~0u;
     for (u32 a = 0; a < arm_count && !t.failed; a++) {
         t.tags = x.element_tags;
         ir_set_block(x.m, arms[a]);
@@ -521,6 +592,7 @@ static void emit_element_run(IrTranslator& x, u32 reg, u32 first, u32 end) {
         ti_flush_lazy_vgprs(x);
         ir_br(x.m, join);
     }
+    x.element_write_miss_noted = prev_noted;
     x.element_float3 = false;
     x.element_forced = false;
     ir_seal(x.m, join);
@@ -1904,8 +1976,8 @@ static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
                 b = x.add(x.mul(index, stride), offset);
             address = view_offset(x, rsrc, b);
         }
-        if (store || atomic)
-            note_read_only_store(x, rsrc, in.offset);
+        if ((store || atomic) && !(typed && x.element_write_miss_noted))
+            note_read_only_store(x, rsrc, in.offset, false);
         for (ViewPass v = view_begin(x, access, rsrc); view_next(x, v);)
             if (!emit_heap_buffer_access(x, in, v.read_write, rsrc, index, address, dwords, comps))
                 return false;

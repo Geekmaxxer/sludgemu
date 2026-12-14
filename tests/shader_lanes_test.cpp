@@ -1425,6 +1425,11 @@ static const DXGI_FORMAT k_image_formats[IMAGE_VIEWS] = {DXGI_FORMAT_R32_UINT, D
 static const DXGI_FORMAT k_atomic_formats[] = {DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_SINT,
                                                DXGI_FORMAT_R32_TYPELESS};
 
+// Write-miss test views (see test_write_miss_gpu): desktop views like program V's raw view and
+// the first atomic view, but registered read-only in the shadow (DESCRIPTOR_MARKER_READ_ONLY).
+#define WRITE_MISS_RAW_SLOT (ATOMIC_VIEW_SLOT + ARRAY_COUNT(k_atomic_formats))
+#define WRITE_MISS_FMT_SLOT (WRITE_MISS_RAW_SLOT + 1)
+
 static u32 directory_memory(u64 m) {
     return 0x40000000u + (u32)(m / 4);
 }
@@ -1884,8 +1889,7 @@ static bool make_directory(GpuBench& b) {
                            D3D12_RESOURCE_STATE_GENERIC_READ, DIRECTORY_MEMORY_BYTES);
     b.misses = make_buffer(b.device, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                            D3D12_RESOURCE_STATE_COMMON, SHADER_MISS_RECORD_BYTES);
-    D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                                     ATOMIC_VIEW_SLOT + ARRAY_COUNT(k_atomic_formats),
+    D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, WRITE_MISS_FMT_SLOT + 1,
                                      D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     u32* d = nullptr;
     u32* m = nullptr;
@@ -1963,6 +1967,19 @@ static bool make_directory(GpuBench& b) {
         at.ptr += stride;
         b.device->CreateUnorderedAccessView(b.output, nullptr, &view, at);
     }
+    // Write-miss views: the raw view like program V's (`u` above), then a typed R32_UINT view
+    // like the first atomic view. Their shadow records say read-only (see make_shadow).
+    at.ptr += stride;
+    b.device->CreateUnorderedAccessView(b.output, nullptr, &u, at);
+    at.ptr += stride;
+    {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC view = {};
+        view.Format = DXGI_FORMAT_R32_UINT;
+        view.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        view.Buffer.FirstElement = ATOMIC_VIEW_REGION * 64;
+        view.Buffer.NumElements = 4;
+        b.device->CreateUnorderedAccessView(b.output, nullptr, &view, at);
+    }
     return true;
 }
 
@@ -2012,6 +2029,28 @@ static bool make_shadow(GpuBench& b) {
         shadow_buffer_descriptor(ATOMIC_VIEW_REGION * 256, 4, 4, bits);
         shadow_record(slot, bits, record);
         memcpy(p + (ATOMIC_VIEW_SLOT + i) * SHADER_SHADOW_RECORD_BYTES / 4, record, sizeof(record));
+    }
+    // Write-miss views: the same records as program V's raw view and the first atomic view, but
+    // registered read-only, so stores through them are noted in the miss record.
+    {
+        u64 type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV | (SHADOW_VIEW_UAV * 256u) |
+                   DESCRIPTOR_MARKER_RAW_VIEW | DESCRIPTOR_MARKER_RECORD |
+                   DESCRIPTOR_MARKER_READ_ONLY;
+        u64 marker = DESCRIPTOR_MARKER_MAGIC | type * 4294967296ull;
+        memset(slot, 0, sizeof(slot));
+        memcpy(slot, &marker, sizeof(marker));
+        shadow_buffer_descriptor(0x123F00u | BIAS_VIEW_BIAS, 4, BIAS_VIEW_RECORDS, bits);
+        shadow_record(slot, bits, record);
+        memcpy(p + WRITE_MISS_RAW_SLOT * SHADER_SHADOW_RECORD_BYTES / 4, record, sizeof(record));
+        u64 header_type = (SHADOW_VIEW_UAV * 256u) | DESCRIPTOR_MARKER_RECORD |
+                          DESCRIPTOR_MARKER_READ_ONLY | DESCRIPTOR_MARKER_BUFFER_R32 |
+                          (u32)desktop_view_element(DXGI_FORMAT_R32_UINT) * 1048576u; // element type at DESCRIPTOR_MARKER_ELEMENT_SHIFT (20)
+        u64 header = DESCRIPTOR_MARKER_MAGIC | header_type * 4294967296ull;
+        memset(slot, 0, sizeof(slot));
+        memcpy(slot, &header, sizeof(header));
+        shadow_buffer_descriptor(ATOMIC_VIEW_REGION * 256, 4, 4, bits);
+        shadow_record(slot, bits, record);
+        memcpy(p + WRITE_MISS_FMT_SLOT * SHADER_SHADOW_RECORD_BYTES / 4, record, sizeof(record));
     }
     b.shadow->Unmap(0, nullptr);
     return true;
@@ -2308,6 +2347,281 @@ static bool check_directory_misses(GpuBench& b) {
     }
     D3D12_RANGE none = {0, 0};
     b.readback->Unmap(0, &none);
+    return ok;
+}
+
+static int run_dxil(GpuBench& b, const char* name, const u32* code, u32 size, const ShaderInfo& info,
+                    bool dispatched, bool precise, u32* out);
+
+// Write-miss noting on the GPU (see test_write_miss_gpu below): the bench's misses buffer,
+// zeroed and read back around IR-path dispatches through the read-only-registered views.
+static bool bench_finish(GpuBench& b) {
+    b.list->Close();
+    ID3D12CommandList* lists[] = {b.list};
+    b.queue->ExecuteCommandLists(1, lists);
+    b.queue->Signal(b.fence, ++b.fence_value);
+    HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    b.fence->SetEventOnCompletion(b.fence_value, done);
+    WaitForSingleObject(done, 10000);
+    CloseHandle(done);
+    return b.fence->GetCompletedValue() >= b.fence_value;
+}
+
+static bool zero_write_misses(GpuBench& b) {
+    u32* p = nullptr;
+    if (FAILED(b.readback->Map(0, nullptr, (void**)&p)))
+        return false;
+    memset(p, 0, SHADER_MISS_RECORD_BYTES);
+    D3D12_RANGE none = {0, 0};
+    b.readback->Unmap(0, &none);
+    b.allocator->Reset();
+    b.list->Reset(b.allocator, nullptr);
+    b.list->CopyBufferRegion(b.misses, 0, b.readback, 0, SHADER_MISS_RECORD_BYTES);
+    return bench_finish(b);
+}
+
+// The single nonzero write-miss entry in the record (the test's programs are its only writers
+// while it runs), or none. Returns false on a bench failure.
+static bool read_write_miss(GpuBench& b, u32 entry_out[4], u32* nonzero) {
+    b.allocator->Reset();
+    b.list->Reset(b.allocator, nullptr);
+    b.list->CopyBufferRegion(b.readback, 0, b.misses, SHADER_WRITE_MISS_OFFSET,
+                             SHADER_WRITE_MISS_ENTRIES * SHADER_WRITE_MISS_ENTRY_BYTES);
+    if (!bench_finish(b))
+        return false;
+    u32* p = nullptr;
+    D3D12_RANGE range = {0, SHADER_WRITE_MISS_ENTRIES * SHADER_WRITE_MISS_ENTRY_BYTES};
+    if (FAILED(b.readback->Map(0, &range, (void**)&p)))
+        return false;
+    *nonzero = 0;
+    memset(entry_out, 0, 4 * sizeof(u32));
+    for (u32 i = 0; i != SHADER_WRITE_MISS_ENTRIES; i++) {
+        if (!p[i * 4])
+            continue;
+        (*nonzero)++;
+        memcpy(entry_out, p + i * 4, 4 * sizeof(u32));
+    }
+    D3D12_RANGE none = {0, 0};
+    b.readback->Unmap(0, &none);
+    return true;
+}
+
+static bool write_miss_case(GpuBench& b, const char* name, const u32* code, u32 size,
+                            const ShaderInfo& info, u32 expect_slot, u32 expect_notes,
+                            u32 expect_site) {
+    static u32 out[OUTPUT_BYTES / 4];
+    if (!zero_write_misses(b) || run_dxil(b, name, code, size, info, false, false, out) != 1)
+        return false;
+    u32 entry[4] = {}, nonzero = 0;
+    if (!read_write_miss(b, entry, &nonzero))
+        return false;
+    bool ok = expect_notes == 0 ? nonzero == 0
+                                : nonzero == 1 && entry[0] != 0 && entry[1] == expect_slot + 1 &&
+                                      entry[2] == expect_notes && entry[3] == expect_site + 1;
+    if (!ok)
+        printf("FAIL shader lanes: %s: write-miss entry tag 0x%x slot %u notes %u site 0x%x "
+               "(entries %u), expected slot %u notes %u site 0x%x\n",
+               name, entry[0], entry[1] ? entry[1] - 1 : 0, entry[2], entry[3] ? entry[3] - 1 : 0,
+               nonzero, expect_slot, expect_notes, expect_site);
+    return ok;
+}
+
+// Real GPU behavior of the write-miss note (the IR tests only count ops): repeated stores note
+// once per wave, lane 0 runs nothing (the elected lane is the first ACTIVE one, never lane 0
+// itself), a half with no active lanes notes nothing, EXEC changes mid-block note again, typed
+// runs and atomics share the wave's one note, loops note per iteration. IR path only: the HLSL
+// twin notes per store site, so its counts differ by design (see translate_emit.cpp).
+static bool test_write_miss_gpu(GpuBench& b, ShaderInfo info) {
+    static const u32 k_raw3[] = {
+        0xbe830380,                   // 0x00 s_mov_b32 s3, 0
+        0xf4080301, 0xfa000000u | (WRITE_MISS_RAW_SLOT * 32u), // 0x04 s_load_dwordx4 s[12:15], s[2:3], slot
+        0xd7650001, 0x020100c1,       // 0x0c v_mbcnt_lo v1
+        0xd7660001, 0x020202c1,       // 0x14 v_mbcnt_hi
+        0x34040282,                   // 0x1c v_lshlrev v2, 2, v1
+        0x7e080201,                   // 0x20 v_mov_b32 v4, v1
+        0xbf8cc07f,                   // 0x24 s_waitcnt lgkmcnt(0)
+        0xe0701000, 0x80030402,       // 0x28 buffer_store_dword v4, v2, s[12:15], 0 offen
+        0xe0701004, 0x80030402,       // 0x30 ... offset:4
+        0xe0701008, 0x80030402,       // 0x38 ... offset:8
+        0xbf810000,                   // 0x40 s_endpgm
+    };
+    bool ok = true;
+    ok &= write_miss_case(b, "write miss raw x3", k_raw3, sizeof(k_raw3), info, WRITE_MISS_RAW_SLOT,
+                          1, 0x28);
+    ShaderInfo info128 = info;
+    info128.threads[0] = 128;
+    ok &= write_miss_case(b, "write miss raw x3 two waves", k_raw3, sizeof(k_raw3), info128,
+                          WRITE_MISS_RAW_SLOT, 2, 0x28);
+    static const u32 k_lane0_off[] = {
+        0xbe830380,                   // 0x00 s_mov_b32 s3, 0
+        0xf4080301, 0xfa000000u | (WRITE_MISS_RAW_SLOT * 32u),
+        0xd7650001, 0x020100c1,
+        0xd7660001, 0x020202c1,
+        0x34040282,
+        0x7e080201,
+        0xbf8cc07f,
+        0xbefe03ff, 0xfffffffe,       // 0x28 s_mov_b32 exec_lo, 0xfffffffe (lane 0 off)
+        0xe0701000, 0x80030402,       // 0x30 buffer_store_dword
+        0xbf810000,
+    };
+    // The imm32 EXEC write unpacks the wave64 program to 64 threads (2 warps), and each warp
+    // notes once: 2 notes for the one dispatched workgroup.
+    ok &= write_miss_case(b, "write miss lane0 off", k_lane0_off, sizeof(k_lane0_off), info,
+                          WRITE_MISS_RAW_SLOT, 2, 0x30);
+    static const u32 k_half_lo_off[] = {
+        0xbe830380,
+        0xf4080301, 0xfa000000u | (WRITE_MISS_RAW_SLOT * 32u),
+        0xd7650001, 0x020100c1,
+        0xd7660001, 0x020202c1,
+        0x34040282,
+        0x7e080201,
+        0xbf8cc07f,
+        0x7d8802a8,                   // 0x28 v_cmp_gt_u32 vcc, 40, v1 (runtime mask: lanes 41+ only)
+        0xbe8a246a,                   // 0x2c s_and_saveexec_b64 s[10:11], vcc
+        0xe0701000, 0x80030402,       // 0x30 buffer_store_dword
+        0xbf810000,
+    };
+    ok &= write_miss_case(b, "write miss half0 off", k_half_lo_off, sizeof(k_half_lo_off), info,
+                          WRITE_MISS_RAW_SLOT, 1, 0x30);
+    static const u32 k_half_lo_zero[] = {
+        0xbe830380,
+        0xf4080301, 0xfa000000u | (WRITE_MISS_RAW_SLOT * 32u),
+        0xd7650001, 0x020100c1,
+        0xd7660001, 0x020202c1,
+        0x34040282,
+        0x7e080201,
+        0xbf8cc07f,
+        0xbefe04c1,                   // 0x28 s_mov_b64 exec, -1 (a 64-bit EXEC operand: proves wave64)
+        0xbefe0380,                   // 0x2c s_mov_b32 exec_lo, 0 (constant: half1 still notes)
+        0xe0701000, 0x80030402,       // 0x30 buffer_store_dword
+        0xbf810000,
+    };
+    ok &= write_miss_case(b, "write miss half0 zero const", k_half_lo_zero, sizeof(k_half_lo_zero),
+                          info, WRITE_MISS_RAW_SLOT, 1, 0x30);
+    static const u32 k_half_hi_off[] = {
+        0xbe830380,
+        0xf4080301, 0xfa000000u | (WRITE_MISS_RAW_SLOT * 32u),
+        0xd7650001, 0x020100c1,
+        0xd7660001, 0x020202c1,
+        0x34040282,
+        0x7e080201,
+        0xbf8cc07f,
+        0xbeff0380,                   // 0x28 s_mov_b32 exec_hi, 0
+        0xe0701000, 0x80030402,       // 0x2c buffer_store_dword
+        0xbf810000,
+    };
+    ok &= write_miss_case(b, "write miss half1 off", k_half_hi_off, sizeof(k_half_hi_off), info,
+                          WRITE_MISS_RAW_SLOT, 1, 0x2c);
+    static const u32 k_exec_change[] = {
+        0xbe830380,
+        0xf4080301, 0xfa000000u | (WRITE_MISS_RAW_SLOT * 32u),
+        0xd7650001, 0x020100c1,
+        0xd7660001, 0x020202c1,
+        0x34040282,
+        0x7e080201,
+        0xbf8cc07f,
+        0xe0701000, 0x80030402,       // 0x28 buffer_store_dword
+        0xbefe0380,                   // 0x30 s_mov_b32 exec_lo, 0
+        0xe0701000, 0x80030402,       // 0x34 buffer_store_dword
+        0xbefe04c1,                   // 0x38 s_mov_b64 exec, -1
+        0xe0701000, 0x80030402,       // 0x3c buffer_store_dword
+        0xbf810000,
+    };
+    ok &= write_miss_case(b, "write miss exec change", k_exec_change, sizeof(k_exec_change), info,
+                          WRITE_MISS_RAW_SLOT, 3, 0x28);
+    static const u32 k_all_off[] = {
+        0xbe830380,
+        0xf4080301, 0xfa000000u | (WRITE_MISS_RAW_SLOT * 32u),
+        0xd7650001, 0x020100c1,
+        0xd7660001, 0x020202c1,
+        0x34040282,
+        0x7e080201,
+        0xbf8cc07f,
+        0xbefe0380,                   // 0x28 s_mov_b32 exec_lo, 0
+        0xbeff0380,                   // 0x2c s_mov_b32 exec_hi, 0
+        0xe0701000, 0x80030402,       // 0x30 buffer_store_dword
+        0xbf810000,
+    };
+    ok &= write_miss_case(b, "write miss all off", k_all_off, sizeof(k_all_off), info,
+                          WRITE_MISS_RAW_SLOT, 0, 0x30);
+    static const u32 k_typed2[] = {
+        0xbe830380,
+        0xf4080301, 0xfa000000u | (WRITE_MISS_FMT_SLOT * 32u),
+        0xd7650001, 0x020100c1,
+        0xd7660001, 0x020202c1,
+        0x34040282,
+        0x7e080201,
+        0xbf8cc07f,
+        0xe0102000, 0x80030402,       // 0x28 buffer_store_format_x v4, v2, s[12:15], 0 idxen
+        0xe0102000, 0x80030402,       // 0x30 ... (format stores take no mem offset)
+        0xbf810000,
+    };
+    ok &= write_miss_case(b, "write miss typed x2", k_typed2, sizeof(k_typed2), info,
+                          WRITE_MISS_FMT_SLOT, 1, 0x28);
+    static const u32 k_atomic2[] = {
+        0xbe830380,
+        0xf4080301, 0xfa000000u | (WRITE_MISS_FMT_SLOT * 32u),
+        0xd7650001, 0x020100c1,
+        0xd7660001, 0x020202c1,
+        0x34040282,
+        0x7e060287,                   // 0x1c v_mov_b32 v3, 7
+        0xbf8cc07f,
+        0xe0c86000, 0x80030300,       // 0x28 buffer_atomic_add v3, v0, s[12:15], 0 idxen glc
+        0xe0c86000, 0x80030300,       // 0x30 buffer_atomic_add ...
+        0xbf8c3f70,                   // 0x38 s_waitcnt vmcnt(0)
+        0xbf810000,
+    };
+    ok &= write_miss_case(b, "write miss atomic x2", k_atomic2, sizeof(k_atomic2), info,
+                          WRITE_MISS_FMT_SLOT, 1, 0x28);
+    static const u32 k_typed_atomic[] = {
+        0xbe830380,
+        0xf4080301, 0xfa000000u | (WRITE_MISS_FMT_SLOT * 32u),
+        0xd7650001, 0x020100c1,
+        0xd7660001, 0x020202c1,
+        0x34040282,
+        0x7e080201,
+        0xbf8cc07f,
+        0xe0102000, 0x80030402,       // 0x28 buffer_store_format_x
+        0x7e060287,                   // 0x30 v_mov_b32 v3, 7
+        0xe0c86000, 0x80030300,       // 0x34 buffer_atomic_add
+        0xbf8c3f70,
+        0xbf810000,
+    };
+    ok &= write_miss_case(b, "write miss typed+atomic", k_typed_atomic, sizeof(k_typed_atomic),
+                          info, WRITE_MISS_FMT_SLOT, 1, 0x28);
+    static const u32 k_two_slots[] = {
+        0xbe830380,
+        0xf4080301, 0xfa000000u | (WRITE_MISS_RAW_SLOT * 32u),
+        0xd7650001, 0x020100c1,
+        0xd7660001, 0x020202c1,
+        0x34040282,
+        0x7e080201,
+        0xbf8cc07f,
+        0xe0701000, 0x80030402,       // 0x28 buffer_store_dword via the raw slot
+        0xf4080301, 0xfa000000u | (WRITE_MISS_FMT_SLOT * 32u), // 0x30 reload s[12:15] via the typed slot
+        0xe0102000, 0x80030402,       // 0x38 buffer_store_format_x
+        0xbf810000,
+    };
+    ok &= write_miss_case(b, "write miss two slots", k_two_slots, sizeof(k_two_slots), info,
+                          WRITE_MISS_RAW_SLOT, 2, 0x28);
+    static const u32 k_loop3[] = {
+        0xbe830380,
+        0xf4080301, 0xfa000000u | (WRITE_MISS_RAW_SLOT * 32u),
+        0xd7650001, 0x020100c1,
+        0xd7660001, 0x020202c1,
+        0x34040282,
+        0x7e080201,
+        0xbf8cc07f,
+        0xbe940380,                   // 0x28 s_mov_b32 s20, 0
+        0xe0701000, 0x80030402,       // 0x2c buffer_store_dword (loop body)
+        0x80148114,                   // 0x34 s_add_u32 s20, s20, 1
+        0xbf0a8314,                   // 0x38 s_cmp_lt_u32 s20, 3
+        0xbf85fffb,                   // 0x3c s_cbranch_scc1 (to 0x2c)
+        0xbf810000,
+    };
+    // The loop body is emitted per half, so each half's copy notes once per iteration.
+    ok &= write_miss_case(b, "write miss loop x3", k_loop3, sizeof(k_loop3), info,
+                          WRITE_MISS_RAW_SLOT, 6, 0x2c);
     return ok;
 }
 
@@ -3953,6 +4267,7 @@ void test_shader_lanes() {
                      image_elements_at, nullptr))
         g_failures++;
     CHECK(test_heap_atomics_gpu(b, traced));
+    CHECK(test_write_miss_gpu(b, traced));
     if (!run_program(b, "program X", k_divergent_lds_program, sizeof(k_divergent_lds_program),
                      compute_info(128, 256), divergent_lds_at, nullptr))
         g_failures++;

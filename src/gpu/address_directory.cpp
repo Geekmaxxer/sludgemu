@@ -714,7 +714,7 @@ static void report_write_misses() {
         volatile u32* copy = g_dir.copies + s * (REPORT_SLOT_BYTES / 4) + SHADER_WRITE_MISS_OFFSET / 4;
         for (u32 e = 0; e < SHADER_WRITE_MISS_ENTRIES; e++) {
             volatile u32* entry = copy + e * (SHADER_WRITE_MISS_ENTRY_BYTES / 4);
-            u32 tag = entry[0], slot = entry[1], waves = entry[2], site = entry[3];
+            u32 tag = entry[0], slot = entry[1], notes = entry[2], site = entry[3];
             if (!tag)
                 continue;
             for (u32 i = 0; i < SHADER_WRITE_MISS_ENTRY_BYTES / 4; i++)
@@ -730,9 +730,9 @@ static void report_write_misses() {
             LOG_W(
                 "gpu",
                 "shader %016llx (code tag %08x, %u program(s) with this code): stores through a buffer view "
-                "registered for GPU reads only (%s, %u waves since the last look); what it writes there may "
+                "registered for GPU reads only (%s, %u notes since the last look); what it writes there may "
                 "be lost",
-                (unsigned long long)key, tag, programs, where, waves);
+                (unsigned long long)key, tag, programs, where, notes);
         }
     }
 }

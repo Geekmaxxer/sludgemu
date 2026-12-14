@@ -953,7 +953,7 @@ static void test_loop_caps(IrModule* ir, IrShaderDesc* desc, TranslatedShader* o
     // claim, the hits, the loop's code offset + 1, its stage and cap) and the wave goes to the end.
     CHECK(translate(ir, k_loop_data, sizeof(k_loop_data), false, desc, out, dump));
     CHECK(count(*dump, "icmp ult i32") == 3 && count(*dump, ", 0x10000\n") == 1);
-    CHECK(count(*dump, "waveIsFirstLane") == 1 && count(*dump, "atomicCompareExchange") == 3 &&
+    CHECK(count(*dump, "waveIsFirstLane") == 0 && count(*dump, "atomicCompareExchange") == 3 &&
           count(*dump, "atomicBinOp") == 1);
     CHECK(count(*dump, "i32 9)") == 1 && count(*dump, "i32 0x3010000)") == 1);
     CHECK(out->uses_miss_record && declares(*desc, DXIL_CLASS_UAV, SHADER_DIRECTORY_SPACE));
@@ -1297,6 +1297,144 @@ static void test_heap_buffer_atomics(IrModule* ir, IrShaderDesc& desc, Translate
     dxil_lowering_destroy(lowering);
 }
 
+static void test_write_miss_hoist_and_dedup(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
+                                            Text& dump) {
+    ShaderInfo w32 = memory_info(32);
+    ShaderInfo w64 = memory_info(64);
+    DxilLowering* lowering = dxil_lowering_create();
+    IDxcValidator* validator = nullptr;
+    if (DxcCreateInstanceProc create = dxc_entry(L"dxil.dll"))
+        create(CLSID_DxcValidator, IID_PPV_ARGS(&validator));
+    CHECK(lowering != nullptr);
+
+    auto check_dxil = [&](const char* what) {
+        DxilBytes bytes = {};
+        char err[256] = {};
+        if (lowering && !dxil_from_ir(lowering, ir, desc.desc, DXIL_HASH_BYPASS, &bytes, err, sizeof(err))) {
+            printf("FAIL %s: %s\n", what, err);
+            g_failures++;
+        } else if (validator && bytes.size) {
+            CHECK(dxil_validate(validator, what, bytes));
+        }
+        bytes.release();
+    };
+
+    // 1. Multiple untyped heap buffer stores in one block deduplicate repeated (descriptor, active) checks:
+    // two stores through s[16:19] + one through s[20:23] emit 2 write-miss checks (6 CAS + 2 ADD).
+    static const u32 k_multi_raw_stores[] = {
+        0xbe8c0302,             // s_mov_b32 s12, s2
+        0xbe8d0380,             // s_mov_b32 s13, 0
+        0xf4080406, 0xfa000000, // s_load_dwordx4 s[16:19], s[12:13], 0x0
+        0xf4080506, 0xfa000020, // s_load_dwordx4 s[20:23], s[12:13], 0x20
+        0x34040082,             // v_lshlrev_b32_e32 v2, 2, v0
+        0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+        0xe0701000, 0x80040402, // buffer_store_dword v4, v2, s[16:19], 0 offen
+        0xe0701004, 0x80040402, // buffer_store_dword v4, v2, s[16:19], 0 offen offset:4
+        0xe0701000, 0x80050402, // buffer_store_dword v4, v2, s[20:23], 0 offen
+        END,
+    };
+    CHECK(translate_with(ir, k_multi_raw_stores, sizeof(k_multi_raw_stores), w32, false, &desc, &out, &dump));
+    CHECK(count(dump, "atomicCompareExchange") == 6 && count(dump, "atomicBinOp") == 2 &&
+          count(dump, "waveIsFirstLane") == 0 && out.uses_miss_record);
+    check_dxil("write_miss_multi_raw");
+
+    // 2. Typed heap buffer store run inside emit_element_run's 3-way switch hoists write-miss noting out
+    // of all three arms and collapses consecutive stores to 1 check (3 CAS + 1 ADD instead of 18 + 6).
+    static const u32 k_typed_store_run[] = {
+        0xbe8c0302,             // s_mov_b32 s12, s2
+        0xbe8d0380,             // s_mov_b32 s13, 0
+        0xf4080406, 0xfa000000, // s_load_dwordx4 s[16:19], s[12:13], 0x0
+        0x7e040200,             // v_mov_b32_e32 v2, v0
+        0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+        0xe01c2000, 0x80040402, // buffer_store_format_xyzw v[4:7], v2, s[16:19], 0 idxen
+        0xe01c2000, 0x80040402, // buffer_store_format_xyzw v[4:7], v2, s[16:19], 0 idxen
+        END,
+    };
+    CHECK(translate_with(ir, k_typed_store_run, sizeof(k_typed_store_run), w32, false, &desc, &out, &dump));
+    CHECK(count(dump, "switch i32") == 1 && count(dump, "atomicCompareExchange") == 3 &&
+          count(dump, "atomicBinOp") == 1 && count(dump, "waveIsFirstLane") == 0 && out.uses_miss_record);
+    check_dxil("write_miss_typed_run");
+
+    // 3. Wave64 2-half (two lanes per thread) with a typed store through s[16:19] and raw store through
+    // s[20:23]: whole-wave hoist + full-EXEC dedup emit 2 checks (6 CAS + 2 ADD instead of 24 + 8).
+    static const u32 k_wave64_mixed_stores[] = {
+        0xbe8c0302,             // s_mov_b32 s12, s2
+        0xbe8d0380,             // s_mov_b32 s13, 0
+        0xf4080406, 0xfa000000, // s_load_dwordx4 s[16:19], s[12:13], 0x0
+        0xf4080506, 0xfa000020, // s_load_dwordx4 s[20:23], s[12:13], 0x20
+        0x7e040200,             // v_mov_b32_e32 v2, v0
+        0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+        0xe01c2000, 0x80040402, // buffer_store_format_xyzw v[4:7], v2, s[16:19], 0 idxen
+        0xe0701000, 0x80050402, // buffer_store_dword v4, v2, s[20:23], 0 offen
+        END,
+    };
+    CHECK(translate_with(ir, k_wave64_mixed_stores, sizeof(k_wave64_mixed_stores), w64, false, &desc, &out,
+                         &dump));
+    CHECK(count(dump, "atomicCompareExchange") == 6 && count(dump, "atomicBinOp") == 2 &&
+          count(dump, "waveIsFirstLane") == 0 && out.uses_miss_record);
+    check_dxil("write_miss_wave64_mixed");
+
+    // 4. Dead EXEC (all lanes off) skips write-miss recording completely (no miss-record resource used).
+    static const u32 k_dead_exec_store[] = {
+        0xbe8c0302,             // s_mov_b32 s12, s2
+        0xbe8d0380,             // s_mov_b32 s13, 0
+        0xf4080406, 0xfa000000, // s_load_dwordx4 s[16:19], s[12:13], 0x0
+        0x34040082,             // v_lshlrev_b32_e32 v2, 2, v0
+        0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+        0xbefe0380,             // s_mov_b32 exec_lo, 0
+        0xe0701000, 0x80040402, // buffer_store_dword v4, v2, s[16:19], 0 offen
+        END,
+    };
+    CHECK(translate_with(ir, k_dead_exec_store, sizeof(k_dead_exec_store), w32, false, &desc, &out, &dump));
+    CHECK(count(dump, "atomicCompareExchange") == 0 && count(dump, "atomicBinOp") == 0 &&
+          !out.uses_miss_record);
+
+    // 5. EXEC changes between stores of one descriptor in one block defeat the dedup (the active
+    // SSA changes, and ti_emit_one flushes the cache on EXEC writes): three stores, three checks.
+    static const u32 k_exec_change_stores[] = {
+        0xbe8c0302,             // s_mov_b32 s12, s2
+        0xbe8d0380,             // s_mov_b32 s13, 0
+        0xf4080406, 0xfa000000, // s_load_dwordx4 s[16:19], s[12:13], 0x0
+        0x34040082,             // v_lshlrev_b32_e32 v2, 2, v0
+        0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+        0xe0701000, 0x80040402, // buffer_store_dword v4, v2, s[16:19], 0 offen
+        0xbefe0380,             // s_mov_b32 exec_lo, 0
+        0xe0701000, 0x80040402, // buffer_store_dword v4, v2, s[16:19], 0 offen
+        0xbefe04c1,             // s_mov_b64 exec, -1
+        0xe0701000, 0x80040402, // buffer_store_dword v4, v2, s[16:19], 0 offen
+        END,
+    };
+    CHECK(translate_with(ir, k_exec_change_stores, sizeof(k_exec_change_stores), w64, false, &desc, &out,
+                         &dump));
+    CHECK(count(dump, "atomicCompareExchange") == 9 && count(dump, "atomicBinOp") == 3 &&
+          count(dump, "waveIsFirstLane") == 0 && out.uses_miss_record);
+    check_dxil("write_miss_exec_change");
+
+    // 6. Constant EXEC_LO=0 in wave64: the low half writes nothing, the high half still notes
+    // (a const EXEC_LO must not prune the whole wave's note).
+    static const u32 k_exec_lo_zero[] = {
+        0xbe8c0302,             // s_mov_b32 s12, s2
+        0xbe8d0380,             // s_mov_b32 s13, 0
+        0xf4080406, 0xfa000000, // s_load_dwordx4 s[16:19], s[12:13], 0x0
+        0xd7650001, 0x020100c1, // v_mbcnt_lo_u32_b32 v1, -1, 0 (reads exec_lo: a wave64 program)
+        0xd7660001, 0x020202c1, // v_mbcnt_hi_u32_b32 v1, -1, v1 (reads exec_hi)
+        0x34040282,             // v_lshlrev_b32_e32 v2, 2, v1
+        0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+        0xbefe04c1,             // s_mov_b64 exec, -1 (a 64-bit EXEC operand: proves wave64)
+        0xbefe0380,             // s_mov_b32 exec_lo, 0
+        0xe0701000, 0x80040402, // buffer_store_dword v4, v2, s[16:19], 0 offen
+        END,
+    };
+    CHECK(translate_with(ir, k_exec_lo_zero, sizeof(k_exec_lo_zero), w64, false, &desc, &out, &dump));
+    CHECK(count(dump, "atomicCompareExchange") == 3 && count(dump, "atomicBinOp") == 1 &&
+          out.uses_miss_record);
+    check_dxil("write_miss_exec_lo_zero");
+
+    if (validator)
+        validator->Release();
+    dxil_lowering_destroy(lowering);
+}
+
 // A pixel shader exporting an integer's bits as one 32-bit value (EXPORT_32_R): to a float target the output
 // is a float holding those bits, to an unsigned integer target (the pipeline's target formats, see
 // ShaderInfo::ps_integer_targets) a U32 output storing them unchanged.
@@ -1448,6 +1586,7 @@ void test_shader_translate_ir() {
     CHECK(count(dump, "rawBufferStore") == 2 && count(dump, "@lds") == 0);
     test_memory(ir, desc, out, dump);
     test_heap_buffer_atomics(ir, desc, out, dump);
+    test_write_miss_hoist_and_dedup(ir, desc, out, dump);
     test_cross_lane(ir, &desc, &out, &dump);
     test_endless_paths(ir, &desc, &out, &dump);
     test_loop_caps(ir, &desc, &out, &dump);

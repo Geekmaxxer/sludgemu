@@ -57,9 +57,10 @@ struct TiConversion {
 };
 
 #define TI_MAX_HOISTED    16 // masks one vector instruction reads as data
-#define TI_MAX_WAVE_CACHE 16
-#define TI_MAX_KIND_CACHE 16 // descriptors whose view kind one program block tests
-#define TI_MAX_CAPTURE    8  // destination registers of one buffer load
+#define TI_MAX_WAVE_CACHE       16
+#define TI_MAX_KIND_CACHE       16 // descriptors whose view kind one program block tests
+#define TI_MAX_WRITE_MISS_CACHE 16 // (descriptor, active) pairs already checked in one program block
+#define TI_MAX_CAPTURE          8  // destination registers of one buffer load
 
 // DXIL's atomicBinOp operations on resources (DXIL.rst, AtomicBinOpCode; not LLVM's atomicrmw numbering).
 enum DxilResourceAtomic : u32 {
@@ -247,6 +248,13 @@ struct IrTranslator {
     u32 kind_cache_count;
     IrVal kind_cache_descriptor[TI_MAX_KIND_CACHE];
     IrVal kind_cache_cond[TI_MAX_KIND_CACHE];
+    // Per-block deduplication of read-only heap buffer store/atomic checks (note_read_only_store) and
+    // hoisting out of emit_element_run's 3-way typed-buffer switch.
+    bool element_write_miss_noted;
+    u32 write_miss_cache_block;
+    u32 write_miss_cache_count;
+    IrVal write_miss_cache_descriptor[TI_MAX_WRITE_MISS_CACHE];
+    IrVal write_miss_cache_exec[TI_MAX_WRITE_MISS_CACHE];
     // Constant data in the code read at run-time offsets: a local array per pool (t.pc_pools), ~0u where
     // every read is at a known offset.
     IrArray pc_array[SHADER_MAX_PC_POOLS];
@@ -451,6 +459,9 @@ IrVal ti_exec_cond(IrTranslator& x);
 
 IrVal ti_mask_bits(IrTranslator& x, IrVal mask, u32 part = 0); // a broadcast mask as 32 bits (.x or .y)
 IrVal ti_wave_any(IrTranslator& x, IrVal cond);                // WaveAnyTrue of an i1
+IrVal ti_ballot_for(IrTranslator& x, IrVal cond);              // active-lane ballot bits of an i1, part-selected
+IrVal ti_first_in_ballot(IrTranslator& x, IrVal bits);         // this lane holds the ballot's first set bit
+IrVal ti_first_active_lane(IrTranslator& x, IrVal cond);       // first active lane of a per-lane predicate (one per wave)
 // WaveReadLaneAt(value, lane) (i32): reused for the same value and lane in a block, and a constant read
 // from any lane is itself. Lane reads run in every lane of the desktop wave: a lane may only be read while
 // it takes part (keep them out of guards).
