@@ -247,12 +247,10 @@ static bool run_uploads_on_tile_queue(bool try_only = false, bool* ran = nullptr
     g_uploads.staging.upload = true;
     g_uploads.scratch.soft_cap = MiB(256);
     g_uploads.staging.soft_cap = MiB(256);
-    u32 entry = 0;
-    ID3D12GraphicsCommandList8* list = gpu_list_pool_begin(&g_uploads.lists, gpu_queue_completed(slot), &entry);
     u64 number = 0;
     bool all_drained = false;
-    bool recorded = list && texture_sync_submit(queue, slot, &number, list, &sources, &g_uploads.scratch,
-                                                &g_uploads.staging, &all_drained);
+    texture_sync_submit(queue, slot, &number, &g_uploads.lists, &sources, &g_uploads.scratch,
+                        &g_uploads.staging, &all_drained);
     if (all_drained && batch_req > g_uploads.done_gen)
         g_uploads.done_gen = batch_req;
     if (all_drained_out)
@@ -260,8 +258,6 @@ static bool run_uploads_on_tile_queue(bool try_only = false, bool* ran = nullptr
     if (tu0)
         prof_record(PROF_UPLOADS_SYNC_SUBMIT, prof_qpc_to_us(prof_now_qpc() - ul1), sources.count, "d3d12",
                     "UploadsSyncSubmit");
-    if (recorded)
-        gpu_list_pool_submitted(&g_uploads.lists, entry, number);
     if (number) {
         gpu_ring_submitted(&g_uploads.scratch, number);
         gpu_ring_submitted(&g_uploads.staging, number);
@@ -269,6 +265,7 @@ static bool run_uploads_on_tile_queue(bool try_only = false, bool* ran = nullptr
     gpu_ring_trim(&g_uploads.scratch);
     gpu_ring_trim(&g_uploads.staging);
     ReleaseSRWLockExclusive(&g_uploads.lock);
+    console_memory_check(); // textures made meanwhile, tiles mapped now
     if (ran)
         *ran = true;
     if (sources.count) {

@@ -1746,12 +1746,18 @@ void console_memory_check() {
     mem_audit_report_if_due(false);
     u64 tiles = 0, tile_heaps = 0;
     gpu_tile_usage(&tiles, &tile_heaps);
-    AcquireSRWLockExclusive(&g_textures.lock);
-    u64 total = g_textures.bytes + tiles;
-    bool report = total >= g_textures.next_report;
-    if (report)
-        g_textures.next_report = ALIGN_DOWN(total, TEXTURE_REPORT_STEP) + TEXTURE_REPORT_STEP;
-    ReleaseSRWLockExclusive(&g_textures.lock);
+    AcquireSRWLockShared(&g_textures.lock);
+    bool high = g_textures.bytes + tiles >= g_textures.next_report;
+    ReleaseSRWLockShared(&g_textures.lock);
+    bool report = false;
+    if (high) {
+        AcquireSRWLockExclusive(&g_textures.lock);
+        u64 total = g_textures.bytes + tiles;
+        report = total >= g_textures.next_report;
+        if (report)
+            g_textures.next_report = ALIGN_DOWN(total, TEXTURE_REPORT_STEP) + TEXTURE_REPORT_STEP;
+        ReleaseSRWLockExclusive(&g_textures.lock);
+    }
     if (g_texture_out_of_memory) {
         g_texture_out_of_memory = false;
         console_memory_report("out of memory");
