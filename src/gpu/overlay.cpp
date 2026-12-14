@@ -10,6 +10,7 @@
 #include "common/str.h"
 #include "gpu/gpu.h"
 #include "gpu/overlay_telemetry.h"
+#include "generated/overlay_icon.h" // build-time RGBA pixels of sludgemu32.png (src/CMakeLists.txt)
 #include "gpu/presenter.h"
 #include "implot.h"
 #include "imgui.h"
@@ -75,6 +76,11 @@
 // therefore created once by that upload and never updated or destroyed while the process
 // lives: no cross-queue lifetime question arises for it. Overlay resources are process-lifetime on
 // purpose: there is no shutdown free racing the GPU (the destroy path simply exits).
+// The HUD icon (sludgemu32.png, decoded to RGBA at build time) lives in that same atlas as a
+// custom rectangle: no second texture, upload or decoder. Its pixels are (re)written after
+// NewFrame whenever the rectangle's packed position or texture changes (see
+// overlay_icon_write_pixels), always before the frame that uploads the texture, and drawn
+// with ImGui::Image at an explicit size, so DPI/UI-scale changes never rebake anything.
 
 #define OVERLAY_SRV_SLOTS 16
 #define OVERLAY_EVENT_RING 256
@@ -110,9 +116,11 @@ struct OverlayState {
     u32 srv_stride;
     u32 srv_used_mask;
 
-    ImFont* font_regular;
-    ImFont* font_medium;
-    ImFont* font_semibold;
+    ImFont* font_regular; // also ImGui's default font: most HUD text
+    ImFont* font_semibold; // FPS value
+    ImFontAtlasRectId icon_rect_id; // custom atlas rect holding the icon; -1 until registered
+    ImTextureData* icon_tex;        // present thread only: texture the icon pixels were written to
+    int icon_x, icon_y;             // ... and the rect position they were written at
 
     OverlaySettings settings;
     OverlayFrames frames;
@@ -268,6 +276,7 @@ static bool overlay_init(ID3D12CommandQueue* queue, DXGI_FORMAT rtv_format) {
     io.IniFilename = nullptr; // no imgui.ini in the title's current directory
     io.LogFilename = nullptr;
     io.ConfigInputTrickleEventQueue = false; // bounded ring: drain fully each frame so drags register this frame
+    io.Fonts->TexPixelsUseColors = true; // the atlas also holds the colored icon (see file header)
     // No keyboard/gamepad navigation: the title keeps the keyboard; the panel is mouse-only.
     g->dpi = GetDpiForWindow(hwnd);
     {
@@ -275,9 +284,13 @@ static bool overlay_init(ID3D12CommandQueue* queue, DXGI_FORMAT rtv_format) {
         GetModuleFileNameW(nullptr, self, MAX_PATH);
         path_dir_w(dir, MAX_PATH, self);
         g->font_regular = load_font(dir, L"Inter-Regular.ttf", OVERLAY_FONT_PIXELS);
-        g->font_medium = load_font(dir, L"Inter-Medium.ttf", OVERLAY_FONT_PIXELS);
         g->font_semibold = load_font(dir, L"Inter-SemiBold.ttf", OVERLAY_FONT_PIXELS);
     }
+    // Reserve the icon's rectangle in the atlas now (packing is immediate in 1.92); its pixels
+    // are written in overlay_draw after the first frame's glyph bake, when positions are final.
+    g->icon_rect_id = io.Fonts->AddCustomRect(OVERLAY_ICON_WIDTH, OVERLAY_ICON_HEIGHT);
+    if (g->icon_rect_id == ImFontAtlasRectId_Invalid)
+        LOG_W("overlay", "icon rect unavailable; no icon is drawn");
     apply_style();
     {
         ImPlotStyle& ps = ImPlot::GetStyle();
@@ -390,6 +403,33 @@ static void drain_events() {
     }
 }
 
+// Writes the icon pixels into the font atlas texture when the custom rect moved or the texture
+// was rebuilt. Present thread only, called after NewFrame (atlas built for this frame) and
+// before RenderDrawData uploads, so a rewritten rect is always part of that upload; in steady
+// state the rect never moves (fixed glyph set, see the file header) and this is one rect query.
+static void overlay_icon_write_pixels() {
+    OverlayState* g = &g_overlay;
+    if (g->icon_rect_id == ImFontAtlasRectId_Invalid)
+        return;
+    ImFontAtlas* atlas = ImGui::GetIO().Fonts;
+    ImTextureData* tex = atlas->TexData;
+    if (!tex || !tex->Pixels || tex->Format != ImTextureFormat_RGBA32)
+        return;
+    ImFontAtlasRect r;
+    if (!atlas->GetCustomRect(g->icon_rect_id, &r))
+        return;
+    if ((int)r.w != OVERLAY_ICON_WIDTH || (int)r.h != OVERLAY_ICON_HEIGHT)
+        return;
+    if (g->icon_tex == tex && g->icon_x == (int)r.x && g->icon_y == (int)r.y)
+        return;
+    for (int y = 0; y < OVERLAY_ICON_HEIGHT; y++)
+        memcpy(tex->GetPixelsAt((int)r.x, (int)r.y + y),
+               k_overlay_icon_rgba + (size_t)y * OVERLAY_ICON_WIDTH * 4, OVERLAY_ICON_WIDTH * 4);
+    g->icon_tex = tex;
+    g->icon_x = (int)r.x;
+    g->icon_y = (int)r.y;
+}
+
 static void build_ui() {
     OverlayState* g = &g_overlay;
     const OverlaySettings& set = g->settings;
@@ -415,19 +455,37 @@ static void build_ui() {
         ImGui::SetNextWindowSizeConstraints(ImVec2(w, 0.0f), ImVec2(w, max_h));
     }
     if (ImGui::Begin("##overlay", nullptr, flags)) {
+        // One compact row: the icon (when the atlas has its rect), then FPS and frame time on
+        // a common baseline, vertically centered on the icon. SameLine resets the cursor Y to
+        // the line top, so each text item re-applies its centering offset from the line top.
+        ImFontAtlasRect icon_r;
+        bool have_icon = g->icon_rect_id != ImFontAtlasRectId_Invalid &&
+                         ImGui::GetIO().Fonts->GetCustomRect(g->icon_rect_id, &icon_r);
+        f32 line_y = ImGui::GetCursorPosY();
+        f32 icon_h = 0.0f;
+        if (have_icon) {
+            f32 dpi_scale = g->dpi ? (f32)g->dpi / 96.0f : 1.0f;
+            f32 icon_px = 26.0f * dpi_scale * set.scale;
+            icon_h = icon_px * (f32)OVERLAY_ICON_HEIGHT / (f32)OVERLAY_ICON_WIDTH;
+            ImGui::Image(ImGui::GetIO().Fonts->TexRef, ImVec2(icon_px, icon_h), icon_r.uv0, icon_r.uv1);
+            ImGui::SameLine();
+        }
         if (g->font_semibold)
             ImGui::PushFont(g->font_semibold);
-        ImGui::TextColored(mint, "SLUDGEMU");
+        if (icon_h > 0.0f) {
+            f32 dy = (icon_h - ImGui::GetTextLineHeight()) * 0.5f;
+            if (dy > 0.0f)
+                ImGui::SetCursorPosY(line_y + dy);
+        }
+        ImGui::TextColored(mint, "%.1f FPS", (double)fps);
         if (g->font_semibold)
             ImGui::PopFont();
         ImGui::SameLine();
-        ImGui::TextDisabled("%s", g->panel ? "panel" : "HUD");
-        if (g->font_medium)
-            ImGui::PushFont(g->font_medium);
-        ImGui::TextColored(mint, "%.1f FPS", (double)fps);
-        if (g->font_medium)
-            ImGui::PopFont();
-        ImGui::SameLine();
+        if (icon_h > 0.0f) {
+            f32 dy = (icon_h - ImGui::GetTextLineHeight()) * 0.5f;
+            if (dy > 0.0f)
+                ImGui::SetCursorPosY(line_y + dy);
+        }
         ImGui::TextDisabled("%.2f ms", (double)avg_ms);
 
         if (set.graph) {
@@ -644,7 +702,7 @@ bool overlay_draw(ID3D12GraphicsCommandList* list, ID3D12CommandQueue* queue, DX
             glyphs[n++] = (char)(0x80 | (c & 0x3f));
         }
         glyphs[n] = 0;
-        ImFont* fonts[3] = {g->font_regular, g->font_medium, g->font_semibold};
+        ImFont* fonts[2] = {g->font_regular, g->font_semibold};
         // On-screen (overlapping the HUD corner) with fully transparent text for this one
         // frame: layout and glyph baking definitely run for a visible window, unlike an
         // offscreen one whose contents may be culled before any glyph is touched.
@@ -653,7 +711,7 @@ bool overlay_draw(ID3D12GraphicsCommandList* list, ID3D12CommandQueue* queue, DX
         if (ImGui::Begin("##prewarm", nullptr,
                          ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoDecoration |
                              ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoSavedSettings)) {
-            for (int i = 0; i < 3; i++) {
+            for (int i = 0; i < 2; i++) {
                 if (!fonts[i])
                     continue;
                 ImGui::PushFont(fonts[i]);
@@ -664,6 +722,7 @@ bool overlay_draw(ID3D12GraphicsCommandList* list, ID3D12CommandQueue* queue, DX
         ImGui::End();
         ImGui::PopStyleColor();
     }
+    overlay_icon_write_pixels();
     build_ui();
     ImGui::Render();
     // The presenter bound its own SRV heap for the title planes; the backend draws text from ours.

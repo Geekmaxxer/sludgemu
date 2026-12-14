@@ -18,7 +18,7 @@ panel instead of the game; keyboard input still goes to the game.
 
 ## What's on it
 
-- FPS and average frame time, from the game's presents
+- The sludgemu icon, FPS and average frame time, from the game's presents
 - A frametime graph
 - RAM (this process) and VRAM usage/budget
 - Streaming rate (DirectStorage requests and data per second)
@@ -33,7 +33,7 @@ fullscreen and hiding the overlay. Settings apply immediately and are not saved 
 
 Next to `sludgemu.exe` (the build puts them there; keep them when redistributing):
 
-- `assets/fonts/Inter-Regular.ttf`, `Inter-Medium.ttf`, `Inter-SemiBold.ttf`
+- `assets/fonts/Inter-Regular.ttf`, `Inter-SemiBold.ttf` (Medium is no longer loaded)
 - `assets/fonts/LICENSE.txt` (Inter, SIL Open Font License 1.1)
 - `assets/licenses/imgui-LICENSE.txt` (Dear ImGui, MIT)
 - `assets/licenses/implot-LICENSE.txt` (ImPlot, MIT)

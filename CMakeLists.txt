@@ -205,7 +205,8 @@ target_link_libraries(implot PUBLIC imgui)
 target_include_directories(implot PUBLIC ${implot_SOURCE_DIR})
 target_compile_options(implot PRIVATE /w ${SLUDGE_ARCH} /Zc:threadSafeInit-)
 
-# Inter fonts for the overlay: the static TrueType instances from the official v4.1 release zip
+# Inter fonts for the overlay (Regular = default/text, SemiBold = FPS value; Medium is not
+# loaded): the static TrueType instances from the official v4.1 release zip
 # (extras/ttf; ImGui rasterises with stb_truetype, which cannot read the CFF .otf halves).
 # src/CMakeLists.txt copies them next to sludgemu.exe under assets/fonts/ with the OFL license text.
 FetchContent_Declare(inter
@@ -216,7 +217,6 @@ FetchContent_Declare(inter
 FetchContent_MakeAvailable(inter)
 set(SLUDGE_INTER_FONTS
     ${inter_SOURCE_DIR}/extras/ttf/Inter-Regular.ttf
-    ${inter_SOURCE_DIR}/extras/ttf/Inter-Medium.ttf
     ${inter_SOURCE_DIR}/extras/ttf/Inter-SemiBold.ttf)
 set(SLUDGE_INTER_LICENSE ${inter_SOURCE_DIR}/LICENSE.txt)
 
