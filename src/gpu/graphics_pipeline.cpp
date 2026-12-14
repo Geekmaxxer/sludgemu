@@ -2,6 +2,7 @@
 
 #include <string.h>
 
+#include <stdlib.h>
 #include "common/log.h"
 
 static ID3D12Device* g_device = nullptr;
@@ -95,6 +96,197 @@ void pipeline_fixed_normalize(const PipelineFixedState& in, PipelineFixedState* 
         out->element_per_instance[i] = in.element_per_instance[i];
         out->element_step_rate[i] = in.element_step_rate[i];
     }
+}
+
+static u64 fixed_hash_u64(u64 h, u64 v) {
+    for (u32 i = 0; i < 8; i++) {
+        h ^= (v >> (8 * i)) & 0xFF;
+        h *= 0x100000001b3ull;
+    }
+    return h;
+}
+
+// Field by field: the descriptions have padding, which titles leave as it was on their side.
+u64 pipeline_fixed_hash(const PipelineFixedState& f, u64 h) {
+    const D3D12_BLEND_DESC& b = f.blend;
+    h = fixed_hash_u64(h, b.AlphaToCoverageEnable);
+    h = fixed_hash_u64(h, b.IndependentBlendEnable);
+    for (u32 i = 0; i < 8; i++) {
+        const D3D12_RENDER_TARGET_BLEND_DESC& t = b.RenderTarget[i];
+        h = fixed_hash_u64(h, t.BlendEnable | (u64)t.LogicOpEnable << 1 | (u64)t.RenderTargetWriteMask << 2);
+        h = fixed_hash_u64(h, t.SrcBlend | (u64)t.DestBlend << 8 | (u64)t.BlendOp << 16 |
+                            (u64)t.SrcBlendAlpha << 24 | (u64)t.DestBlendAlpha << 32 |
+                            (u64)t.BlendOpAlpha << 40 | (u64)t.LogicOp << 48);
+    }
+    const D3D12_RASTERIZER_DESC& r = f.rasterizer;
+    h = fixed_hash_u64(h, r.FillMode | (u64)r.CullMode << 8 | (u64)r.FrontCounterClockwise << 16 |
+                        (u64)r.DepthClipEnable << 17 | (u64)r.MultisampleEnable << 18 |
+                        (u64)r.AntialiasedLineEnable << 19 | (u64)r.ConservativeRaster << 20 |
+                        (u64)r.ForcedSampleCount << 32);
+    u32 bits;
+    h = fixed_hash_u64(h, (u32)r.DepthBias);
+    memcpy(&bits, &r.DepthBiasClamp, 4);
+    h = fixed_hash_u64(h, bits);
+    memcpy(&bits, &r.SlopeScaledDepthBias, 4);
+    h = fixed_hash_u64(h, bits);
+    const D3D12_DEPTH_STENCIL_DESC& d = f.depth_stencil;
+    h = fixed_hash_u64(h, d.DepthEnable | (u64)d.DepthWriteMask << 1 | (u64)d.DepthFunc << 8 |
+                        (u64)d.StencilEnable << 16 | (u64)d.StencilReadMask << 24 |
+                        (u64)d.StencilWriteMask << 32);
+    const D3D12_DEPTH_STENCILOP_DESC* faces[2] = {&d.FrontFace, &d.BackFace};
+    for (const D3D12_DEPTH_STENCILOP_DESC* s : faces)
+        h = fixed_hash_u64(h, s->StencilFailOp | (u64)s->StencilDepthFailOp << 8 | (u64)s->StencilPassOp << 16 |
+                            (u64)s->StencilFunc << 24);
+    h = fixed_hash_u64(h, f.sample_mask);
+    h = fixed_hash_u64(h, f.topology_type | (u64)f.strip_cut << 8 | (u64)f.element_count << 16);
+    for (u32 i = 0; i < f.element_count && i < SHADER_MAX_VERTEX_ELEMENTS; i++) {
+        const VertexElement& e = f.elements[i];
+        h = fixed_hash_u64(h, e.slot | (u64)f.element_per_instance[i] << 8 | (u64)e.format << 16);
+        h = fixed_hash_u64(h, e.offset | (u64)f.element_step_rate[i] << 32);
+    }
+    return h;
+}
+
+// --- fixed-state interning and variant storage ----------------------------------------------------
+//
+// Interned normalized fixed states: fixed bucket heads with chained, individually allocated
+// nodes, every reference change under the one lock. No growth allocation and no tombstones:
+// releasing the last reference unlinks its node from its bucket chain directly. A node's address
+// never moves, so an interned pointer stays valid while any reference is held. The bucket hash
+// is pipeline_fixed_hash (equality is bytewise on the normalized state), the same field-by-field
+// hash pipeline identities are keyed by.
+#define FIXED_BUCKETS 2048u
+
+struct FixedNode {
+    PipelineFixedState state; // first: interned pointers point here
+    u64 hash;
+    long refs;
+    FixedNode* next;
+};
+
+static SRWLOCK g_fixed_lock = SRWLOCK_INIT;
+static FixedNode* g_fixed_buckets[FIXED_BUCKETS];
+
+const PipelineFixedState* pipeline_fixed_intern(const PipelineFixedState& raw) {
+    PipelineFixedState norm;
+    pipeline_fixed_normalize(raw, &norm);
+    u64 h = pipeline_fixed_hash(norm, 0xcbf29ce484222325ull);
+    u32 bucket = (u32)(h % FIXED_BUCKETS);
+    AcquireSRWLockExclusive(&g_fixed_lock);
+    for (FixedNode* n = g_fixed_buckets[bucket]; n; n = n->next) {
+        if (n->hash == h) {
+            if (memcmp(&n->state, &norm, sizeof(norm)) == 0) {
+                n->refs += 1;
+                const PipelineFixedState* found = &n->state;
+                ReleaseSRWLockExclusive(&g_fixed_lock);
+                return found;
+            }
+        }
+    }
+    FixedNode* node = (FixedNode*)malloc(sizeof(FixedNode));
+    if (!node) {
+        ReleaseSRWLockExclusive(&g_fixed_lock);
+        return nullptr;
+    }
+    memcpy(&node->state, &norm, sizeof(norm)); // whole normalized state, padding included
+    node->hash = h;
+    node->refs = 1;
+    node->next = g_fixed_buckets[bucket];
+    g_fixed_buckets[bucket] = node;
+    ReleaseSRWLockExclusive(&g_fixed_lock);
+    return &node->state;
+}
+
+void pipeline_fixed_release(const PipelineFixedState* state) {
+    if (!state)
+        return;
+    FixedNode* node = (FixedNode*)state;
+    AcquireSRWLockExclusive(&g_fixed_lock);
+    if (--node->refs > 0) {
+        ReleaseSRWLockExclusive(&g_fixed_lock);
+        return;
+    }
+    u32 bucket = (u32)node->hash % FIXED_BUCKETS;
+    FixedNode** link = &g_fixed_buckets[bucket];
+    while (*link != node)
+        link = &(*link)->next;
+    *link = node->next;
+    ReleaseSRWLockExclusive(&g_fixed_lock);
+    free(node);
+}
+
+// --- desktop pipeline variants (see PipelineVariantStore in the header) ----------------------------
+
+void pipeline_variant_store_init(PipelineVariantStore* store, u32 max_slots) {
+    InitializeSRWLock(&store->lock);
+    store->count = 0;
+    store->slots = nullptr;
+    store->own_slots = false;
+    store->max_slots = max_slots;
+}
+
+PipelineVariant* pipeline_variant_find(PipelineVariantStore* store, const PipelineOutputs& key) {
+    long count = store->count; // volatile load, as the count is only ever incremented (published) under the lock
+    if (!count)
+        return nullptr;
+    // The slots were published (InterlockedExchangePointer) before the count that fills them was
+    // incremented, so a nonzero count always comes with allocated slots.
+    PipelineVariant* slots = store->slots;
+    for (long i = 0; i != count; i++)
+        if (memcmp(&slots[i].outputs, &key, sizeof(key)) == 0)
+            return &slots[i];
+    return nullptr;
+}
+
+PipelineVariant* pipeline_variant_add(PipelineVariantStore* store, const PipelineOutputs& key, u32 builder,
+                                      bool* added, bool* oom) {
+    *added = false;
+    if (oom)
+        *oom = false;
+    AcquireSRWLockExclusive(&store->lock);
+    PipelineVariant* v = pipeline_variant_find(store, key);
+    if (!v) {
+        if (store->count != (long)store->max_slots) {
+            PipelineVariant* slots = store->slots;
+            if (!slots) {
+                slots = (PipelineVariant*)calloc((usize)store->max_slots, sizeof(PipelineVariant));
+                if (!slots) {
+                    if (oom)
+                        *oom = true;
+                } else {
+                    store->own_slots = true;
+                    InterlockedExchangePointer((void* volatile*)&store->slots, slots);
+                }
+            }
+            if (slots) {
+                v = &slots[store->count];
+                v->outputs = key;
+                v->state = VARIANT_BUILDING;
+                v->builder = builder;
+                v->build_claimed = builder ? 1 : 0; // a builder builds what it adds; the rest is zero from the calloc
+                InterlockedIncrement(&store->count); // publishes it, filled in
+                *added = true;
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&store->lock);
+    return v;
+}
+
+void pipeline_variant_store_destroy(PipelineVariantStore* store, void (*retire)(void*)) {
+    PipelineVariant* slots = store->slots;
+    if (!slots)
+        return;
+    long count = store->count; // quiescent: every holder of the owning object has released it
+    if (retire) {
+        for (long i = 0; i != count; i++)
+            retire(slots[i].desktop);
+    }
+    if (store->own_slots)
+        free(slots); // a tail slot belongs to the owning object and dies with it
+    store->slots = nullptr;
+    store->own_slots = false;
+    store->count = 0;
 }
 
 // --- blend state for the formats drawn to ------------------------------------------------------------

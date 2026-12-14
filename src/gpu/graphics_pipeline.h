@@ -48,6 +48,64 @@ struct PipelineFixedState {
     u32 element_step_rate[SHADER_MAX_VERTEX_ELEMENTS];
 };
 
+// Desktop pipeline variants of one console pipeline state, made per set of output formats
+// (hle/d3d12/pipeline_state.cpp; the store here so the publication rules are testable without a
+// device). Variants are only added (under the store lock), each filled in before the count that
+// publishes it: draws find theirs without locking (pipeline_variant_find). The slots array is
+// allocated lazily on the first add and never moves, so a variant pointer stays valid until the
+// store is destroyed, which happens only when every job and deferred dispatch holding the owning
+// pipeline state has released it.
+enum PipelineVariantState : u32 {
+    VARIANT_BUILDING,
+    VARIANT_READY,
+    VARIANT_FAILED,
+};
+
+#define PIPELINE_MAX_VARIANTS 8
+
+struct PipelineVariant {
+    PipelineOutputs outputs;
+    volatile u32 state; // PipelineVariantState; builders wake waiters (WaitOnAddress) when it's final
+    u32 builder;        // the background job building it ahead (gpu_job_worker), or 0
+    ID3D12PipelineState* desktop;
+    ID3D12RootSignature* signature; // the desktop signature it was made with (owned by the signature)
+    // A wait for it reached its deadline: draws skip it until it's made.
+    volatile bool wait_ran_out;
+    // Deferred dispatches wait for it (counted once in shader_hold_begin): its end wakes the queues.
+    volatile long held;
+    u64 hold_rank; // when the hold began (a running count from 1, set after `held`): older holds go first
+    // A job took on building it (the first of those queued for it; see variant_job).
+    volatile long build_claimed;
+    // A deferred dispatch at the front of a queue waits for it (console_pipeline_front).
+    volatile long front;
+    // Counted once in shader_urgent_pso_begin() while compiling for a held/front queue stall.
+    volatile long stall_counted;
+    // Something came to wait for it while it was built ahead: its compile goes before those made ahead
+    // when memory is short (gpu/pipeline_admission.h).
+    volatile bool wanted;
+    u64 done_us; // shader_wait_now_us() when it was made or failed (set before `state`)
+};
+
+struct PipelineVariantStore {
+    SRWLOCK lock; // serializes adds and destroy; find is lock-free on the published count
+    volatile long count;
+    PipelineVariant* volatile slots; // allocated on the first add, published before `count`
+    bool own_slots;                  // the slots came from that allocation (false for a tail slot in the owner)
+    u32 max_slots;
+};
+
+void pipeline_variant_store_init(PipelineVariantStore* store, u32 max_slots);
+// The variant for `key`, or nullptr when none was added yet (the slots may not be allocated).
+PipelineVariant* pipeline_variant_find(PipelineVariantStore* store, const PipelineOutputs& key);
+// The variant for `key`, adding it being built (`*added`, `builder` building what it adds or 0):
+// nullptr when the store is full (logged by the caller) or, with `*oom` set, when the lazy slots
+// allocation failed: nothing is published then, and the next add retries it.
+PipelineVariant* pipeline_variant_add(PipelineVariantStore* store, const PipelineOutputs& key, u32 builder,
+                                      bool* added, bool* oom = nullptr);
+// Retires each made variant's desktop pipeline through `retire` (skipped when nullptr) and frees
+// the slots. The store may be re-initialized afterwards.
+void pipeline_variant_store_destroy(PipelineVariantStore* store, void (*retire)(void*));
+
 // A pipeline state stream subobject: its type, then its description, the next one pointer aligned.
 template <D3D12_PIPELINE_STATE_SUBOBJECT_TYPE Type, typename T> struct alignas(void*) StreamPart {
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type;
@@ -88,6 +146,20 @@ void graphics_pipeline_init(ID3D12Device* device);
 
 // `in` field by field, everything else zero: what descriptions and the pipeline book are made from.
 void pipeline_fixed_normalize(const PipelineFixedState& in, PipelineFixedState* out);
+
+// Field by field (the descriptions have padding, which titles leave as it was): what pipeline
+// identities, the pipeline book and the fixed-state intern table are keyed by.
+u64 pipeline_fixed_hash(const PipelineFixedState& f, u64 h);
+
+// Interns the normalized form of `raw`: titles create tens of thousands of graphics pipelines
+// sharing a few hundred distinct fixed-function states, so equal states share one immutable copy
+// (fixed bucket heads with chained, individually allocated nodes; no growth allocation, no
+// tombstones on release). Returns it with one reference held (nullptr on out of memory, nothing
+// held then): release each reference with pipeline_fixed_release.
+const PipelineFixedState* pipeline_fixed_intern(const PipelineFixedState& raw);
+// Drops one reference from pipeline_fixed_intern (nullptr: nothing), freeing the state when the
+// last reference goes.
+void pipeline_fixed_release(const PipelineFixedState* state);
 
 // Describes the desktop pipeline of a console graphics pipeline drawn to `outputs`: `first` the vertex
 // (or, `mesh`, the mesh) program, `pixel` the pixel program (nullptr: none), `rect_gs` the rectangle list

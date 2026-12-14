@@ -16,6 +16,7 @@ add_executable(sludgemu_tests
     shader_dxil_shrink_test.cpp
     shader_schedule_test.cpp
     pipeline_book_test.cpp
+    pipeline_fixed_intern_test.cpp
     code_store_test.cpp
     warm_pool_test.cpp
     pipeline_store_test.cpp

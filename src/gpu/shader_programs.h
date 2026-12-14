@@ -46,10 +46,11 @@ struct ShaderProgram {
     volatile s64 last_use_ms; // last pipeline creation needing the DXIL (GetTickCount64)
 
     // The translation inputs, kept until the program is built and kept in the code store
-    // (gpu/code_store.h): `code` is freed by the last of the two (code_refs counts them).
+    // (gpu/code_store.h): `info` and `code` share one allocation from shader_binary_alloc and are freed
+    // together by the last of the two (code_refs counts them).
     u8* code;
     u32 code_size;
-    ShaderInfo info;
+    ShaderInfo* info;
     volatile long code_refs;
     // Its creation by a title is noted in the code store (or needs no note): 0 only for compute programs
     // the warm-up created from the store, until a title creates them too.
@@ -75,9 +76,15 @@ bool shader_programs_init(ID3D12Device* device, const ShaderTarget& target, cons
 // The program for `code` translated with `info`: an existing one, or a new one queued for building
 // (and for keeping in the code store, in the background, where the disk cache is in use). Programs live until shutdown. Returns nullptr only when out of memory.
 ShaderProgram* shader_program_get(const void* code, u32 code_size, const ShaderInfo& info);
-// The program of `p`'s code translated with `info` instead (shader_program_get), from its code while it
-// still has it, else from the code store. Nullptr (logged) if the code is in neither.
-ShaderProgram* shader_program_with_info(ShaderProgram* p, const ShaderInfo& info);
+// The program of `p`'s code translated with `ps_quad_mask = 1`, from its code and inputs while it still
+// has them, else from the code store in one read. Nullptr (logged) if the code is in neither.
+ShaderProgram* shader_program_with_quad_mask(ShaderProgram* p);
+// The inputs shader_program_with_quad_mask translates `p` with: its code and ShaderInfo while it still
+// has them, else both from the code store in one read, with ps_quad_mask set on the copy. On success
+// *code_out is malloc'ed (the caller frees it) and *size_out/*info_out describe it; on failure
+// *code_out/*size_out are cleared and *info_out is unspecified (a code-store read that then fails
+// to copy its code out has already filled it).
+bool shader_program_quad_mask_inputs(const ShaderProgram* p, u8** code_out, u32* size_out, ShaderInfo* info_out);
 // shader_program_get for a program read from the code store (the pipeline warm-up): its use isn't noted
 // in the store (an entry only the warm-up reads ages out), until a title creates it too.
 ShaderProgram* shader_program_get_stored(const void* code, u32 code_size, const ShaderInfo& info);

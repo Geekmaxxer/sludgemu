@@ -133,8 +133,8 @@ static bool prepare(ConsoleCommandList* self, bool graphics, bool mesh = false) 
     outputs.quad_mask = 0;
     outputs.sample_mask = 0;
     u16 mask;
-    if (graphics && s.has_sample_mask_x && s.pipeline &&
-        console_sample_mask_override(s.sample_mask_x, s.pipeline->fixed.sample_mask, outputs.sample_count,
+    if (graphics && s.has_sample_mask_x && s.pipeline && s.pipeline->fixed &&
+        console_sample_mask_override(s.sample_mask_x, s.pipeline->fixed->sample_mask, outputs.sample_count,
                                      &mask)) {
         outputs.sample_mask_override = 1;
         outputs.sample_mask = mask;

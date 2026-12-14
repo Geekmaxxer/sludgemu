@@ -1016,36 +1016,7 @@ struct ConsoleSerializedPipeline {
 
 struct ShaderProgram;
 
-enum PipelineVariantState : u32 {
-    VARIANT_BUILDING,
-    VARIANT_READY,
-    VARIANT_FAILED,
-};
-
-#define PIPELINE_MAX_VARIANTS 8
-
-struct PipelineVariant {
-    PipelineOutputs outputs;
-    volatile u32 state; // PipelineVariantState; builders wake waiters (WaitOnAddress) when it's final
-    u32 builder;        // the background job building it ahead (gpu_job_worker), or 0
-    ID3D12PipelineState* desktop;
-    ID3D12RootSignature* signature; // the desktop signature it was made with (owned by the signature)
-    // A wait for it reached its deadline: draws skip it until it's made.
-    volatile bool wait_ran_out;
-    // Deferred dispatches wait for it (counted once in shader_hold_begin): its end wakes the queues.
-    volatile long held;
-    u64 hold_rank; // when the hold began (a running count from 1, set after `held`): older holds go first
-    // A job took on building it (the first of those queued for it; see variant_job).
-    volatile long build_claimed;
-    // A deferred dispatch at the front of a queue waits for it (console_pipeline_front).
-    volatile long front;
-    // Counted once in shader_urgent_pso_begin() while compiling for a held/front queue stall.
-    volatile long stall_counted;
-    // Something came to wait for it while it was built ahead: its compile goes before those made ahead
-    // when memory is short (gpu/pipeline_admission.h).
-    volatile bool wanted;
-    u64 done_us; // shader_wait_now_us() when it was made or failed (set before `state`)
-};
+// PipelineVariant and its store are in gpu/graphics_pipeline.h (included above).
 
 // A pipeline state: the console's packet for it (public; title code copies it into command lists)
 // and its translation: shader programs, fixed-function state and desktop pipelines, made when a
@@ -1060,7 +1031,10 @@ struct ConsolePipelineState {
     bool mesh;                  // graphics: a mesh pipeline (programs: mesh, pixel); drawn by DispatchMesh
     bool translated;            // programs were requested (otherwise draws with it are skipped)
     ShaderProgram* programs[2]; // graphics: vertex, pixel (may be null); compute: compute
-    PipelineFixedState fixed;
+    // Graphics pipelines: normalized fixed-function state interned (pipeline_fixed_intern), one
+    // reference held here and released when this pipeline state is destroyed; nullptr for compute
+    // or untranslated pipelines.
+    const PipelineFixedState* fixed;
     u16 ps_integer_targets; // the pixel program's target number types (ShaderInfo::ps_integer_targets)
     // The pixel program translated for per-pixel quad sample masks (ShaderInfo::ps_quad_mask), asked for
     // when first drawn under one: set (or left null when it can't be) before quad_asked.
@@ -1080,11 +1054,10 @@ struct ConsolePipelineState {
     volatile long dispatch_book_noted; // compute: BOOK_DISPATCHED noted in the pipeline book
     u64 book_signature; // compute: its desktop root signature in the pipeline book (set before READY)
 
-    // Variants are only added (under the lock), each filled in before the count that publishes it:
-    // draws find theirs without locking.
-    SRWLOCK lock;
-    volatile long variant_count;
-    PipelineVariant variants[PIPELINE_MAX_VARIANTS];
+    SRWLOCK lock; // first quad_program ask (quad_asked); variant adds are serialized by the store
+    // Variants are allocated lazily on the first add (1 slot for compute, PIPELINE_MAX_VARIANTS for
+    // graphics) and published before the store count increments: draws find theirs without locking.
+    PipelineVariantStore variant_store;
     volatile long skip_reported; // why its draws are skipped was logged
     volatile long late_reported; // draws skipped while it is being made were logged
     // A screen pass (see is_screen_pass) waited past the budget for itself once and still wasn't made: its

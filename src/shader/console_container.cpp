@@ -2,8 +2,114 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <windows.h>
 
 #include <libdeflate.h>
+
+// Reusable pool of decompressor handles and VirtualAlloc scratch buffers so opening tens of thousands
+// of shader containers during startup does not fragment the shared CRT process heap.
+#define CONTAINER_POOL_SLOTS     8u
+#define CONTAINER_POOL_MAX_BYTES KiB(512)
+
+struct ContainerBuf {
+    u8* data;
+    usize cap;
+    bool in_use;
+};
+
+static SRWLOCK g_container_pool_lock = SRWLOCK_INIT;
+static libdeflate_decompressor* g_container_decomp[CONTAINER_POOL_SLOTS];
+static u32 g_container_decomp_count = 0;
+static ContainerBuf g_container_bufs[CONTAINER_POOL_SLOTS];
+
+static libdeflate_decompressor* checkout_decompressor() {
+    libdeflate_decompressor* d = nullptr;
+    AcquireSRWLockExclusive(&g_container_pool_lock);
+    if (g_container_decomp_count)
+        d = g_container_decomp[--g_container_decomp_count];
+    ReleaseSRWLockExclusive(&g_container_pool_lock);
+    return d ? d : libdeflate_alloc_decompressor();
+}
+
+static void checkin_decompressor(libdeflate_decompressor* d) {
+    if (!d)
+        return;
+    bool kept = false;
+    AcquireSRWLockExclusive(&g_container_pool_lock);
+    if (g_container_decomp_count < CONTAINER_POOL_SLOTS) {
+        g_container_decomp[g_container_decomp_count++] = d;
+        kept = true;
+    }
+    ReleaseSRWLockExclusive(&g_container_pool_lock);
+    if (!kept)
+        libdeflate_free_decompressor(d);
+}
+
+static u8* checkout_object_buffer(usize need) {
+    if (need <= CONTAINER_POOL_MAX_BYTES) {
+        u32 picked = CONTAINER_POOL_SLOTS;
+        u8* old_data = nullptr;
+        usize old_cap = 0;
+        AcquireSRWLockExclusive(&g_container_pool_lock);
+        for (u32 i = 0; i < CONTAINER_POOL_SLOTS; i++) {
+            if (g_container_bufs[i].in_use)
+                continue;
+            if (picked == CONTAINER_POOL_SLOTS) {
+                picked = i;
+            } else {
+                bool cur_fits = g_container_bufs[i].cap >= need;
+                bool best_fits = g_container_bufs[picked].cap >= need;
+                if (cur_fits && (!best_fits || g_container_bufs[i].cap < g_container_bufs[picked].cap))
+                    picked = i;
+                else if (!best_fits && g_container_bufs[i].cap < g_container_bufs[picked].cap)
+                    picked = i;
+            }
+        }
+        if (picked < CONTAINER_POOL_SLOTS) {
+            g_container_bufs[picked].in_use = true;
+            old_data = g_container_bufs[picked].data;
+            old_cap = g_container_bufs[picked].cap;
+        }
+        ReleaseSRWLockExclusive(&g_container_pool_lock);
+        if (picked < CONTAINER_POOL_SLOTS) {
+            if (old_cap >= need)
+                return old_data;
+            usize alloc_cap = ALIGN_UP(need, KiB(64));
+            u8* fresh = (u8*)VirtualAlloc(nullptr, alloc_cap, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (!fresh) {
+                AcquireSRWLockExclusive(&g_container_pool_lock);
+                g_container_bufs[picked].in_use = false;
+                ReleaseSRWLockExclusive(&g_container_pool_lock);
+                return nullptr;
+            }
+            AcquireSRWLockExclusive(&g_container_pool_lock);
+            g_container_bufs[picked].data = fresh;
+            g_container_bufs[picked].cap = alloc_cap;
+            ReleaseSRWLockExclusive(&g_container_pool_lock);
+            if (old_data)
+                VirtualFree(old_data, 0, MEM_RELEASE);
+            return fresh;
+        }
+    }
+    return (u8*)VirtualAlloc(nullptr, need, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+}
+
+static void release_object_buffer(u8* ptr) {
+    if (!ptr)
+        return;
+    bool pooled = false;
+    AcquireSRWLockExclusive(&g_container_pool_lock);
+    for (u32 i = 0; i < CONTAINER_POOL_SLOTS; i++) {
+        if (g_container_bufs[i].data == ptr) {
+            g_container_bufs[i].in_use = false;
+            pooled = true;
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_container_pool_lock);
+    if (!pooled)
+        VirtualFree(ptr, 0, MEM_RELEASE);
+}
 
 // The shader object, after decompression: "FSSM", version 0x101, payload size (u64), then the payload.
 // The payload starts with a slot count, then the offset (u64, from the payload) of each hardware stage's
@@ -200,17 +306,16 @@ bool console_container_open(const void* bytecode, usize size, ShaderStage stage,
         *error = "no console shader object in the container";
         return false;
     }
-    u8* object = (u8*)malloc(decompressed);
-    libdeflate_decompressor* d = libdeflate_alloc_decompressor();
+    u8* object = checkout_object_buffer(decompressed);
+    libdeflate_decompressor* d = object ? checkout_decompressor() : nullptr;
     size_t actual = 0;
     bool inflated = object && d &&
                     libdeflate_zlib_decompress(d, packed, compressed, object, decompressed, &actual) ==
                         LIBDEFLATE_SUCCESS &&
                     actual == decompressed;
-    if (d)
-        libdeflate_free_decompressor(d);
+    checkin_decompressor(d);
     if (!inflated) {
-        free(object);
+        release_object_buffer(object);
         *error = "the console shader object does not decompress";
         return false;
     }
@@ -350,6 +455,6 @@ bool console_container_open(const void* bytecode, usize size, ShaderStage stage,
 }
 
 void console_container_close(ConsoleContainerShader* shader) {
-    free(shader->object);
+    release_object_buffer(shader->object);
     memset(shader, 0, sizeof(*shader));
 }

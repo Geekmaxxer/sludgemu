@@ -18,9 +18,10 @@
 // A built program: its DXIL and what pipelines need to know about it.
 struct ShaderBinary {
     void* dxil; // payload shown to consumers; may lie inside the dxil_owner allocation
-    // Allocation owning `dxil` (a whole read record buffer, or a sole malloc'ed payload), freed by
-    // shader_binary_free / shrink release. nullptr when intern-table-owned (dxil_interned in
-    // ShaderProgram) or not owned at all (COM blob / static test data). Never free `dxil` directly.
+    // Allocation owning `dxil` (a whole read record buffer, or a sole payload allocated via
+    // shader_binary_alloc), freed by shader_binary_free / shader_binary_free_owner / shrink release.
+    // nullptr when intern-table-owned (dxil_interned in ShaderProgram) or not owned at all (COM blob /
+    // static test data). Never free `dxil` directly.
     void* dxil_owner;
     usize dxil_size;
     u32 vertex_element_mask;
@@ -39,6 +40,13 @@ struct ShaderBinary {
 // opened (processes that only load programs leave it to the one running the title).
 bool shader_cache_open(const wchar_t* root, u64 generation, bool records = true);
 void shader_cache_close();
+
+// Allocates and frees memory from the dedicated shader payload heap (used for ShaderBinary::dxil_owner
+// and transient shader translation inputs so bulk shrink/free cycles decommit cleanly without
+// fragmenting the CRT process heap).
+void* shader_binary_alloc(usize size);
+void shader_binary_free_owner(void* ptr);
+void shader_binary_heap_compact();
 
 // Frees the binary's owned DXIL.
 void shader_binary_free(ShaderBinary* b);

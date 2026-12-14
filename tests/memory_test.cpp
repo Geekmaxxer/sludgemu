@@ -3531,6 +3531,8 @@ void test_shader_cache_ownership();
 void test_shader_dxil_shrink();
 void test_shader_schedule();
 void test_pipeline_book();
+void test_pipeline_fixed_intern();
+void test_pipeline_variant_publication();
 void test_code_store();
 void test_warm_pool();
 void test_pipeline_store();
@@ -3631,6 +3633,8 @@ int main(int argc, char** argv) {
     test_shader_dxil_shrink();
     test_shader_schedule();
     test_pipeline_book();
+    test_pipeline_fixed_intern();
+    test_pipeline_variant_publication();
     test_code_store();
     if (!cpu_only) {
         test_warm_pool();
