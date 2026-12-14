@@ -73,7 +73,15 @@ frame now mapped there gets a tile of its own); a tile whose count is then 0 (it
 the page tables reach any more) goes back to the pool, once the GPU is done with the work submitted
 until then. If GPU work may have written it (its page is taken, see below), its contents are copied
 back into the frame first, on the page tables' queue once that work is done: the frame outlives its
-mappings, as on console. Memory only the GPU reaches keeps its tiles until it is released.
+ mappings, as on console. Memory only the GPU reaches keeps its tiles until it is released.
+
+Unmapped pages that no live buffer view references (`PT_ENTRY_EMPTY`, no tile) normally stay armed
+that way, so memory mapped there later is re-resolved at the next flush. Pages only descriptor
+views ever reached are instead reclaimed back to unrouted (`0`) once their last view pin goes and
+the title unmaps them, so recycled streaming addresses are not re-tiled for data nothing reads.
+Pages a non-descriptor consumer baked a desktop address for (root/copy/vertex/indirect/resource
+translations, raw shader pointers) keep the armed behaviour permanently: they carry
+`PT_ENTRY_ROUTE_PIN`, set at first translation, whatever descriptor views later say.
 
 ## Coherence
 

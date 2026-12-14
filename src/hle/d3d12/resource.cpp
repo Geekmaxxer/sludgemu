@@ -48,11 +48,12 @@ static const ConsoleClass k_resource_class = {"ID3D12Resource", k_resource_iids,
 
 static void* const* g_resource_table = nullptr;
 
-bool console_translate_gpu_address(u64 address, u64 size, GpuAccess access, u64* desktop_address) {
+bool console_translate_gpu_address(u64 address, u64 size, GpuAccess access, u64* desktop_address,
+                                   bool route_pin) {
     // The returned VA may be baked into state that outlives this call without a segment reference:
     // escaped disposition atomically with the exact window returned (retained until mapping change).
     GpuAddress a;
-    if (!gpu_translate(address, size, access, &a, nullptr, true))
+    if (!gpu_translate(address, size, access, &a, nullptr, true, false, false, nullptr, route_pin))
         return false;
     *desktop_address = a.desktop_address;
     if (!a.permanent && a.buffer)
@@ -938,7 +939,10 @@ ID3D12Resource* console_resource_desktop(ConsoleResource* r, u64* offset, GpuAcc
         bool cache_took = false;
         GpuAddress a;
         bool rw = reads_window || (r->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
-        if (!gpu_translate(r->gpu_address, r->desc.Width, access, &a, &page_table, true, rw))
+        // Resource ranges are baked into recordings: sticky-route the width at store time. A later
+        // buf_cache hit (map-epoch gated) needs no re-marking: the bit survives remap/demotion.
+        if (!gpu_translate(r->gpu_address, r->desc.Width, access, &a, &page_table, true, rw, false,
+                           nullptr, true))
             return nullptr;
         if (map_before == (u32) * (const volatile long*)&g_buf_map_epoch &&
             (page_table || (win_before == gpu_window_generation() &&

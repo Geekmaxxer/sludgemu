@@ -436,10 +436,109 @@ static void test_copyback_source() {
     CHECK(!pt_tile_gpu_newer(false, false, false));
 }
 
+static void test_route_pin_and_clear_to_zero() {
+    CHECK(!pt_entry_mapped(PT_ENTRY_EMPTY | PT_ENTRY_ROUTE_PIN));
+    CHECK(!pt_entry_mapped(PT_ENTRY_STALE | PT_ENTRY_WRITABLE | PT_ENTRY_ROUTE_PIN));
+    CHECK(!pt_entry_mapped(PT_ENTRY_WINDOW | PT_ENTRY_ROUTE_PIN));
+    CHECK(!pt_entry_mapped(PT_ENTRY_PREFER_WINDOW | PT_ENTRY_ROUTE_PIN));
+    CHECK(pt_entry_mapped(tile_entry(41, false) | PT_ENTRY_ROUTE_PIN));
+    CHECK(pt_entry_tile(tile_entry(41, true) | PT_ENTRY_PARTIAL_WRITE | PT_ENTRY_ROUTE_PIN) == 41);
+    CHECK(pt_entry_tile(PT_ENTRY_EMPTY | PT_ENTRY_ROUTE_PIN) == PT_NO_TILE);
+    CHECK(pt_entry_tile(PT_ENTRY_STALE | PT_ENTRY_ROUTE_PIN) == PT_NO_TILE);
+
+    // Route satisfaction for baked/raw translations: the sticky bit, or window service (the bit is
+    // preserved across a window->tile demotion, so partial states read satisfied as soon as set).
+    CHECK((PT_ENTRY_WINDOW | PT_ENTRY_ROUTE_PIN) != PT_ENTRY_WINDOW);
+    CHECK(((PT_ENTRY_WINDOW | PT_ENTRY_ROUTE_PIN) & PT_ENTRY_VALUE) == PT_ENTRY_WINDOW);
+    CHECK(pt_entry_route_satisfied(PT_ENTRY_WINDOW | PT_ENTRY_ROUTE_PIN));
+    CHECK(pt_entry_route_satisfied(PT_ENTRY_WINDOW));
+    CHECK(pt_entry_route_satisfied(PT_ENTRY_PREFER_WINDOW));
+    CHECK(pt_entry_route_satisfied(tile_entry(41, false) | PT_ENTRY_ROUTE_PIN));
+    CHECK(pt_entry_route_satisfied(PT_ENTRY_EMPTY | PT_ENTRY_ROUTE_PIN));
+    CHECK(pt_entry_route_satisfied(PT_ENTRY_STALE | PT_ENTRY_WRITABLE | PT_ENTRY_ROUTE_PIN));
+    CHECK(!pt_entry_route_satisfied(0));
+    CHECK(!pt_entry_route_satisfied(tile_entry(41, false)));
+    CHECK(!pt_entry_route_satisfied(PT_ENTRY_EMPTY));
+    CHECK(!pt_entry_route_satisfied(PT_ENTRY_STALE | PT_ENTRY_WRITABLE));
+
+    // Clearing an unreferenced tile entry directly to 0 unmaps the tile and notes it unmapped.
+    PageEntries e;
+    CHECK(page_entries_init(&e, 16));
+    CHECK(page_entries_add_segment(&e, 0));
+    CHECK(page_entries_set(&e, 0, 12, tile_entry(9, true)) == 0);
+    CHECK(page_entries_refs(&e, 9) == 1);
+    // Setting PT_ENTRY_ROUTE_PIN on the same tile keeps refcount unchanged.
+    CHECK(page_entries_set(&e, 0, 12, tile_entry(9, true) | PT_ENTRY_ROUTE_PIN) == tile_entry(9, true));
+    CHECK(page_entries_refs(&e, 9) == 1);
+    u32 tiles[4];
+    CHECK(drain_unmapped(&e, tiles, 4) == 0);
+    // Clearing to 0 decrements refcount to 0 and notes tile 9 unmapped once.
+    CHECK(page_entries_set(&e, 0, 12, 0) == (tile_entry(9, true) | PT_ENTRY_ROUTE_PIN));
+    CHECK(page_entries_refs(&e, 9) == 0);
+    CHECK(drain_unmapped(&e, tiles, 4) == 1 && tiles[0] == 9);
+    CHECK(drain_unmapped(&e, tiles, 4) == 0);
+    page_entries_free(&e);
+}
+
+static void test_view_ref_walk_and_same_span() {
+    struct SpanCase {
+        u32 first;
+        u32 last;
+        u32 max_blocks;
+    };
+    const SpanCase cases[] = {
+        {0, 0, 1},
+        {42, 42, 1},
+        {0, 15, 1},
+        {3, 18, 16},
+        {0, 255, 1},
+        {7, 506, 92},
+        {0, 8191, 32},
+        {13, 8204, 92},
+        {65280, PT_SEGMENT_PAGES - 1, 92},
+    };
+    u8* covered = (u8*)malloc(PT_SEGMENT_PAGES);
+    CHECK(covered != nullptr);
+    if (!covered)
+        return;
+    for (u32 c = 0; c < ARRAY_COUNT(cases); c++) {
+        memset(covered, 0, PT_SEGMENT_PAGES);
+        u32 blocks = 0;
+        pt_view_ref_walk(cases[c].first, cases[c].last, [&](u32 level, u32 idx) {
+            blocks++;
+            u32 span = level == 2 ? PT_VIEW_REF_L2_PAGES : (level == 1 ? PT_VIEW_REF_L1_PAGES : 1u);
+            u32 base = idx * span;
+            CHECK(base >= cases[c].first && base + span - 1 <= cases[c].last);
+            for (u32 p = base; p < base + span; p++)
+                covered[p]++;
+        });
+        CHECK(blocks > 0 && blocks <= cases[c].max_blocks);
+        for (u32 p = 0; p < PT_SEGMENT_PAGES; p++) {
+            u8 expected = (p >= cases[c].first && p <= cases[c].last) ? 1u : 0u;
+            if (covered[p] != expected) {
+                CHECK(false);
+                break;
+            }
+        }
+    }
+    free(covered);
+
+    u64 seg1 = 1ull << PT_SEGMENT_SHIFT;
+    CHECK(pt_same_page_span(seg1 + 0x100, 256, seg1 + 0x4000, 1024));
+    CHECK(pt_same_page_span(seg1 + 0xFFFF, 2, seg1 + 0x1000, PT_PAGE_SIZE + 16));
+    CHECK(!pt_same_page_span(seg1 + 0x100, 256, seg1 + PT_PAGE_SIZE, 256));
+    CHECK(!pt_same_page_span(seg1 + 0x100, 256, (2ull << PT_SEGMENT_SHIFT) + 0x100, 256));
+    CHECK(!pt_same_page_span(0, 256, 0, 256));
+    CHECK(!pt_same_page_span(seg1 + 0x100, 0, seg1 + 0x100, 0));
+    CHECK(!pt_same_page_span(seg1 + 0x100, PT_SEGMENT_SIZE, seg1 + 0x100, PT_SEGMENT_SIZE));
+}
+
 void test_page_entries() {
     test_copyback_source();
     test_page_diff();
     test_entry_encoding();
+    test_route_pin_and_clear_to_zero();
+    test_view_ref_walk_and_same_span();
     test_counts_across_segments_and_aliases();
     test_moves_and_replacements();
     test_visit_geometry();

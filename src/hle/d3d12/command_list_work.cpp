@@ -23,7 +23,9 @@
 
 static D3D12_GPU_VIRTUAL_ADDRESS translate(u64 address, u64 size, GpuAccess access, GpuAddress* out,
                                            bool escape_window = false) {
-    if (!gpu_translate(address, size ? size : 1, access, out, nullptr, escape_window)) {
+    // Every caller bakes the returned VA into a recording (copies, fills, counters): sticky-route it.
+    if (!gpu_translate(address, size ? size : 1, access, out, nullptr, escape_window, false, false,
+                       nullptr, true)) {
         LOG_W_ONCE("d3d12", "GPU address 0x%llx (+%llu) is outside GPU-visible memory", address, size);
         return 0;
     }

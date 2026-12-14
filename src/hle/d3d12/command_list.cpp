@@ -140,7 +140,9 @@ ID3D12Resource* list_buffer_range(ConsoleCommandList* self, void* console_resour
     u64 bytes = (!size || size > rem) ? rem : size;
     GpuAddress a;
     bool reads_window = (r->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
-    if (!gpu_translate(r->gpu_address + at, bytes, access, &a, nullptr, false, reads_window))
+    // Baked into the recording: sticky-route the range (mixed/raw pages keep armed behaviour).
+    if (!gpu_translate(r->gpu_address + at, bytes, access, &a, nullptr, false, reads_window, false,
+                       nullptr, true))
         return nullptr;
     *out_offset = a.offset;
     if (!a.permanent && a.buffer) {
@@ -238,7 +240,7 @@ u64 list_translate_address(ConsoleCommandList* self, u64 address, u64 size, GpuA
     u64 out = 0;
     if (list_window_address(self, address, size, &out))
         return out;
-    if (!console_translate_gpu_address(address, size ? size : 1, access, &out))
+    if (!console_translate_gpu_address(address, size ? size : 1, access, &out, true))
         LOG_W_ONCE("d3d12", "GPU address 0x%llx is outside GPU-visible memory", address);
     return out;
 }
@@ -296,11 +298,18 @@ static u64 root_address(ConsoleCommandList* self, u64 address, u64 reach, GpuAcc
     }
     // Reach-served window VAs are not segment-registered (the reach may resolve a window this call
     // creates): take the escaped disposition atomically with the exact translation returned.
-    if (!gpu_translate_reach(address, reach, access, &a, true)) {
+    // Route-pin the full reach: this VA is baked into recordings (incl. deferred/bundle captures of
+    // the stored desktop address), so its pages stay sticky-armed like raw consumers.
+    bool was_pt = false;
+    if (!gpu_translate_reach(address, reach, access, &a, true, true, &was_pt)) {
         LOG_W_ONCE("d3d12", "GPU address 0x%llx is outside GPU-visible memory", address);
         return 0;
     }
-    if (cached && reach > 1)
+    // Cache only page-table-served reaches: the storing translation route-pinned every translated
+    // page, and the bit is sticky (preserved across window service/demotion, cleared only with the
+    // entry on a mapping change, which the cache epoch keys). A later hit therefore needs no
+    // full-span re-scan: reach=1 still re-translates (and re-verifies) the first page.
+    if (cached && reach > 1 && was_pt)
         *cached = ((seen & ~3ull) == base_key) ? (base_key | (seen & 3ull) | need_flags) : (base_key | need_flags);
     u64 result = a.desktop_address;
     if (!a.permanent && a.buffer)

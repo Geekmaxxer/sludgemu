@@ -99,7 +99,7 @@ static bool input_address(u64* address, u64 bytes) {
     if (!*address || !bytes)
         return true;
     u64 desktop;
-    if (!console_translate_gpu_address(*address, bytes, GPU_READ, &desktop)) {
+    if (!console_translate_gpu_address(*address, bytes, GPU_READ, &desktop, true)) {
         LOG_W_ONCE("d3d12",
                    "acceleration structure build input at 0x%llx (%llu bytes) is not GPU-visible; the "
                    "structure is not built",
@@ -252,7 +252,7 @@ static void bvh_get_prebuild_info(BvhBuilder* self,
 static void write_u64(ConsoleCommandList* list, u64 address, u64 value) {
     list_end_indirect_batch(list); // a write like the list's own (see list_execute_indirect)
     u64 desktop, coherent = 0;
-    if (!console_translate_gpu_address(address, sizeof(u64), GPU_WRITE, &desktop)) {
+    if (!console_translate_gpu_address(address, sizeof(u64), GPU_WRITE, &desktop, true)) {
         LOG_W_ONCE("d3d12", "acceleration structure postbuild info at 0x%llx is not GPU-visible; dropped",
                    address);
         return;
@@ -522,7 +522,7 @@ static bool prepare_build(BvhBuilder* self, ConsoleCommandList* list,
                    (unsigned long long)told.ResultDataMaxSizeInBytes, (unsigned long long)nodes_bytes);
     } else if (top && nodes_bytes &&
                !console_translate_gpu_address(b.DestAccelerationStructureData, nodes_bytes, GPU_WRITE,
-                                              &nodes)) {
+                                              &nodes, true)) {
         LOG_W_ONCE("d3d12",
                    "acceleration structure 0x%llx is not GPU-writable title memory; title code finds no "
                    "hit data in it",
@@ -753,8 +753,8 @@ static void bvh_copy(BvhBuilder* self, ConsoleCommandList* list, u64 dest, u64 s
     u64 nodes_bytes = source_nodes.bytes < nodes.bytes ? source_nodes.bytes : nodes.bytes;
     if (top) {
         nodes_bytes = title_bytes;
-        if (!console_translate_gpu_address(source, title_bytes, GPU_READ, &nodes_from) ||
-            !console_translate_gpu_address(dest, title_bytes, GPU_WRITE, &nodes_to))
+        if (!console_translate_gpu_address(source, title_bytes, GPU_READ, &nodes_from, true) ||
+            !console_translate_gpu_address(dest, title_bytes, GPU_WRITE, &nodes_to, true))
             nodes_bytes = 0;
     }
     if (nodes_bytes && rt_nodes_copy_record(list->desktop, nodes_from, nodes_to, nodes_bytes))

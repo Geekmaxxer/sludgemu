@@ -243,9 +243,10 @@ static void WINAPI list_so_set_targets(ConsoleCommandList* self, UINT start, UIN
         // SO target VAs bake into recorded state: escaped disposition atomically with each window.
         bool buffer_ok = gpu_translate(views[i].BufferLocation,
                                        views[i].SizeInBytes ? views[i].SizeInBytes : 1, GPU_WRITE, &buffer,
-                                       nullptr, true);
+                                       nullptr, true, false, false, nullptr, true);
         bool filled_ok = buffer_ok && gpu_translate(views[i].BufferFilledSizeLocation, sizeof(u64),
-                                                    GPU_WRITE, &filled, nullptr, true);
+                                                    GPU_WRITE, &filled, nullptr, true, false, false,
+                                                    nullptr, true);
         if (!filled_ok) {
             if (buffer_ok && !buffer.permanent && buffer.buffer)
                 buffer.buffer->Release();

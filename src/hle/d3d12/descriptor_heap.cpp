@@ -12,8 +12,10 @@
 #include "common/profile.h"
 #include "core/memory.h"
 #include "gpu/address_directory.h"
+#include "gpu/formats.h"
 #include "gpu/gpu.h"
 #include "gpu/gpu_window.h"
+#include "gpu/page_entries.h"
 #include "gpu/page_tables.h"
 #include "gpu/upload_attempt.h"
 #include "hle/d3d12/d3d12_objects.h"
@@ -1041,6 +1043,44 @@ static void init_view_records() {
     }
 }
 
+static bool view_key_pt_span(const ViewKey& key, ID3D12Resource** seg_out, u64* off_out, u64* bytes_out) {
+    if (!(key.view & VIEW_KEY_PT_PINNED) || !key.resource)
+        return false;
+    u32 kind = key.view & ~VIEW_KEY_FLAG_MASK;
+    u64 first = 0;
+    u32 count = 0;
+    u32 elem_bytes = 0;
+    if (kind == VIEW_KEY_SRV) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC d;
+        memcpy(&d, key.desc, sizeof(d));
+        if (d.ViewDimension != D3D12_SRV_DIMENSION_BUFFER || !d.Buffer.NumElements)
+            return false;
+        first = d.Buffer.FirstElement;
+        count = d.Buffer.NumElements;
+        elem_bytes = (d.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) ? 4u
+                     : d.Buffer.StructureByteStride               ? d.Buffer.StructureByteStride
+                                                                  : format_info(d.Format).bytes_per_element;
+    } else if (kind == VIEW_KEY_UAV) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC d;
+        memcpy(&d, key.desc, sizeof(d));
+        if (d.ViewDimension != D3D12_UAV_DIMENSION_BUFFER || !d.Buffer.NumElements)
+            return false;
+        first = d.Buffer.FirstElement;
+        count = d.Buffer.NumElements;
+        elem_bytes = (d.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) ? 4u
+                     : d.Buffer.StructureByteStride               ? d.Buffer.StructureByteStride
+                                                                  : format_info(d.Format).bytes_per_element;
+    } else {
+        return false;
+    }
+    if (!elem_bytes)
+        return false;
+    *seg_out = (ID3D12Resource*)key.resource;
+    *off_out = first * elem_bytes;
+    *bytes_out = (u64)count * elem_bytes;
+    return true;
+}
+
 // What a live record keeps: a reference to the console resource and one to the desktop resource. False if
 // the console resource is being destroyed (the title released it while making a view of it).
 static bool hold_payload(const ViewKey& key) {
@@ -1048,6 +1088,10 @@ static bool hold_payload(const ViewKey& key) {
         return false;
     if (key.resource && !(key.view & VIEW_KEY_PERMANENT_RES))
         ((ID3D12Resource*)key.resource)->AddRef();
+    ID3D12Resource* pt_seg = nullptr;
+    u64 pt_off = 0, pt_bytes = 0;
+    if (view_key_pt_span(key, &pt_seg, &pt_off, &pt_bytes))
+        gpu_page_tables_segment_pin(pt_seg, pt_off, pt_bytes, true);
     return true;
 }
 
@@ -1056,6 +1100,10 @@ static bool hold_payload(const ViewKey& key) {
 // queue's lock in the same call that gives it its submission number, held back or not, and gpu_retire waits
 // for every number handed out.
 static void drop_payload(const ViewKey& key, bool used) {
+    ID3D12Resource* pt_seg = nullptr;
+    u64 pt_off = 0, pt_bytes = 0;
+    if (view_key_pt_span(key, &pt_seg, &pt_off, &pt_bytes))
+        gpu_page_tables_segment_pin(pt_seg, pt_off, pt_bytes, false);
     if (key.resource && !(key.view & VIEW_KEY_PERMANENT_RES)) {
         if (used)
             gpu_retire((IUnknown*)key.resource);
@@ -1278,7 +1326,7 @@ static bool prepare_shown_slot(ConsoleDescriptorHeap* heap, u32 desktop_index, u
 static u32 target_id_for_view(const ViewKey& key) {
     if (!(key.type_word & DESCRIPTOR_MARKER_IMAGE) || !key.keeper)
         return 0;
-    ViewKeyKind kind = (ViewKeyKind)(key.view & ~VIEW_KEY_PERMANENT_RES);
+    ViewKeyKind kind = (ViewKeyKind)(key.view & ~VIEW_KEY_FLAG_MASK);
     if (kind != VIEW_KEY_SRV && kind != VIEW_KEY_UAV)
         return 0;
     const ConsoleResource* res = (const ConsoleResource*)key.keeper;
@@ -1461,13 +1509,16 @@ void console_descriptor_cpu_handle(const DescriptorSlot& slot, D3D12_CPU_DESCRIP
         }
         ViewKey key;
         ID3D12Resource* leased = nullptr;
-        native_buffer_view_key(q0, q1, &key, &leased);
+        u64 pt_base = 0, pt_bytes = 0;
+        native_buffer_view_key(q0, q1, &key, &leased, &pt_base, &pt_bytes);
         u32 hash = view_key_hash(key);
         RecordTable* t = nullptr;
         u64 raw_id = 0;
         u64 id = acquire_or_create_record(slot.type, key, hash, &t, &raw_id);
         if (leased)
             leased->Release();
+        if (pt_base && pt_bytes)
+            gpu_page_tables_view_unpin(pt_base, pt_bytes);
         if (id) {
             set_record(slot.heap, slot.index, id);
             *out = record_descriptor(t, view_record_index(raw_id));
@@ -1565,6 +1616,10 @@ static void tick_record_table(RecordTable* t, u64 now, u32 max_rounds, u32 budge
             gpu_retire_batch(res_batch, res_count);
         for (u32 k = 0; k < n; k++) {
             const ViewKey& key = view_record_at(records, dead[k])->key;
+            ID3D12Resource* pt_seg = nullptr;
+            u64 pt_off = 0, pt_bytes = 0;
+            if (view_key_pt_span(key, &pt_seg, &pt_off, &pt_bytes))
+                gpu_page_tables_segment_pin(pt_seg, pt_off, pt_bytes, false);
             if (key.keeper)
                 console_release((void*)key.keeper);
         }
@@ -1830,6 +1885,56 @@ static inline bool seen_is_record(u64 records) {
     return records == SEEN_RECORD || records == SEEN_RECORD_IMAGE;
 }
 
+// Reuses NativeView::epoch (always 0 for native CBV/buffer slots) to note that this shader-visible slot
+// currently holds a page-table view pin over its [base, base + bytes) span.
+#define SEEN_EPOCH_PT_PINNED 1u
+
+static bool native_view_pt_span(const ConsoleDescriptorHeap::NativeView* seen, u64* base_out,
+                                u64* bytes_out) {
+    if (!seen || seen->epoch != SEEN_EPOCH_PT_PINNED || seen->records == SEEN_DATA ||
+        seen_is_record(seen->records))
+        return false;
+    const u64 raw_reach = 4ull << D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP;
+    u32 kind = native_buffer_kind(seen->address, seen->records);
+    if (kind != 0) {
+        u64 base = seen->address & NATIVE_CBV_ADDRESS_MASK;
+        u32 stride = (u32)(seen->address >> 48) & 0x3FFFu;
+        u32 recs = (u32)seen->records;
+        u64 bytes = stride ? (u64)recs * stride : (u64)recs;
+        if (bytes > raw_reach)
+            bytes = raw_reach;
+        if (!base || !bytes)
+            return false;
+        *base_out = base;
+        *bytes_out = bytes;
+        return true;
+    }
+    if ((seen->address >> 48) == 0 && (seen->records >> 32) == 0 && seen->address && seen->records) {
+        u64 bytes = seen->records * 16ull;
+        if (bytes > raw_reach)
+            bytes = raw_reach;
+        *base_out = seen->address;
+        *bytes_out = bytes;
+        return true;
+    }
+    return false;
+}
+
+static bool native_view_same_pt_span(const ConsoleDescriptorHeap::NativeView* seen, u64 new_base,
+                                     u64 new_bytes) {
+    u64 old_base = 0, old_bytes = 0;
+    return native_view_pt_span(seen, &old_base, &old_bytes) &&
+           pt_same_page_span(old_base, old_bytes, new_base, new_bytes);
+}
+
+static void native_view_release_pt_pin(ConsoleDescriptorHeap::NativeView* seen) {
+    u64 base = 0, bytes = 0;
+    if (native_view_pt_span(seen, &base, &bytes)) {
+        seen->epoch = 0;
+        gpu_page_tables_view_unpin(base, bytes);
+    }
+}
+
 static bool mirror_native_constant_buffer(ConsoleDescriptorHeap* heap, u32 desktop_index, const u8* console,
                                           u64 address, u64 records, u32 generation,
                                           DescriptorCopyBatch* batch = nullptr,
@@ -1950,6 +2055,8 @@ static bool mirror_native_constant_buffer(ConsoleDescriptorHeap* heap, u32 deskt
         desktop_index < heap->visible_count && *(const volatile u64*)&heap->shown[desktop_index] != 0)
         gpu_device()->CopyDescriptorsSimple(1, dst, null_data_descriptor(heap->desktop_type),
                                             heap->desktop_type);
+    bool new_is_pt = false;
+    bool keep_pin = false;
     if (have_window) {
         write_constant_buffer_view_translated(address, bytes, w, dst);
         if (escape_buffer) {
@@ -1967,17 +2074,23 @@ static bool mirror_native_constant_buffer(ConsoleDescriptorHeap* heap, u32 deskt
                        (unsigned long long)address, (unsigned long long)bytes);
             viewed = 0;
         }
-        write_constant_buffer_view(viewed, bytes, dst);
+        const u64 raw_reach = 4ull << D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP;
+        u64 clamped_bytes = bytes > raw_reach ? raw_reach : bytes;
+        keep_pin = seen && viewed && bytes && bytes / 4 <= 0xFFFFFFFFu &&
+                   native_view_same_pt_span(seen, viewed, clamped_bytes);
+        write_constant_buffer_view(viewed, bytes, dst, seen && !keep_pin, &new_is_pt);
     }
     write_shadow(heap, desktop_index, console, nullptr);
     queue_show_record(heap, desktop_index, 0, 0, 0, batch, psb, sb);
     if (seen) {
+        if (!new_is_pt || !keep_pin)
+            native_view_release_pt_pin(seen);
         seen->address = address;
         seen->records = records;
         seen->tail[0] = t0;
         seen->tail[1] = t1;
         seen->generation = generation;
-        seen->epoch = 0;
+        seen->epoch = new_is_pt ? SEEN_EPOCH_PT_PINNED : 0;
     }
     return true;
 }
@@ -2102,6 +2215,8 @@ static bool mirror_native_buffer(ConsoleDescriptorHeap* heap, u32 desktop_index,
         gpu_device()->CopyDescriptorsSimple(1, dst, null_data_descriptor(heap->desktop_type),
                                             heap->desktop_type);
     bool viewed = false;
+    bool new_is_pt = false;
+    bool keep_pin = false;
     if (have_window) {
         viewed = write_raw_buffer_view_translated(base, bytes, w, dst);
         if (escape_buffer) {
@@ -2111,7 +2226,8 @@ static bool mirror_native_buffer(ConsoleDescriptorHeap* heap, u32 desktop_index,
                 gpu_window_escape_buffer(escape_buffer, escape_base, escape_end);
         }
     } else {
-        viewed = write_raw_buffer_view(base, bytes, access, reads_window, dst);
+        keep_pin = seen && base && translate_bytes && native_view_same_pt_span(seen, base, translate_bytes);
+        viewed = write_raw_buffer_view(base, bytes, access, reads_window, dst, seen && !keep_pin, &new_is_pt);
     }
     if (!viewed && records != 0) {
         u8 shadow_console[CONSOLE_DESCRIPTOR_SIZE_RESOURCE];
@@ -2124,12 +2240,14 @@ static bool mirror_native_buffer(ConsoleDescriptorHeap* heap, u32 desktop_index,
     }
     queue_show_record(heap, desktop_index, 0, 0, 0, batch, psb, sb);
     if (seen) {
+        if (!(viewed && new_is_pt) || !keep_pin)
+            native_view_release_pt_pin(seen);
         seen->address = q0;
         seen->records = q1;
         seen->tail[0] = t0;
         seen->tail[1] = t1;
         seen->generation = generation;
-        seen->epoch = 0;
+        seen->epoch = (viewed && new_is_pt) ? SEEN_EPOCH_PT_PINNED : 0;
     }
     return true;
 }
@@ -2270,6 +2388,7 @@ static bool mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 deskto
     if (r && !psb && !show_record(heap, desktop_index, id, t, raw_id))
         r = nullptr;
     if (seen) {
+        native_view_release_pt_pin(seen);
         seen->address = id;
         seen->records = (type_word & DESCRIPTOR_MARKER_IMAGE) ? SEEN_RECORD_IMAGE : SEEN_RECORD;
         if (heap->stride >= CONSOLE_DESCRIPTOR_SIZE_RESOURCE)
@@ -2340,6 +2459,7 @@ static bool mirror_data_slot_fp(ConsoleDescriptorHeap* heap, u32 slot, u32 deskt
     if (null_view && seen->address == fingerprint)
         return false;
     if (seen) {
+        native_view_release_pt_pin(seen);
         seen->address = fingerprint;
         seen->records = SEEN_DATA;
         seen->generation = 1;
@@ -2453,6 +2573,7 @@ void console_descriptor_write_record(const DescriptorSlot& slot, const ViewKey& 
                 if (heap->shadow_cpu)
                     write_shadow(heap, index, console_snap, shown_id ? key.bits : nullptr);
                 if (seen) {
+                    native_view_release_pt_pin(seen);
                     seen->address = shown_id;
                     seen->records =
                         (key.type_word & DESCRIPTOR_MARKER_IMAGE) ? SEEN_RECORD_IMAGE : SEEN_RECORD;
@@ -2524,6 +2645,9 @@ void console_descriptor_write_cbv(const DescriptorSlot& slot, u64 cbv_addr, u64 
                                                     slot.type);
             GpuAddress w;
             bool w_escaped = false;
+            bool used_window = false;
+            bool new_is_pt = false;
+            bool keep_pin = false;
             if (cbv_size && gpu_page_tables_is_window(cbv_addr, cbv_size) &&
                 gpu_window_find(cbv_addr, &w, &w_escaped)) {
                 if (cbv_size <= w.available) {
@@ -2534,29 +2658,34 @@ void console_descriptor_write_cbv(const DescriptorSlot& slot, u64 cbv_addr, u64 
                         else
                             gpu_window_escape_buffer(w.buffer, cbv_addr, cbv_addr + w.available);
                     }
-                } else {
-                    if (!w.permanent && w.buffer)
-                        w.buffer->Release();
-                    write_constant_buffer_view(cbv_addr, cbv_size, slot.visible_cpu);
+                    used_window = true;
+                } else if (!w.permanent && w.buffer) {
+                    w.buffer->Release();
                 }
-            } else {
-                write_constant_buffer_view(cbv_addr, cbv_size, slot.visible_cpu);
+            }
+            if (!used_window) {
+                const u64 raw_reach = 4ull << D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP;
+                u64 clamped_bytes = cbv_size > raw_reach ? raw_reach : cbv_size;
+                keep_pin = seen && cbv_addr && cbv_size && cbv_size / 4 <= 0xFFFFFFFFu &&
+                           native_view_same_pt_span(seen, cbv_addr, clamped_bytes);
+                write_constant_buffer_view(cbv_addr, cbv_size, slot.visible_cpu, seen && !keep_pin,
+                                           &new_is_pt);
             }
             write_shadow(heap, index, console_snap, nullptr);
             show_record(heap, index, 0);
             if (seen) {
+                if (!new_is_pt || !keep_pin)
+                    native_view_release_pt_pin(seen);
                 seen->address = masked_addr;
                 seen->records = masked_recs;
                 if (heap->stride >= CONSOLE_DESCRIPTOR_SIZE_RESOURCE)
                     memcpy(seen->tail, console_snap + 16, 16);
                 seen->generation = window_gen;
-                seen->epoch = 0;
+                seen->epoch = new_is_pt ? SEEN_EPOCH_PT_PINNED : 0;
             }
         } else {
-            if (seen) {
+            if (seen)
                 seen->generation = 0;
-                seen->epoch = 0;
-            }
             mirror_native_constant_buffer(heap, index, console_snap, masked_addr, masked_recs, window_gen);
         }
     }
@@ -2564,7 +2693,8 @@ void console_descriptor_write_cbv(const DescriptorSlot& slot, u64 cbv_addr, u64 
 }
 
 void console_descriptor_write_native_buffer(const DescriptorSlot& slot, u64 q0, u64 q1,
-                                            const GpuAddress* pretranslated, u32 pretranslated_gen) {
+                                            const GpuAddress* pretranslated, u32 pretranslated_gen,
+                                            bool pretranslated_is_pt) {
     ConsoleDescriptorHeap* heap = slot.heap;
     u32 index = slot.index;
     u64 native[2] = {q0, q1};
@@ -2598,32 +2728,66 @@ void console_descriptor_write_native_buffer(const DescriptorSlot& slot, u64 q0, 
                 seen->tail[1] = t1;
             }
         } else if (pretranslated && window_gen == pretranslated_gen) {
-            if ((!seen || !seen->generation || seen->records == SEEN_RECORD_IMAGE) && heap->shown &&
-                index < heap->visible_count && *(const volatile u64*)&heap->shown[index] != 0)
-                gpu_device()->CopyDescriptorsSimple(1, slot.visible_cpu, null_data_descriptor(slot.type),
-                                                    slot.type);
             u64 base = q0 & NATIVE_CBV_ADDRESS_MASK;
             u32 stride = (u32)(q0 >> 48) & 0x3FFFu;
             u32 records = (u32)q1;
             u64 bytes = stride ? (u64)records * stride : (u64)records;
-            bool viewed = write_raw_buffer_view_translated(base, bytes, *pretranslated, slot.visible_cpu);
-            if (!viewed && records != 0) {
-                u8 shadow_console[CONSOLE_DESCRIPTOR_SIZE_RESOURCE];
-                memcpy(shadow_console, console_snap, sizeof(shadow_console));
-                u64 zero_q1 = (u64)native_buffer_make_tag(q0, 0, kind) << 32;
-                memcpy(shadow_console + 8, &zero_q1, sizeof(zero_q1));
-                write_shadow(heap, index, shadow_console, nullptr);
-            } else {
-                write_shadow(heap, index, console_snap, nullptr);
+            const u64 raw_reach = 4ull << D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP;
+            u64 translate_bytes = bytes > raw_reach ? raw_reach : bytes;
+            bool keep_pin = false;
+            bool acquired_pin = false;
+            bool fallback_mirror = false;
+            if (seen && pretranslated_is_pt && base && translate_bytes) {
+                if (native_view_same_pt_span(seen, base, translate_bytes)) {
+                    keep_pin = true;
+                } else {
+                    GpuAccess access = kind == NATIVE_BUF_KIND_UAV ? GPU_WRITE : GPU_READ;
+                    if (gpu_page_tables_try_pin(base, translate_bytes, access))
+                        acquired_pin = true;
+                    else
+                        fallback_mirror = true;
+                }
             }
-            show_record(heap, index, 0);
-            if (seen) {
-                seen->address = q0;
-                seen->records = q1;
-                seen->tail[0] = t0;
-                seen->tail[1] = t1;
-                seen->generation = window_gen;
-                seen->epoch = 0;
+            if (fallback_mirror) {
+                mirror_native_buffer(heap, index, console_snap, q0, q1, kind, window_gen);
+            } else {
+                if ((!seen || !seen->generation || seen->records == SEEN_RECORD_IMAGE) && heap->shown &&
+                    index < heap->visible_count && *(const volatile u64*)&heap->shown[index] != 0)
+                    gpu_device()->CopyDescriptorsSimple(1, slot.visible_cpu, null_data_descriptor(slot.type),
+                                                        slot.type);
+                bool viewed = write_raw_buffer_view_translated(base, bytes, *pretranslated, slot.visible_cpu);
+                if (!viewed && records != 0) {
+                    u8 shadow_console[CONSOLE_DESCRIPTOR_SIZE_RESOURCE];
+                    memcpy(shadow_console, console_snap, sizeof(shadow_console));
+                    u64 zero_q1 = (u64)native_buffer_make_tag(q0, 0, kind) << 32;
+                    memcpy(shadow_console + 8, &zero_q1, sizeof(zero_q1));
+                    write_shadow(heap, index, shadow_console, nullptr);
+                } else {
+                    write_shadow(heap, index, console_snap, nullptr);
+                }
+                show_record(heap, index, 0);
+                if (seen) {
+                    if (viewed && (keep_pin || acquired_pin)) {
+                        if (acquired_pin)
+                            native_view_release_pt_pin(seen);
+                        seen->address = q0;
+                        seen->records = q1;
+                        seen->tail[0] = t0;
+                        seen->tail[1] = t1;
+                        seen->generation = window_gen;
+                        seen->epoch = SEEN_EPOCH_PT_PINNED;
+                    } else {
+                        if (acquired_pin)
+                            gpu_page_tables_view_unpin(base, translate_bytes);
+                        native_view_release_pt_pin(seen);
+                        seen->address = q0;
+                        seen->records = q1;
+                        seen->tail[0] = t0;
+                        seen->tail[1] = t1;
+                        seen->generation = window_gen;
+                        seen->epoch = 0;
+                    }
+                }
             }
         } else {
             mirror_native_buffer(heap, index, console_snap, q0, q1, kind, window_gen);
@@ -3327,7 +3491,11 @@ static void descriptor_heap_destroy(void* object) {
     gpu_retire(heap->cpu);
     gpu_retire(heap->visible);
     release_shadow(heap);
-    free(heap->native);
+    if (heap->native) {
+        for (u32 i = 0; i < heap->visible_count; i++)
+            native_view_release_pt_pin(&heap->native[i]);
+        free(heap->native);
+    }
     free(heap->relocation_owned);
     if (heap->slot_locks)
         _aligned_free(heap->slot_locks);

@@ -42,14 +42,32 @@ void gpu_page_tables_init();
 // mapping change). Tracked root/bundle paths leave it false and consume the lease into the segment.
 // `reads_window`: on a GPU_READ translation, CPU-accessible memory that prefers windows is routed to a
 // coherent GPU window (as for GPU_WRITE) without marking non-windowable page-table tiles writable.
+// `pin_view`: for persistent descriptor-heap buffer views, atomically increments per-page view refcounts
+// when served by a page-table segment (setting `*out_pt_pinned = true`). Unpinned pages return to unrouted
+// state once unmapped so recycled streaming VAs are not re-tiled on subsequent texture mappings.
+// `route_pin`: for non-descriptor baked translations (root/copy/vertex/indirect/resource ranges, raw
+// shader pointers), sets the sticky PT_ENTRY_ROUTE_PIN on every page served: such pages keep the
+// pre-reclaim armed (EMPTY/STALE) behaviour across unmap/remap cycles, whatever descriptor pins say.
 bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, bool* out_page_table = nullptr,
-                   bool escape_window = false, bool reads_window = false);
+                   bool escape_window = false, bool reads_window = false, bool pin_view = false,
+                   bool* out_pt_pinned = nullptr, bool route_pin = false);
+
+// Releases a per-page view pin acquired via gpu_translate(..., pin_view = true) over [address, address + size).
+void gpu_page_tables_view_unpin(u64 address, u64 size);
+
+// Lock-free Dekker attempt to pin [address, address + size) if every page is already ready for `access`.
+// Returns true if the pin was acquired and verified; returns false (with no pin held) otherwise.
+bool gpu_page_tables_try_pin(u64 address, u64 size, GpuAccess access);
+
+// Increments (`add`) or decrements (`!add`) per-page view pins on `segment_buffer` over [offset, offset + size).
+void gpu_page_tables_segment_pin(ID3D12Resource* segment_buffer, u64 offset, u64 size, bool add);
 
 // Translates an address whose access has no stated size (root descriptors): windows reach the rest of
 // their block anyway; through the page tables, the pages up to `reach` bytes on are mapped too, as far as
 // the title's range goes.
 bool gpu_translate_reach(u64 address, u64 reach, GpuAccess access, GpuAddress* out,
-                         bool escape_window = false);
+                         bool escape_window = false, bool route_pin = false,
+                         bool* out_page_table = nullptr);
 
 // Before a title submission on `queue`: maps pages translated since the last one and uploads what the
 // CPU wrote, on the page tables' own queue, which `queue` then waits for, and takes from the CPU the
