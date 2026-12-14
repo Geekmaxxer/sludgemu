@@ -9,23 +9,29 @@
 #define OOM_RETRY_MAX_MS   10000 // and at most this long for memory to free up
 #define REPORT_INTERVAL_MS 10000
 
-bool pipeline_compile_fits(u64 available, u32 running, u64 reserve, u64 floor) {
-    u64 reserved = (u64)running * reserve;
-    return available > reserved && available - reserved >= floor;
+u64 pipeline_compile_reserve(bool compute, u64 dxil_bytes) {
+    u64 reserve = dxil_bytes * KiB(3);
+    return compute || reserve > PIPELINE_COMPILE_RESERVE ? PIPELINE_COMPILE_RESERVE : reserve;
 }
 
-bool pipeline_compile_admissible(u64 available, u32 running, u64 reserve, u64 floor, u32 priority, u64 rank,
-                                 u32 others_wanted, u64 oldest_held, u32 past_memory) {
+bool pipeline_compile_fits(u64 available, u64 reserved, u64 reserve, u32 priority) {
+    u64 floor = priority == COMPILE_AHEAD ? PIPELINE_COMPILE_FLOOR : PIPELINE_COMPILE_FLOOR_WANTED;
+    return available >= reserved + reserve + floor;
+}
+
+bool pipeline_compile_admissible(u64 available, u32 running, u64 reserved, u64 reserve, u32 priority,
+                                 u64 rank, u32 others_wanted, u64 oldest_held, u32 past_memory) {
     if (priority == COMPILE_AHEAD && others_wanted)
         return false;
-    if (running == 0 || pipeline_compile_fits(available, running, reserve, floor))
+    if (running == 0 || pipeline_compile_fits(available, reserved, reserve, priority))
         return true;
     return priority == COMPILE_HELD && rank < oldest_held && past_memory == 0;
 }
 
 static SRWLOCK g_lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE g_changed = CONDITION_VARIABLE_INIT;
-static u32 g_running; // compiles under way
+static u32 g_running;  // compiles under way
+static u64 g_reserved; // what they are assumed to take together
 // The ranks of the COMPILE_HELD ones among them (as they were when admitted): one per thread at most.
 #define MAX_HELD_RUNNING 64
 static u64 g_held_ranks[MAX_HELD_RUNNING];
@@ -89,7 +95,7 @@ static BOOL CALLBACK alloc_tls(PINIT_ONCE, void*, void**) {
     return TRUE;
 }
 
-void pipeline_compile_begin(u32 (*priority)(void* context, u64* rank), void* context) {
+void pipeline_compile_begin(u64 reserve, u32 (*priority)(void* context, u64* rank), void* context) {
     InitOnceExecuteOnce(&g_tls_once, alloc_tls, nullptr, nullptr);
     bool deferred = false, counted = false;
     u32 now = COMPILE_AHEAD;
@@ -106,10 +112,9 @@ void pipeline_compile_begin(u32 (*priority)(void* context, u64* rank), void* con
         }
         u32 others = g_wanted_waiting - (counted ? 1 : 0);
         u64 available = available_memory();
-        if (pipeline_compile_admissible(available, g_running, PIPELINE_COMPILE_RESERVE, PIPELINE_COMPILE_FLOOR,
-                                        now, rank, others, oldest_held(), g_past_memory)) {
-            past = g_running != 0 &&
-                   !pipeline_compile_fits(available, g_running, PIPELINE_COMPILE_RESERVE, PIPELINE_COMPILE_FLOOR);
+        if (pipeline_compile_admissible(available, g_running, g_reserved, reserve, now, rank, others,
+                                        oldest_held(), g_past_memory)) {
+            past = g_running != 0 && !pipeline_compile_fits(available, g_reserved, reserve, now);
             break;
         }
         if (!deferred) {
@@ -125,6 +130,7 @@ void pipeline_compile_begin(u32 (*priority)(void* context, u64* rank), void* con
             WakeAllConditionVariable(&g_changed); // compiles made ahead may go on
     }
     g_running++;
+    g_reserved += reserve;
     g_past_memory += past;
     bool held = now == COMPILE_HELD && g_held_running < MAX_HELD_RUNNING;
     if (held)
@@ -134,11 +140,12 @@ void pipeline_compile_begin(u32 (*priority)(void* context, u64* rank), void* con
         TlsSetValue(g_held_tls, (void*)(uintptr_t)((held ? rank + 1 : 0) | (past ? PAST_MEMORY_BIT : 0)));
 }
 
-void pipeline_compile_end() {
+void pipeline_compile_end(u64 reserve) {
     u64 noted = g_held_tls != TLS_OUT_OF_INDEXES ? (u64)(uintptr_t)TlsGetValue(g_held_tls) : 0;
     u64 held = noted & ~PAST_MEMORY_BIT;
     AcquireSRWLockExclusive(&g_lock);
     g_running--;
+    g_reserved -= reserve;
     if (noted & PAST_MEMORY_BIT)
         g_past_memory--;
     for (u32 i = 0; held && i < g_held_running; i++) {

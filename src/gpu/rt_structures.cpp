@@ -13,31 +13,42 @@
 #include "shaders/rt_node_copy_cs.h"
 #include "shaders/rt_vertices_cs.h"
 
-// Structures are suballocated from buffers of BLOCK_BYTES; larger ones get a buffer of their own.
-#define BLOCK_BYTES     (64ull << 20)
-#define OWN_BUFFER_FROM (16ull << 20)
-#define ALIGNMENT       D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT
+// Structures are suballocated from buffers of RT_BLOCK_BYTES; larger ones get a buffer of their own.
+#define ALIGNMENT D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT
 
 // Bottom-level structures' stand-in nodes (SHADER_RT_NODE_BYTES in shader/translate.h) are suballocated
-// from buffers of BLOCK_BYTES too, which title code reads at title GPU addresses no title memory has: block
-// k at NODE_ARENA_BASE + k * BLOCK_BYTES, mapped in the address directory. The range is reserved in the
-// process, so nothing lands there; node memory of more than a block isn't made.
+// from buffers of RT_BLOCK_BYTES (lower NODE_POOL_BLOCKS slots) or given exact 64 KiB-aligned buffers of
+// their own (upper NODE_OWN_BYTES slice), mapped in the address directory below 1 TiB. The range is
+// reserved in the process so nothing else lands there.
 #define NODE_ARENA_BASE  0xFF00000000ull // below the directory's 1 TiB
 #define NODE_ARENA_BYTES (4ull << 30)
-#define NODE_BLOCKS      (NODE_ARENA_BYTES / BLOCK_BYTES)
+#define NODE_POOL_BLOCKS 224u
+#define NODE_OWN_BASE    (NODE_ARENA_BASE + (u64)NODE_POOL_BLOCKS * RT_BLOCK_BYTES)
+#define NODE_OWN_BYTES   (NODE_ARENA_BYTES - (u64)NODE_POOL_BLOCKS * RT_BLOCK_BYTES)
+
+static_assert(RT_OWN_BUFFER_FROM <= RT_BLOCK_BYTES, "RT_OWN_BUFFER_FROM must fit in a block");
+static_assert((NODE_ARENA_BYTES % RT_BLOCK_BYTES) == 0,
+              "NODE_ARENA_BYTES must be a multiple of RT_BLOCK_BYTES");
+static_assert((u64)NODE_POOL_BLOCKS * RT_BLOCK_BYTES < NODE_ARENA_BYTES,
+              "NODE_POOL_BLOCKS must leave room for NODE_OWN_BYTES");
+static_assert((NODE_OWN_BYTES % (1ull << SHADER_DIRECTORY_PAGE_SHIFT)) == 0,
+              "NODE_OWN_BYTES must be directory-page aligned");
 
 enum HeapKind : u8 { HEAP_STRUCTURES, HEAP_NODES };
 
-struct Range {
-    u64 offset;
-    u64 bytes;
-};
-
 struct Block {
     ID3D12Resource* buffer;
-    u64 address;       // desktop GPU address
-    u64 title;         // node blocks: their title GPU address
-    Array<Range> free; // by offset, none adjacent
+    u64 address;         // desktop GPU address
+    u64 title;           // node blocks: their title GPU address
+    Array<RtRange> free; // by offset, none adjacent
+    u8 size_class;       // 0: small (< RT_MEDIUM_CLASS_FROM), 1: medium
+};
+
+struct RetiringNodeOwn {
+    ID3D12Resource* buffer;
+    u64 offset;
+    u64 bytes;
+    GpuRetirePoint point;
 };
 
 // Memory a dropped structure held, free once the GPU passes `point`. Dropped structures wait in `dropped`
@@ -61,6 +72,9 @@ struct Dropped {
     u32 node_block;
     u64 node_offset;
     u64 node_bytes;
+    ID3D12Resource* node_own;
+    u64 node_own_offset;
+    u64 node_own_bytes;
     u32 lease_index; // pool slot of the dropped structure (its ranges defer to its refcount)
     u32 lease_gen;
 };
@@ -73,8 +87,12 @@ struct Structure {
     ID3D12Resource* own; // its own buffer, or null: in block `block` at `offset`
     u32 block;
     u64 offset;
-    RtNodes nodes; // bottom-level: its stand-in nodes (none: 0 bytes), in node block `node_block`
+    RtNodes
+        nodes; // bottom-level: its stand-in nodes (none: 0 bytes), in node block `node_block` or `node_own`
     u32 node_block;
+    ID3D12Resource* node_own;
+    u64 node_own_offset;
+    u64 node_own_bytes;
     bool top;
     u32 lease_index; // its slot in the lease pool (RtLeaseEntry in rt_structures.h)
 };
@@ -88,6 +106,8 @@ static struct {
     SRWLOCK lock;
     Array<Block> blocks[2]; // by HeapKind
     bool arena_reserved;    // NODE_ARENA_BASE's range, once
+    Array<RtRange> node_own_free;
+    Array<RetiringNodeOwn> retiring_node_own;
     Array<Retiring> retiring;
     Array<Dropped> dropped;
     Array<Structure> structures; // by title address, none overlapping
@@ -150,30 +170,26 @@ static ID3D12Resource* create_structure_buffer(u64 bytes) {
     return buffer;
 }
 
-// A node block (the `index`th): a buffer of BLOCK_BYTES that passes write and title code reads, mapped in the
-// address directory at its title address. Null (logged) without memory or the arena's range. Lock held.
-static ID3D12Resource* create_node_block(u32 index, u64* title) {
-    if (index >= NODE_BLOCKS) {
+static bool ensure_node_arena_locked() {
+    if (g_rt.arena_reserved)
+        return true;
+    if (!VirtualAlloc((void*)NODE_ARENA_BASE, NODE_ARENA_BYTES, MEM_RESERVE, PAGE_NOACCESS)) {
         LOG_W_ONCE("gpu",
-                   "acceleration structure hit data takes all of its %llu MiB; title code finds none for "
-                   "further structures",
-                   (unsigned long long)(NODE_ARENA_BYTES >> 20));
-        return nullptr;
+                   "the address range for acceleration structure hit data is taken (%lu); title code "
+                   "finds none",
+                   GetLastError());
+        return false;
     }
-    if (!g_rt.arena_reserved) {
-        if (!VirtualAlloc((void*)NODE_ARENA_BASE, NODE_ARENA_BYTES, MEM_RESERVE, PAGE_NOACCESS)) {
-            LOG_W_ONCE("gpu",
-                       "the address range for acceleration structure hit data is taken (%lu); title code "
-                       "finds none",
-                       GetLastError());
-            return nullptr;
-        }
-        g_rt.arena_reserved = true;
-    }
+    g_rt.arena_reserved = true;
+    g_rt.node_own_free.push({0, NODE_OWN_BYTES});
+    return true;
+}
+
+static ID3D12Resource* create_node_buffer(u64 bytes) {
     D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT};
     D3D12_RESOURCE_DESC1 desc = {};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    desc.Width = BLOCK_BYTES;
+    desc.Width = bytes;
     desc.Height = 1;
     desc.DepthOrArraySize = 1;
     desc.MipLevels = 1;
@@ -187,43 +203,39 @@ static ID3D12Resource* create_node_block(u32 index, u64* title) {
     if (FAILED(hr)) {
         if (!gpu_device_lost(hr))
             LOG_E("gpu", "cannot make %llu MiB for acceleration structure hit data (0x%08lx)",
-                  (unsigned long long)(BLOCK_BYTES >> 20), (unsigned long)hr);
+                  (unsigned long long)(bytes >> 20), (unsigned long)hr);
         return nullptr;
     }
     gpu_set_name(buffer, "acceleration structure hit data");
-    *title = NODE_ARENA_BASE + index * BLOCK_BYTES;
-    for (u64 page = 0; page < BLOCK_BYTES; page += 1ull << SHADER_DIRECTORY_PAGE_SHIFT)
+    return buffer;
+}
+
+// A node block (the `index`th): a buffer of RT_BLOCK_BYTES that passes write and title code reads, mapped in
+// the address directory at its title address. Null (logged) without memory or the arena's range. Lock held.
+static ID3D12Resource* create_node_block(u32 index, u64* title) {
+    if (index >= NODE_POOL_BLOCKS) {
+        LOG_W_ONCE("gpu",
+                   "acceleration structure hit data takes all of its %llu MiB; title code finds none for "
+                   "further structures",
+                   (unsigned long long)((u64)NODE_POOL_BLOCKS * (RT_BLOCK_BYTES >> 20)));
+        return nullptr;
+    }
+    if (!ensure_node_arena_locked())
+        return nullptr;
+    ID3D12Resource* buffer = create_node_buffer(RT_BLOCK_BYTES);
+    if (!buffer)
+        return nullptr;
+    *title = NODE_ARENA_BASE + (u64)index * RT_BLOCK_BYTES;
+    for (u64 page = 0; page < RT_BLOCK_BYTES; page += 1ull << SHADER_DIRECTORY_PAGE_SHIFT)
         gpu_directory_set(*title + page, buffer, page);
     return buffer;
 }
 
 // --- block memory ------------------------------------------------------------------------------------
 
-// Gives a range back to its block's free list, joined with its neighbours. Lock held.
-static void free_range(Block& b, u64 offset, u64 bytes) {
-    u32 i = 0;
-    while (i < b.free.count && b.free[i].offset < offset)
-        i++;
-    bool joins_before = i > 0 && b.free[i - 1].offset + b.free[i - 1].bytes == offset;
-    bool joins_after = i < b.free.count && offset + bytes == b.free[i].offset;
-    if (joins_before && joins_after) {
-        b.free[i - 1].bytes += bytes + b.free[i].bytes;
-        memmove(&b.free[i], &b.free[i + 1], (b.free.count - i - 1) * sizeof(Range));
-        b.free.count--;
-    } else if (joins_before) {
-        b.free[i - 1].bytes += bytes;
-    } else if (joins_after) {
-        b.free[i].offset = offset;
-        b.free[i].bytes += bytes;
-    } else {
-        b.free.grow(1);
-        memmove(&b.free[i + 1], &b.free[i], (b.free.count - 1 - i) * sizeof(Range));
-        b.free[i] = {offset, bytes};
-    }
-}
-
-// Releases empty 64 MiB blocks of `heap` beyond RT_EMPTY_BLOCK_SPARES lowest-index spares. Slot indices
-// stay stable (vacated slots have `buffer == nullptr`) so existing block indices remain valid. Lock held.
+// Releases empty RT_BLOCK_BYTES blocks of `heap` beyond RT_EMPTY_BLOCK_SPARES lowest-index spares. Slot
+// indices stay stable (vacated slots have `buffer == nullptr`) so existing block indices remain valid. Lock
+// held.
 static void reclaim_empty_blocks(HeapKind heap) {
     Array<Block>& blocks = g_rt.blocks[heap];
     u32 spares_kept = 0;
@@ -231,11 +243,11 @@ static void reclaim_empty_blocks(HeapKind heap) {
         Block& b = blocks[bi];
         bool live = b.buffer != nullptr;
         bool empty = live && rt_block_is_empty(b.free.count, b.free.count ? b.free[0].offset : 0,
-                                               b.free.count ? b.free[0].bytes : 0, BLOCK_BYTES);
+                                               b.free.count ? b.free[0].bytes : 0, RT_BLOCK_BYTES);
         if (!rt_block_should_reclaim(live, empty, &spares_kept, RT_EMPTY_BLOCK_SPARES))
             continue;
         if (heap == HEAP_NODES) {
-            for (u64 page = 0; page < BLOCK_BYTES; page += 1ull << SHADER_DIRECTORY_PAGE_SHIFT)
+            for (u64 page = 0; page < RT_BLOCK_BYTES; page += 1ull << SHADER_DIRECTORY_PAGE_SHIFT)
                 gpu_directory_set(b.title + page, nullptr, 0);
         }
         gpu_retire(b.buffer);
@@ -243,18 +255,18 @@ static void reclaim_empty_blocks(HeapKind heap) {
         b.address = 0;
         b.title = 0;
         b.free.clear();
-        g_rt.bytes -= BLOCK_BYTES;
+        g_rt.bytes -= RT_BLOCK_BYTES;
     }
 }
 
-// Ranges the GPU is done with go back to their blocks. Lock held.
+// Ranges the GPU is done with go back to their blocks / pools. Lock held.
 static void collect_retired() {
     u32 kept = 0;
     bool freed[2] = {false, false};
     for (u32 i = 0; i < g_rt.retiring.count; i++) {
         Retiring& r = g_rt.retiring[i];
         if (gpu_retire_point_reached(r.point)) {
-            free_range(g_rt.blocks[r.heap][r.block], r.offset, r.bytes);
+            rt_range_free(g_rt.blocks[r.heap][r.block].free, r.offset, r.bytes);
             freed[r.heap] = true;
         } else {
             g_rt.retiring[kept++] = r;
@@ -265,30 +277,84 @@ static void collect_retired() {
         reclaim_empty_blocks(HEAP_STRUCTURES);
     if (freed[HEAP_NODES])
         reclaim_empty_blocks(HEAP_NODES);
+
+    u32 kept_no = 0;
+    for (u32 i = 0; i < g_rt.retiring_node_own.count; i++) {
+        RetiringNodeOwn& rn = g_rt.retiring_node_own[i];
+        if (gpu_retire_point_reached(rn.point)) {
+            for (u64 page = 0; page < rn.bytes; page += 1ull << SHADER_DIRECTORY_PAGE_SHIFT)
+                gpu_directory_set(NODE_OWN_BASE + rn.offset + page, nullptr, 0);
+            gpu_retire(rn.buffer);
+            g_rt.bytes -= rn.bytes;
+            rt_range_free(g_rt.node_own_free, rn.offset, rn.bytes);
+        } else {
+            g_rt.retiring_node_own[kept_no++] = rn;
+        }
+    }
+    g_rt.retiring_node_own.count = kept_no;
 }
 
-// `bytes` (aligned) from a block of `heap`, the first range that holds them; a new block if none does. Lock
-// held.
+static bool create_own_node_buffer(u64 node_bytes, ID3D12Resource** out_buf, u64* out_off, u64* out_bytes,
+                                   RtNodes* out_nodes) {
+    if (!node_bytes || node_bytes > NODE_OWN_BYTES)
+        return false;
+    if (!ensure_node_arena_locked())
+        return false;
+    collect_retired();
+    const u64 page_size = 1ull << SHADER_DIRECTORY_PAGE_SHIFT;
+    u64 page_bytes = (node_bytes + page_size - 1) & ~(page_size - 1);
+    u64 off = 0;
+    if (!rt_range_alloc_best_fit(g_rt.node_own_free, page_bytes, &off))
+        return false;
+    ID3D12Resource* buffer = create_node_buffer(page_bytes);
+    if (!buffer) {
+        rt_range_free(g_rt.node_own_free, off, page_bytes);
+        return false;
+    }
+    u64 title = NODE_OWN_BASE + off;
+    for (u64 page = 0; page < page_bytes; page += page_size)
+        gpu_directory_set(title + page, buffer, page);
+    g_rt.bytes += page_bytes;
+    *out_buf = buffer;
+    *out_off = off;
+    *out_bytes = page_bytes;
+    *out_nodes = {title, buffer->GetGPUVirtualAddress(), node_bytes};
+    return true;
+}
+
+// `bytes` (aligned) from a block of `heap`, segregating small and medium classes and packing low-index
+// blocks tightly so higher-index blocks drain empty and reclaim. Lock held.
 static bool block_alloc(HeapKind heap, u64 bytes, u32* block, u64* offset) {
     collect_retired();
+    u8 cls = rt_block_size_class(bytes);
     Array<Block>& blocks = g_rt.blocks[heap];
     for (u32 pass = 0; pass < 2; pass++) {
+        // First pass over blocks: non-empty blocks of the same size class, ascending index, tightest fit.
+        for (u32 bi = 0; bi < blocks.count; bi++) {
+            Block& b = blocks[bi];
+            if (!b.buffer || b.size_class != cls)
+                continue;
+            bool empty = rt_block_is_empty(b.free.count, b.free.count ? b.free[0].offset : 0,
+                                           b.free.count ? b.free[0].bytes : 0, RT_BLOCK_BYTES);
+            if (empty)
+                continue;
+            if (rt_range_alloc_best_fit(b.free, bytes, offset)) {
+                *block = bi;
+                return true;
+            }
+        }
+        // Second: adopt an existing empty spare block (any class) before allocating a new one.
         for (u32 bi = 0; bi < blocks.count; bi++) {
             Block& b = blocks[bi];
             if (!b.buffer)
                 continue;
-            for (u32 i = 0; i < b.free.count; i++) {
-                Range& r = b.free[i];
-                if (r.bytes < bytes)
-                    continue;
+            bool empty = rt_block_is_empty(b.free.count, b.free.count ? b.free[0].offset : 0,
+                                           b.free.count ? b.free[0].bytes : 0, RT_BLOCK_BYTES);
+            if (!empty)
+                continue;
+            b.size_class = cls;
+            if (rt_range_alloc_best_fit(b.free, bytes, offset)) {
                 *block = bi;
-                *offset = r.offset;
-                r.offset += bytes;
-                r.bytes -= bytes;
-                if (!r.bytes) {
-                    memmove(&b.free[i], &b.free[i + 1], (b.free.count - i - 1) * sizeof(Range));
-                    b.free.count--;
-                }
                 return true;
             }
         }
@@ -303,7 +369,7 @@ static bool block_alloc(HeapKind heap, u64 bytes, u32* block, u64* offset) {
         }
         u64 title = 0;
         ID3D12Resource* buffer =
-            heap == HEAP_NODES ? create_node_block(slot, &title) : create_structure_buffer(BLOCK_BYTES);
+            heap == HEAP_NODES ? create_node_block(slot, &title) : create_structure_buffer(RT_BLOCK_BYTES);
         if (!buffer)
             return false;
         Block* b = nullptr;
@@ -317,8 +383,9 @@ static bool block_alloc(HeapKind heap, u64 bytes, u32* block, u64* offset) {
         b->buffer = buffer;
         b->address = buffer->GetGPUVirtualAddress();
         b->title = title;
-        b->free.push({0, BLOCK_BYTES});
-        g_rt.bytes += BLOCK_BYTES;
+        b->size_class = cls;
+        b->free.push({0, RT_BLOCK_BYTES});
+        g_rt.bytes += RT_BLOCK_BYTES;
     }
     return false;
 }
@@ -371,12 +438,23 @@ static void finish_drop(u32 i) {
     RtLeaseEntry& leased = g_rt.lease_pool[s.lease_index];
     RtLease token = {s.lease_index, leased.gen};
     rt_lease_pool_drop(g_rt.lease_pool, token);
-    Dropped d = {HEAP_STRUCTURES, s.block, s.offset, s.capacity, s.own, 0, 0, 0, s.lease_index, leased.gen};
-    if (s.nodes.bytes) {
+    Dropped d = {};
+    d.heap = HEAP_STRUCTURES;
+    d.block = s.block;
+    d.offset = s.offset;
+    d.bytes = s.capacity;
+    d.own = s.own;
+    if (s.node_own) {
+        d.node_own = s.node_own;
+        d.node_own_offset = s.node_own_offset;
+        d.node_own_bytes = s.node_own_bytes;
+    } else if (s.nodes.bytes) {
         d.node_block = s.node_block;
         d.node_offset = s.nodes.desktop - g_rt.blocks[HEAP_NODES][s.node_block].address;
         d.node_bytes = s.nodes.bytes;
     }
+    d.lease_index = s.lease_index;
+    d.lease_gen = leased.gen;
     g_rt.dropped.push(d);
     InterlockedIncrement(&g_rt_pending_count);
     memmove(&g_rt.structures[i], &g_rt.structures[i + 1],
@@ -488,12 +566,12 @@ bool rt_structure_target(ID3D12GraphicsCommandList2* list, u64 address, u64 titl
         // no neighbour: title_bytes grown over the next structure would break the sorted, non-overlapping
         // order both this scan and the mapping listener rely on. Growing into a neighbour instead falls
         // through: the drops below take this structure and every one it covers, as for a new structure.
-        bool grows_over_next = i + 1 < g_rt.structures.count &&
-                               rt_structure_overlaps_range(g_rt.structures[i + 1].address,
-                                                         g_rt.structures[i + 1].title_bytes, address,
-                                                         rt_structure_end(address, title_bytes));
-        if (s.address == address && s.capacity >= capacity && s.top == top &&
-            s.nodes.bytes >= node_bytes && !grows_over_next) {
+        bool grows_over_next =
+            i + 1 < g_rt.structures.count &&
+            rt_structure_overlaps_range(g_rt.structures[i + 1].address, g_rt.structures[i + 1].title_bytes,
+                                        address, rt_structure_end(address, title_bytes));
+        if (s.address == address && s.capacity >= capacity && s.top == top && s.nodes.bytes >= node_bytes &&
+            !grows_over_next) {
             s.title_bytes = title_bytes;
             *location = s.location;
             *nodes = s.nodes;
@@ -509,8 +587,7 @@ bool rt_structure_target(ID3D12GraphicsCommandList2* list, u64 address, u64 titl
         rt_structure_overlaps_range(g_rt.structures[i - 1].address, g_rt.structures[i - 1].title_bytes,
                                     address, rt_structure_end(address, title_bytes)))
         drop(--i, address, top, list, dropped);
-    while (i < g_rt.structures.count &&
-           g_rt.structures[i].address < rt_structure_end(address, title_bytes))
+    while (i < g_rt.structures.count && g_rt.structures[i].address < rt_structure_end(address, title_bytes))
         drop(i, address, top, list, dropped);
     Structure s = {};
     s.address = address;
@@ -518,7 +595,7 @@ bool rt_structure_target(ID3D12GraphicsCommandList2* list, u64 address, u64 titl
     s.capacity = capacity;
     s.top = top;
     bool ok;
-    if (capacity >= OWN_BUFFER_FROM) {
+    if (capacity >= RT_OWN_BUFFER_FROM) {
         s.own = create_structure_buffer(capacity);
         ok = s.own != nullptr;
         if (ok) {
@@ -532,8 +609,15 @@ bool rt_structure_target(ID3D12GraphicsCommandList2* list, u64 address, u64 titl
     }
     // Its nodes: none (logged) where there is no room, which leaves its instances out of top-level builds.
     u64 node_offset;
-    if (ok && node_bytes && node_bytes <= BLOCK_BYTES &&
-        block_alloc(HEAP_NODES, node_bytes, &s.node_block, &node_offset)) {
+    if (ok && node_bytes >= RT_OWN_BUFFER_FROM) {
+        if (!create_own_node_buffer(node_bytes, &s.node_own, &s.node_own_offset, &s.node_own_bytes,
+                                    &s.nodes)) {
+            LOG_W_ONCE("gpu",
+                       "no hit data for acceleration structure 0x%llx (%llu bytes); its instances are left "
+                       "out",
+                       (unsigned long long)address, (unsigned long long)node_bytes);
+        }
+    } else if (ok && node_bytes && block_alloc(HEAP_NODES, node_bytes, &s.node_block, &node_offset)) {
         const Block& b = g_rt.blocks[HEAP_NODES][s.node_block];
         s.nodes = {b.title + node_offset, b.address + node_offset, node_bytes};
     } else if (ok && node_bytes) {
@@ -560,8 +644,8 @@ bool rt_structure_target(ID3D12GraphicsCommandList2* list, u64 address, u64 titl
     return ok;
 }
 
-bool rt_structure_find(u64 address, u64* location, u64* capacity, u64* title_bytes, bool* top,
-                       RtNodes* nodes, RtLease* lease) {
+bool rt_structure_find(u64 address, u64* location, u64* capacity, u64* title_bytes, bool* top, RtNodes* nodes,
+                       RtLease* lease) {
     if (lease)
         *lease = rt_lease_none();
     AcquireSRWLockShared(&g_rt.lock);
@@ -631,7 +715,13 @@ void rt_structures_submitted() {
             r->bytes = d.bytes;
             gpu_retire_point(&r->point); // work submitted until now may still use it
         }
-        if (d.node_bytes) {
+        if (d.node_own) {
+            RetiringNodeOwn* rn = g_rt.retiring_node_own.grow(1);
+            rn->buffer = d.node_own;
+            rn->offset = d.node_own_offset;
+            rn->bytes = d.node_own_bytes;
+            gpu_retire_point(&rn->point);
+        } else if (d.node_bytes) {
             Retiring* r = g_rt.retiring.grow(1);
             r->heap = HEAP_NODES;
             r->block = d.node_block;
@@ -644,7 +734,8 @@ void rt_structures_submitted() {
     }
     g_rt.dropped.count = kept;
     collect_retired();
-    InterlockedExchange(&g_rt_pending_count, (long)(g_rt.dropped.count + g_rt.retiring.count));
+    InterlockedExchange(&g_rt_pending_count,
+                        (long)(g_rt.dropped.count + g_rt.retiring.count + g_rt.retiring_node_own.count));
     ReleaseSRWLockExclusive(&g_rt.lock);
 }
 

@@ -2756,6 +2756,57 @@ static void test_rt_structures_reclaim() {
     CHECK(pool[a].refs == 0 && free_slots.count == 0);
     pool.release();
     free_slots.release();
+
+    // Size-class segregation, best-fit suballocation, free-list coalescing, and 16 MiB block reclaim.
+    CHECK(rt_block_is_empty(1, 0, RT_BLOCK_BYTES, RT_BLOCK_BYTES));
+    CHECK(rt_block_size_class(256) == 0);
+    CHECK(rt_block_size_class(RT_MEDIUM_CLASS_FROM - 1) == 0);
+    CHECK(rt_block_size_class(RT_MEDIUM_CLASS_FROM) == 1);
+    CHECK(rt_block_size_class(RT_OWN_BUFFER_FROM - 256) == 1);
+
+    Array<RtRange> free_list;
+    free_list.push({0, RT_BLOCK_BYTES});
+    u64 o0 = 0, o1 = 0, o2 = 0, o3 = 0, o4 = 0;
+    const u64 m1 = 1ull << 20;
+    CHECK(rt_range_alloc_best_fit(free_list, 4 * m1, &o0) && o0 == 0);
+    CHECK(rt_range_alloc_best_fit(free_list, 1 * m1, &o1) && o1 == 4 * m1);
+    CHECK(rt_range_alloc_best_fit(free_list, 2 * m1, &o2) && o2 == 5 * m1);
+    CHECK(rt_range_alloc_best_fit(free_list, 1 * m1, &o3) && o3 == 7 * m1);
+    CHECK(rt_range_alloc_best_fit(free_list, 8 * m1, &o4) && o4 == 8 * m1);
+    CHECK(free_list.count == 0);
+    CHECK(!rt_range_alloc_best_fit(free_list, 256, &o0));
+
+    // Standalone inserts (at start, middle, end) leaving holes of 4 MiB, 2 MiB, and 8 MiB.
+    rt_range_free(free_list, o2, 2 * m1);
+    rt_range_free(free_list, o0, 4 * m1);
+    rt_range_free(free_list, o4, 8 * m1);
+    CHECK(free_list.count == 3);
+    CHECK(free_list[0].offset == 0 && free_list[0].bytes == 4 * m1);
+    CHECK(free_list[1].offset == 5 * m1 && free_list[1].bytes == 2 * m1);
+    CHECK(free_list[2].offset == 8 * m1 && free_list[2].bytes == 8 * m1);
+
+    // Best-fit picks the tightest hole (2 MiB exact fit at 5 MiB, not first-fit 4 MiB at 0).
+    u64 picked = 0;
+    CHECK(rt_range_alloc_best_fit(free_list, 2 * m1, &picked) && picked == 5 * m1);
+    CHECK(free_list.count == 2);
+    // Non-exact best-fit picks 4 MiB at 0 over 8 MiB at 8 MiB.
+    CHECK(rt_range_alloc_best_fit(free_list, 3 * m1, &picked) && picked == 0);
+    CHECK(free_list.count == 2 && free_list[0].offset == 3 * m1 && free_list[0].bytes == 1 * m1);
+
+    // Coalesce joins_after, joins_before, joins_after, and joins_both back into a full 16 MiB block.
+    rt_range_free(free_list, 0, 3 * m1);
+    CHECK(free_list.count == 2 && free_list[0].offset == 0 && free_list[0].bytes == 4 * m1);
+    rt_range_free(free_list, o1, 1 * m1);
+    CHECK(free_list.count == 2 && free_list[0].offset == 0 && free_list[0].bytes == 5 * m1);
+    rt_range_free(free_list, o3, 1 * m1);
+    CHECK(free_list.count == 2 && free_list[1].offset == 7 * m1 && free_list[1].bytes == 9 * m1);
+    rt_range_free(free_list, o2, 2 * m1);
+    CHECK(rt_block_is_empty(free_list.count, free_list[0].offset, free_list[0].bytes, RT_BLOCK_BYTES));
+    free_list.release();
+
+    u32 spares16 = 0;
+    CHECK(!rt_block_should_reclaim(true, true, &spares16, RT_EMPTY_BLOCK_SPARES) && spares16 == 1);
+    CHECK(rt_block_should_reclaim(true, true, &spares16, RT_EMPTY_BLOCK_SPARES) && spares16 == 1);
 }
 
 static void test_tile_pool_compaction() {

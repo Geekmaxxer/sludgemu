@@ -1777,7 +1777,7 @@ static bool emit_readlane_wave64(IrTranslator& x, const RdnaInst& in) {
         // the hardware wraps lane numbers, for the -1 of an empty mask.
         if (in.src[1].kind == OPND_SGPR && sgpr_lane_index(t.tags, in.src[1].reg)) {
             IrVal last = x.sub(ir_dxop(x.m, DXOP_WaveGetLaneCount, IR_VOID, nullptr, 0), x.k(1));
-            ti_write_sgpr(x, in.dst[0], 0, ti_read_lane(x, u(x, in, 0), x.band(u(x, in, 1), last)));
+            ti_write_sgpr(x, in.dst[0], 0, ti_read_uniform_lane(x, u(x, in, 0), x.band(u(x, in, 1), last)));
             return true;
         }
         translator_fail(t, "%s of a lane chosen at run time in a wave64 program at 0x%x", rdna_op_name(in.op),
@@ -1957,7 +1957,10 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
                 value = ti_read_uniform_lane(x, v, x.band(n, x.k(31)));
             }
         } else {
-            value = ti_read_uniform_lane(x, u(x, in, 0), x.band(u(x, in, 1), x.k(t.wave_lanes - 1u)));
+            // Without exact lanes only a lane found in a mask is known to be active.
+            bool active = t.exact || (in.src[1].kind == OPND_SGPR && sgpr_lane_index(t.tags, in.src[1].reg));
+            IrVal v = u(x, in, 0), n = x.band(u(x, in, 1), x.k(t.wave_lanes - 1u));
+            value = active ? ti_read_uniform_lane(x, v, n) : ti_read_lane(x, v, n);
         }
         ti_write_sgpr(x, in.dst[0], 0, value);
         t.exec_bits = false;

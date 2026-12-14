@@ -87,6 +87,7 @@ void texture_sync_mark_resource(ConsoleResource* r, TextureMarkReason reason,
 void texture_sync_wake_resource(ConsoleResource* r);
 u64 texture_sync_wake_gen();         // bumped only by successful wake pushes (real resurrections)
 u32 texture_sync_wake_urgent_count(); // dirty entries resurrected from dormant, awaiting upload
+u32 texture_sync_dirty_count();       // textures with new contents not uploaded yet
 
 // In-place wake priority for a dirty list: move the `marked` prefix entries (new wakes in
 // inbox order, each present in list exactly once) to the front, keeping all other entries'

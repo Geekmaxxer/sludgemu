@@ -849,8 +849,20 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
     bool tile_uploads_drained = false;
     if (self->type != D3D12_COMMAND_LIST_TYPE_COPY) {
         upload_rel_gen = texture_sync_release_gen();
-        if (run_uploads_on_tile_queue(false, nullptr, &tile_uploads_drained))
+        if (run_uploads_on_tile_queue(false, nullptr, &tile_uploads_drained)) {
             tile_uploads_done = true;
+            // A pass uploads a budget's worth. What the title wrote before this submission is in memory
+            // for its work on console, whatever the GPU reads it through (bindless reads included, which
+            // no table mirror wakes): passes go on while they make progress. What is still being written
+            // (device writes) or written meanwhile stays for later submissions.
+            for (u32 prev = texture_sync_dirty_count(); !tile_uploads_drained && prev;) {
+                run_uploads_on_tile_queue(false, nullptr, &tile_uploads_drained);
+                u32 now = texture_sync_dirty_count();
+                if (now >= prev)
+                    break;
+                prev = now;
+            }
+        }
     }
     if (exec_t0) {
         u64 ql0 = prof_now_qpc();
