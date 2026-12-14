@@ -2397,6 +2397,46 @@ static void test_rt_structures_reclaim() {
     // (and the neighbour) through the new-structure path instead of keeping a range over both.
     CHECK(!rt_structure_overlaps_range(0x1400, 0x400, 0x1000, rt_structure_end(0x1000, 0x400)));
     CHECK(rt_structure_overlaps_range(0x1400, 0x400, 0x1000, rt_structure_end(0x1000, 0x401)));
+
+    // Lease pool lifecycle (the header helpers rt_structures.cpp runs under its lock): generations
+    // start at 1 so the zero token {} is invalid by construction and can never release slot 0's
+    // occupant — the note_dropped({}, {}) case — and a slot recycles only once retired at zero refs.
+    CHECK(!rt_lease_valid(RtLease{}));
+    CHECK(!rt_lease_valid(rt_lease_none()));
+    Array<RtLeaseEntry> pool;
+    Array<u32> free_slots;
+    u32 a = rt_lease_pool_alloc(pool, free_slots);
+    RtLease ta = rt_lease_pool_issue(pool, a);
+    RtLease tb = rt_lease_pool_issue(pool, a); // dest + source refs on the one slot
+    CHECK(a == 0 && ta.index == a && ta.gen == 1 && rt_lease_valid(ta));
+    CHECK(rt_lease_pool_pinned(pool, ta));
+    rt_lease_pool_drop(pool, ta);
+    CHECK(pool[a].state == RT_LEASE_DROPPED);
+    rt_lease_pool_retire(pool, free_slots, ta); // refs outstanding: not recycled yet
+    CHECK(pool[a].state == RT_LEASE_RETIRED && free_slots.count == 0);
+    CHECK(rt_lease_pool_release(pool, free_slots, &ta)); // 2 -> 1
+    CHECK(!rt_lease_valid(ta) && free_slots.count == 0);
+    CHECK(rt_lease_pool_release(pool, free_slots, &tb)); // 1 -> 0 at retired: recycled
+    CHECK(free_slots.count == 1);
+    u32 a2 = rt_lease_pool_alloc(pool, free_slots); // same slot, next generation
+    RtLease tc = rt_lease_pool_issue(pool, a2);
+    CHECK(a2 == a && tc.gen == 2 && rt_lease_valid(tc));
+    RtLease stale = {a, 1};
+    CHECK(!rt_lease_pool_release(pool, free_slots, &stale)); // recycled slot rejects the old token
+    CHECK(pool[a].refs == 1); // the new occupant is untouched
+    RtLease zero = {};
+    RtLease none = rt_lease_none();
+    CHECK(!rt_lease_pool_release(pool, free_slots, &zero));
+    CHECK(!rt_lease_pool_release(pool, free_slots, &none));
+    CHECK(pool[a].refs == 1);
+    RtLease bundle_copy = tc; // a bundle-inheriting parent's own reference
+    rt_lease_pool_acquire(pool, bundle_copy);
+    CHECK(pool[a].refs == 2);
+    CHECK(rt_lease_pool_release(pool, free_slots, &bundle_copy));
+    CHECK(rt_lease_pool_release(pool, free_slots, &tc)); // 0 refs but still live: not recycled
+    CHECK(pool[a].refs == 0 && free_slots.count == 0);
+    pool.release();
+    free_slots.release();
 }
 
 static void test_committed_bitmap_and_ranges() {

@@ -50,12 +50,17 @@ struct Retiring {
     u64 bytes;
     GpuRetirePoint point;
 };
+// Both ranges of one dropped structure packed together (desktop, then stand-in nodes if any: node_bytes
+// 0 for none), so the drain retires or defers them together under their one lease slot.
 struct Dropped {
     HeapKind heap;
     u32 block;
     u64 offset;
     u64 bytes;
     ID3D12Resource* own;
+    u32 node_block;
+    u64 node_offset;
+    u64 node_bytes;
     u32 lease_index; // pool slot of the dropped structure (its ranges defer to its refcount)
     u32 lease_gen;
 };
@@ -71,30 +76,13 @@ struct Structure {
     RtNodes nodes; // bottom-level: its stand-in nodes (none: 0 bytes), in node block `node_block`
     u32 node_block;
     bool top;
-    u32 lease_index; // its slot in the lease pool (see LeaseEntry)
+    u32 lease_index; // its slot in the lease pool (RtLeaseEntry in rt_structures.h)
 };
 
-// One structure's leased ranges and the refcount every recording that named them holds (RtLease in
-// rt_structures.h): stable pool slots, so a list's token stays valid across the structure's drop and
-// the pool's growth, and every check is O(1) under the structures lock — no second lock, no scans.
-// A slot is recycled (generation bumped) only once its structure has drained and the count reaches
-// zero, so a stale token can never release a newer occupant's ranges.
-enum LeaseState : u8 { LEASE_FREE, LEASE_LIVE, LEASE_DROPPED, LEASE_RETIRED };
-struct LeaseRange {
-    HeapKind heap;
-    u32 block;
-    u64 offset;
-    u64 bytes;
-    ID3D12Resource* own;
-};
-struct LeaseEntry {
-    LeaseRange ranges[2]; // desktop memory, then stand-in nodes
-    u32 range_count;
-    volatile long refs; // recorded lists' references (destinations and copy/update sources)
-    u32 gen;
-    LeaseState state;
-};
-static const u32 k_no_lease = ~0u;
+// Lease pool entries, transitions and recycling live in rt_structures.h (shared with the unit tests);
+// here they are only the arrays and the structures lock that guards them: every check is O(1) under
+// that one lock — no second lock, no scans. A slot recycles (generation bumped) only once its
+// structure has drained and the count reaches zero, so a stale token never releases a newer occupant.
 
 static struct {
     SRWLOCK lock;
@@ -103,7 +91,7 @@ static struct {
     Array<Retiring> retiring;
     Array<Dropped> dropped;
     Array<Structure> structures; // by title address, none overlapping
-    Array<LeaseEntry> lease_pool;
+    Array<RtLeaseEntry> lease_pool;
     Array<u32> lease_free; // free pool slots, structures lock held
     u64 bytes;
 } g_rt = {SRWLOCK_INIT};
@@ -350,78 +338,11 @@ static u32 lower_bound(u64 address) {
     return lo;
 }
 
-// The pool entry `lease` names, or null: stale (recycled) and empty tokens name nothing. Structures
-// lock held (shared suffices: generations change only under the exclusive lock, at slot recycling).
-static LeaseEntry* lease_entry(const RtLease& lease) {
-    if (lease.index == k_no_lease || lease.index >= g_rt.lease_pool.count)
-        return nullptr;
-    LeaseEntry& e = g_rt.lease_pool[lease.index];
-    return e.state != LEASE_FREE && e.gen == lease.gen ? &e : nullptr;
-}
-
-// Recycles slot `index` for its next occupant. Structures lock (exclusive) held.
-static void lease_free_slot_locked(u32 index) {
-    LeaseEntry& e = g_rt.lease_pool[index];
-    e.state = LEASE_FREE;
-    e.range_count = 0;
-    e.gen++;
-    g_rt.lease_free.push(index);
-}
-
-// Frees `index`'s slot once its structure has drained and its last list reference is gone. Structures
-// lock (exclusive) held.
-static void lease_maybe_free_locked(u32 index) {
-    LeaseEntry& e = g_rt.lease_pool[index];
-    if (e.state == LEASE_RETIRED && !e.refs)
-        lease_free_slot_locked(index);
-}
-
-// Issues `lease` for pool slot `index`, adding the caller's reference. Structures lock held (shared
-// suffices for the increment, which is atomic against concurrent shared holders).
-static void lease_issue_locked(u32 index, RtLease* lease) {
-    LeaseEntry& e = g_rt.lease_pool[index];
-    *lease = {index, e.gen};
-    InterlockedIncrement(&e.refs);
-}
-
-// Allocates the pool slot for new structure `s` with its ranges, its lease issued to `lease` when
-// wanted (null: no reference taken — the caller recorded no desktop address). Structures lock held.
-static u32 lease_alloc_locked(const Structure& s, RtLease* lease) {
-    u32 index;
-    LeaseEntry* entry;
-    if (g_rt.lease_free.count) {
-        index = g_rt.lease_free.pop();
-        entry = &g_rt.lease_pool[index];
-    } else {
-        index = g_rt.lease_pool.count;
-        entry = g_rt.lease_pool.grow(1);
-        memset(entry, 0, sizeof(*entry));
-    }
-    entry->refs = 0;
-    entry->state = LEASE_LIVE;
-    entry->range_count = 0;
-    if (s.own) {
-        entry->ranges[entry->range_count++] = {HEAP_STRUCTURES, 0, 0, s.capacity, s.own};
-    } else {
-        entry->ranges[entry->range_count++] = {HEAP_STRUCTURES, s.block, s.offset, s.capacity, nullptr};
-    }
-    if (s.nodes.bytes) {
-        entry->ranges[entry->range_count++] = {HEAP_NODES, s.node_block,
-                                               s.nodes.desktop -
-                                                   g_rt.blocks[HEAP_NODES][s.node_block].address,
-                                               s.nodes.bytes, nullptr};
-    }
-    if (lease)
-        lease_issue_locked(index, lease);
-    return index;
-}
-
 void rt_lease_acquire(RtLease* lease) {
-    if (!lease || lease->index == k_no_lease)
+    if (!lease || !rt_lease_valid(*lease))
         return;
     AcquireSRWLockShared(&g_rt.lock);
-    if (LeaseEntry* e = lease_entry(*lease))
-        InterlockedIncrement(&e->refs);
+    rt_lease_pool_acquire(g_rt.lease_pool, *lease);
     ReleaseSRWLockShared(&g_rt.lock);
 }
 
@@ -432,38 +353,32 @@ void rt_lease_acquire(RtLease* lease) {
 // the drain that retires the ranges takes its point only after this release, covering any backlog
 // reservation the recording's submissions already made.
 void rt_lease_release(RtLease* lease) {
-    if (!lease || lease->index == k_no_lease)
+    if (!lease)
         return;
     AcquireSRWLockExclusive(&g_rt.lock);
-    if (LeaseEntry* e = lease_entry(*lease)) {
-        if (e->refs > 0)
-            InterlockedDecrement(&e->refs);
-        lease_maybe_free_locked(lease->index);
-    }
+    rt_lease_pool_release(g_rt.lease_pool, g_rt.lease_free, lease);
     ReleaseSRWLockExclusive(&g_rt.lock);
-    *lease = {k_no_lease, 0};
 }
 
-// Whether dropped range `d`'s structure still has recorded references. Structures lock held.
+// Whether dropped structure `d` still has recorded references. Structures lock held.
 static bool range_pinned(const Dropped& d) {
-    RtLease token = {d.lease_index, d.lease_gen};
-    LeaseEntry* e = lease_entry(token);
-    return e && e->refs > 0;
+    return rt_lease_pool_pinned(g_rt.lease_pool, {d.lease_index, d.lease_gen});
 }
 
 // Retires structure `i`'s desktop and stand-in node memory and removes it from `g_rt.structures`. Lock held.
 static void finish_drop(u32 i) {
     const Structure& s = g_rt.structures[i];
-    LeaseEntry& leased = g_rt.lease_pool[s.lease_index];
-    leased.state = LEASE_DROPPED;
-    g_rt.dropped.push({HEAP_STRUCTURES, s.block, s.offset, s.capacity, s.own, s.lease_index, leased.gen});
-    InterlockedIncrement(&g_rt_pending_count);
+    RtLeaseEntry& leased = g_rt.lease_pool[s.lease_index];
+    RtLease token = {s.lease_index, leased.gen};
+    rt_lease_pool_drop(g_rt.lease_pool, token);
+    Dropped d = {HEAP_STRUCTURES, s.block, s.offset, s.capacity, s.own, 0, 0, 0, s.lease_index, leased.gen};
     if (s.nodes.bytes) {
-        g_rt.dropped.push({HEAP_NODES, s.node_block,
-                           s.nodes.desktop - g_rt.blocks[HEAP_NODES][s.node_block].address, s.nodes.bytes,
-                           nullptr, s.lease_index, leased.gen});
-        InterlockedIncrement(&g_rt_pending_count);
+        d.node_block = s.node_block;
+        d.node_offset = s.nodes.desktop - g_rt.blocks[HEAP_NODES][s.node_block].address;
+        d.node_bytes = s.nodes.bytes;
     }
+    g_rt.dropped.push(d);
+    InterlockedIncrement(&g_rt_pending_count);
     memmove(&g_rt.structures[i], &g_rt.structures[i + 1],
             (g_rt.structures.count - i - 1) * sizeof(Structure));
     g_rt.structures.count--;
@@ -563,7 +478,7 @@ bool rt_structure_target(ID3D12GraphicsCommandList2* list, u64 address, u64 titl
     *nodes = {};
     dropped->count = 0;
     if (lease)
-        *lease = {k_no_lease, 0};
+        *lease = rt_lease_none();
     AcquireSRWLockExclusive(&g_rt.lock);
     u32 i = lower_bound(address);
     bool replaced_top = false; // a top-level structure at `address` dropped, whose entry still names it
@@ -583,7 +498,7 @@ bool rt_structure_target(ID3D12GraphicsCommandList2* list, u64 address, u64 titl
             *location = s.location;
             *nodes = s.nodes;
             if (lease)
-                lease_issue_locked(s.lease_index, lease);
+                *lease = rt_lease_pool_issue(g_rt.lease_pool, s.lease_index);
             ReleaseSRWLockExclusive(&g_rt.lock);
             return true;
         }
@@ -630,7 +545,9 @@ bool rt_structure_target(ID3D12GraphicsCommandList2* list, u64 address, u64 titl
         g_rt.structures.grow(1);
         memmove(&g_rt.structures[i + 1], &g_rt.structures[i],
                 (g_rt.structures.count - 1 - i) * sizeof(Structure));
-        s.lease_index = lease_alloc_locked(s, lease);
+        s.lease_index = rt_lease_pool_alloc(g_rt.lease_pool, g_rt.lease_free);
+        if (lease)
+            *lease = rt_lease_pool_issue(g_rt.lease_pool, s.lease_index);
         g_rt.structures[i] = s;
         *location = s.location;
         *nodes = s.nodes;
@@ -646,7 +563,7 @@ bool rt_structure_target(ID3D12GraphicsCommandList2* list, u64 address, u64 titl
 bool rt_structure_find(u64 address, u64* location, u64* capacity, u64* title_bytes, bool* top,
                        RtNodes* nodes, RtLease* lease) {
     if (lease)
-        *lease = {k_no_lease, 0};
+        *lease = rt_lease_none();
     AcquireSRWLockShared(&g_rt.lock);
     u32 i = lower_bound(address);
     bool found = i < g_rt.structures.count && g_rt.structures[i].address == address;
@@ -658,7 +575,7 @@ bool rt_structure_find(u64 address, u64* location, u64* capacity, u64* title_byt
         if (nodes)
             *nodes = g_rt.structures[i].nodes;
         if (lease)
-            lease_issue_locked(g_rt.structures[i].lease_index, lease);
+            *lease = rt_lease_pool_issue(g_rt.lease_pool, g_rt.structures[i].lease_index);
     }
     ReleaseSRWLockShared(&g_rt.lock);
     return found;
@@ -691,43 +608,42 @@ void rt_structures_submitted() {
         return;
     AcquireSRWLockExclusive(&g_rt.lock);
     u32 kept = 0;
-    Array<u32> drained; // lease slots whose ranges moved this pass, for slot recycling below
     for (u32 i = 0; i < g_rt.dropped.count; i++) {
         const Dropped& d = g_rt.dropped[i];
-        // A recording that named this range still holds its lease (released at its list's reset or
-        // destroy, never at submission — a replay must find the range unrecycled): retiring it now
-        // would take a point the recording's later submission misses, and its desktop address could
-        // be handed to a newer structure before the recording runs. It waits here; the drain that
-        // finally moves it takes its point after the release, covering every submission (backlog
+        // A recording that named these ranges still holds its lease (released at its list's reset or
+        // destroy, never at submission — a replay must find the ranges unrecycled): retiring them now
+        // would take a point the recording's later submission misses, and their desktop addresses could
+        // be handed to newer structures before the recording runs. They wait here; the drain that
+        // finally moves them takes its point after the release, covering every submission (backlog
         // reservations included) the recording ever made.
         if (range_pinned(d)) {
             g_rt.dropped[kept++] = d;
             continue;
         }
-        if (d.lease_index != k_no_lease && d.lease_index < g_rt.lease_pool.count) {
-            LeaseEntry& e = g_rt.lease_pool[d.lease_index];
-            if (e.gen == d.lease_gen && e.state == LEASE_DROPPED) {
-                e.state = LEASE_RETIRED;
-                drained.push(d.lease_index);
-            }
-        }
         if (d.own) {
             gpu_retire(d.own);
             g_rt.bytes -= d.bytes;
-            continue;
+        } else {
+            Retiring* r = g_rt.retiring.grow(1);
+            r->heap = d.heap;
+            r->block = d.block;
+            r->offset = d.offset;
+            r->bytes = d.bytes;
+            gpu_retire_point(&r->point); // work submitted until now may still use it
         }
-        Retiring* r = g_rt.retiring.grow(1);
-        r->heap = d.heap;
-        r->block = d.block;
-        r->offset = d.offset;
-        r->bytes = d.bytes;
-        gpu_retire_point(&r->point); // work submitted until now may still use it
+        if (d.node_bytes) {
+            Retiring* r = g_rt.retiring.grow(1);
+            r->heap = HEAP_NODES;
+            r->block = d.node_block;
+            r->offset = d.node_offset;
+            r->bytes = d.node_bytes;
+            gpu_retire_point(&r->point);
+        }
+        // Both packed ranges moved: the slot recycles here if no recording references it any more.
+        rt_lease_pool_retire(g_rt.lease_pool, g_rt.lease_free, {d.lease_index, d.lease_gen});
     }
     g_rt.dropped.count = kept;
     collect_retired();
-    for (u32 i = 0; i < drained.count; i++)
-        lease_maybe_free_locked(drained[i]);
-    drained.release();
     InterlockedExchange(&g_rt_pending_count, (long)(g_rt.dropped.count + g_rt.retiring.count));
     ReleaseSRWLockExclusive(&g_rt.lock);
 }

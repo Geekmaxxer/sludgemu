@@ -296,20 +296,15 @@ struct ConsoleBatchedBuildDesc {
 static_assert(sizeof(ConsoleBatchedBuildDesc) == 80, "console batched build description layout");
 
 // A desktop structure the recording builds, copies into or drops (see ConsoleCommandList::BuiltStructure).
-// Takes over both leases. On OOM they are deliberately not released: the build or copy is already
-// recorded naming their ranges, so freeing the hold would let the memory be recycled under recorded
-// work; the references leak instead (those ranges merely never retire) until the process ends.
+// Takes over both leases. The note is indispensable — the build or copy is already recorded naming
+// their ranges, so losing it cannot be shrugged off — hence FATAL on OOM, like Array growth itself.
 static void note_structure(ConsoleCommandList* list, u64 address, u64 location, u64 nodes, bool top,
                            u32 old_view, RtLease lease, RtLease source_lease) {
     if (list->built_structure_count == list->built_structure_capacity) {
         u32 capacity = list->built_structure_capacity ? list->built_structure_capacity * 2 : 16;
         void* grown = realloc(list->built_structures, capacity * sizeof(*list->built_structures));
-        if (!grown) {
-            LOG_E("d3d12",
-                  "out of memory noting an acceleration structure build; its rays miss (its memory stays "
-                  "held for the recording's whole lifetime)");
-            return;
-        }
+        if (!grown)
+            FATAL("out of memory noting an acceleration structure build");
         list->built_structures = (ConsoleCommandList::BuiltStructure*)grown;
         list->built_structure_capacity = capacity;
     }
@@ -320,7 +315,8 @@ static void note_structure(ConsoleCommandList* list, u64 address, u64 location, 
 // Top-level structures a target dropped from the directory's table (rt_structure_target).
 static void note_dropped(ConsoleCommandList* list, const RtDroppedTops& dropped) {
     for (u32 i = 0; i < dropped.count; i++)
-        note_structure(list, dropped.address[i], 0, 0, true, dropped.view[i], {}, {});
+        note_structure(list, dropped.address[i], 0, 0, true, dropped.view[i], rt_lease_none(),
+                       rt_lease_none());
 }
 
 // Top-level structure `address` traces the desktop structure at `location` from this point of the list on
@@ -551,7 +547,7 @@ static bool prepare_build(BvhBuilder* self, ConsoleCommandList* list,
     // source), not replaced it with a new, empty one; otherwise build afresh below. A source kept pins
     // its ranges for the recording.
     u64 still = 0;
-    RtLease source_lease = {~0u, 0};
+    RtLease source_lease = rt_lease_none();
     if (update) {
         RtLease found_lease;
         if (!rt_structure_find(source_address, &still, &capacity, &source_bytes, &source_top, nullptr,
