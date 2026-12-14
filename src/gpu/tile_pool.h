@@ -72,6 +72,39 @@ inline u32 gpu_tile_pick_draining_heap(const u32* used, const bool* eligible, u3
     return best;
 }
 
+// The texel box of one standard tile of mip `mip` (`at` in that mip's tile coordinates), clipped to the
+// mip's block-aligned extent: what a compaction copy of that tile moves (`block_w`/`block_h` from
+// format_info). Shared by live compaction and its test so the two can't drift.
+inline D3D12_BOX gpu_tile_compact_standard_box(const D3D12_RESOURCE_DESC& desc, u32 mip, u32 block_w,
+                                               u32 block_h, const D3D12_TILE_SHAPE& shape,
+                                               const D3D12_TILED_RESOURCE_COORDINATE& at) {
+    u32 mip_w = (u32)(desc.Width >> mip);
+    if (!mip_w)
+        mip_w = 1;
+    u32 mip_h = desc.Height >> mip;
+    if (!mip_h)
+        mip_h = 1;
+    u32 mip_d = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+                    ? (desc.DepthOrArraySize >> mip ? (desc.DepthOrArraySize >> mip) : 1u)
+                    : 1u;
+    u32 lim_w = ALIGN_UP(mip_w, block_w);
+    u32 lim_h = ALIGN_UP(mip_h, block_h);
+    D3D12_BOX box = {};
+    box.left = at.X * shape.WidthInTexels;
+    box.top = at.Y * shape.HeightInTexels;
+    box.front = at.Z * shape.DepthInTexels;
+    box.right = box.left + shape.WidthInTexels;
+    if (box.right > lim_w)
+        box.right = lim_w;
+    box.bottom = box.top + shape.HeightInTexels;
+    if (box.bottom > lim_h)
+        box.bottom = lim_h;
+    box.back = box.front + shape.DepthInTexels;
+    if (box.back > mip_d)
+        box.back = mip_d;
+    return box;
+}
+
 // Allocates `count` GPU_TILE_TEXTURE tiles strictly from existing non-draining heaps (never creates a new
 // heap and never allocates from a draining heap). Used by live texture tile compaction.
 bool gpu_tiles_alloc_compact(u32 count, u32* tiles);

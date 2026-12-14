@@ -94,6 +94,15 @@ Desktop textures lay texels out their own way, so they are resources of their ow
 only reads are reserved textures whose tiles hold the desktop layout and are mapped where the title
 mapped memory; their contents come from title memory.
 
+Sparse texture-tile heaps are compacted live (`texture_sync`, `gpu/tile_pool`): a heap of 64 MiB
+holding only a few live tiles is marked draining, and paced batches copy its tiles into a temporary
+reserved clone on the tile queue and remap the textures onto dense heaps group by group, so a heap
+is released with nothing evicted and no window of zeros. A batch runs once work handed to any queue
+before it was selected has finished (polled, as deferred unmaps are: the tile queue itself waits for
+nothing); a texture a title copy wrote or an upload marked since selection aborts its batch instead.
+Render target, depth and UAV textures never take part: the textures that compact are read-only ones,
+whose only writers are those uploads and copies.
+
 Render target, depth and UAV textures (`hle/d3d12/target_tiles.h`) are reserved textures too, and
 their tiles belong to the title memory under them (`gpu/shared_tiles.h`): tile *i* of such a texture
 is the tile of the frame (or, outside physical memory, the page) *i* × 64 KiB into its memory. Titles

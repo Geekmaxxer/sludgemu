@@ -214,7 +214,9 @@ static bool run_uploads_on_tile_queue(bool try_only = false, bool* ran = nullptr
         prof_record(PROF_UPLOADS_LOCK_WAIT, prof_qpc_to_us(ul1 - ul0), 0, "d3d12", "UploadsLockWait");
     // If a preceding thread started a complete drain strictly after our request was numbered (my_req),
     // every texture write that happened-before our submission is already uploaded on the tile queue.
-    if (g_uploads.done_gen >= my_req) {
+    // Compaction pending is texture_sync_pending too (see texture_sync.cpp): it must not take this
+    // shortcut, or a drained-uploads generation would keep reporting done while compaction never runs.
+    if (g_uploads.done_gen >= my_req && !texture_sync_pending()) {
         ReleaseSRWLockExclusive(&g_uploads.lock);
         if (ran)
             *ran = true;
