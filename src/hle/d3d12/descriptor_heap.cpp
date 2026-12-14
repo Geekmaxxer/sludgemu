@@ -39,8 +39,11 @@ static const ConsoleClass k_descriptor_heap_class = {"ID3D12DescriptorHeap", k_d
 static void* const* g_descriptor_heap_table = nullptr;
 
 // Desktop limits for shader-visible heaps: what the device reports, at least the tier 3 minimum.
-// Heaps over the limit give 1/RELOCATION_SHARE of the desktop heap to relocated tables.
-#define RELOCATION_SHARE 8
+// Heaps over the limit give 1/RELOCATION_SHARE of the desktop heap to relocated tables: room for the tables
+// of every frame in flight, as work whose tables find none is skipped. Titles that write their tables round
+// the heap have about the same part of any range of it in flight, so a larger ring fills less even though
+// more tables go there: at 1/8, a heap of 1.25 million slots fills it with under a third of them in flight.
+#define RELOCATION_SHARE 4
 static u32 g_max_visible_resources = 1000000;
 static u32 g_max_visible_samplers = 2048;
 
