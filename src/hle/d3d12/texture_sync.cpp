@@ -3848,10 +3848,9 @@ bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list
 
 bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuListPool* lists,
                          TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging,
-                         bool* all_drained) {
+                         bool* all_drained, bool* more) {
     *number = 0;
-    if (all_drained)
-        *all_drained = false;
+    *all_drained = *more = false;
     report_refused();
     bool prof = prof_enabled();
     u64 ts0 = prof ? prof_now_qpc() : 0;
@@ -3866,8 +3865,7 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuLi
         // advance the caller's done_gen past this request. Readiness itself is never masked by
         // done_gen (a fresh requester's number always exceeds it) and is re-polled on every
         // submission through texture_sync_pending, then executed by the submit below.
-        if (all_drained)
-            *all_drained = !compaction_active_lockfree();
+        *all_drained = !compaction_active_lockfree();
         return false;
     }
     u64 ref_base = 0, ref_size = 0;
@@ -3948,13 +3946,14 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuLi
     bool do_report = snapshot_sync_stats_locked(&snap);
     // Still-dirty entries (blocked on device writes, or demoted strips) keep all_drained false:
     // that only withholds the done-generation shortcut in the caller, so later calls re-scan and
-    // upload what has since become ready. This submit is a single pass and never loops on it.
+    // upload what has since become ready. `more` is only what didn't fit this list, and only if it took
+    // something: each call for the rest then leaves fewer.
     // A compaction batch still waiting for its point (compact_draining above ran or left it)
     // is not drained -- see the early return. Sync lock held here.
     bool compact_waiting = compaction_active_lockfree() && !compaction_ready_locked();
-    if (all_drained)
-        *all_drained = (!hit_limit && !compact_waiting && g_sync.dirty == 0 &&
-                        g_sync.removed_count == 0 && (!g_sync.pending_count || !unmaps_due()));
+    *all_drained = (!hit_limit && !compact_waiting && g_sync.dirty == 0 && g_sync.removed_count == 0 &&
+                    (!g_sync.pending_count || !unmaps_due()));
+    *more = hit_limit && recorded;
     ReleaseSRWLockExclusive(&g_sync.lock);
     if (demoted_n)
         unwatch_demoted_strips(demoted, demoted_n);
