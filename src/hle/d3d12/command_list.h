@@ -26,6 +26,13 @@ bool list_cpu_descriptor(u64 handle, u32 count, D3D12_CPU_DESCRIPTOR_HANDLE* out
 // Translates a title GPU address range to a desktop GPU virtual address using the list's window span cache.
 u64 list_translate_address(ConsoleCommandList* list, u64 address, u64 size, GpuAccess access);
 
+// Translates [address, address + size) for a command list recording, acquiring an allocator-owned
+// page-table pin when served by page tables (falling back to sticky route_pin only without an allocator).
+bool list_translate_gpu(ConsoleCommandList* self, u64 address, u64 size, GpuAccess access, GpuAddress* out,
+                        bool escape_window, bool reads_window = false);
+bool list_translate_gpu_address(ConsoleCommandList* self, u64 address, u64 size, GpuAccess access,
+                                u64* desktop_address);
+
 // The desktop resource behind a console resource and where the console resource starts in it.
 ID3D12Resource* list_resource(void* console_resource, u64* offset, GpuAccess access);
 // Translates [`at`, `at` + `size`) of a console buffer for `access`, setting `*out_offset` to the byte
