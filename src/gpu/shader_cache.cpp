@@ -542,8 +542,34 @@ static bool take(ReadCursor* c, void* data, usize size) {
     return true;
 }
 
+// Dedicated private heap for shrinkable DXIL payloads and transient shader inputs, isolating them
+// from long-lived CRT allocations so shrink sweeps can decommit freed segments cleanly.
+static INIT_ONCE g_dxil_heap_once = INIT_ONCE_STATIC_INIT;
+static HANDLE g_dxil_heap = nullptr;
+
+static BOOL CALLBACK init_dxil_heap(PINIT_ONCE, PVOID, PVOID*) {
+    g_dxil_heap = HeapCreate(0, 0, 0);
+    return g_dxil_heap != nullptr;
+}
+
+void* shader_binary_alloc(usize size) {
+    if (!InitOnceExecuteOnce(&g_dxil_heap_once, init_dxil_heap, nullptr, nullptr) || !g_dxil_heap)
+        return nullptr;
+    return HeapAlloc(g_dxil_heap, 0, size ? size : 1);
+}
+
+void shader_binary_free_owner(void* ptr) {
+    if (ptr && g_dxil_heap)
+        HeapFree(g_dxil_heap, 0, ptr);
+}
+
+void shader_binary_heap_compact() {
+    if (g_dxil_heap)
+        (void)HeapCompact(g_dxil_heap, 0);
+}
+
 void shader_binary_free(ShaderBinary* b) {
-    free(b->dxil_owner);
+    shader_binary_free_owner(b->dxil_owner);
     b->dxil = nullptr;
     b->dxil_owner = nullptr;
     b->dxil_size = 0;
@@ -554,7 +580,7 @@ void shader_binary_free(ShaderBinary* b) {
 // second copy of the DXIL is made.
 static bool decode_program_owned(u8* file, usize file_size, u64 key, u32 code_size, ShaderBinary* out) {
     if (file_size <= sizeof(ProgramHeader)) {
-        free(file);
+        shader_binary_free_owner(file);
         return false;
     }
     ProgramHeader h;
@@ -565,7 +591,7 @@ static bool decode_program_owned(u8* file, usize file_size, u64 key, u32 code_si
                  h.payload_size == payload && payload > PAYLOAD_FIXED_BYTES &&
                  h.checksum == hash_bytes(file + sizeof(h), payload, HASH_BASIS);
     if (!valid) {
-        free(file);
+        shader_binary_free_owner(file);
         return false;
     }
     ShaderBinary b;
@@ -580,7 +606,7 @@ static bool decode_program_owned(u8* file, usize file_size, u64 key, u32 code_si
             take(&c, b.table_reach, sizeof(b.table_reach)) && take(&c, b.samplers, sizeof(b.samplers)) &&
             (usize)(c.end - c.at) == dxil_size;
     if (!valid) {
-        free(file);
+        shader_binary_free_owner(file);
         return false;
     }
     b.dxil = (void*)c.at;
@@ -706,7 +732,7 @@ bool shader_cache_load(u64 key, u32 code_size, ShaderBinary* out) {
     ReleaseSRWLockShared(&g_cache.pack_lock);
     if (found) {
         usize total = sizeof(ProgramHeader) + (usize)payload_size;
-        u8* buf = (u8*)malloc(total);
+        u8* buf = (u8*)shader_binary_alloc(total);
         if (buf) {
             bool got = false;
             HANDLE event = nullptr;
@@ -768,7 +794,7 @@ bool shader_cache_load(u64 key, u32 code_size, ShaderBinary* out) {
             if (got && decode_program_owned(buf, total, key, code_size, out))
                 return true;
             if (!got)
-                free(buf);
+                shader_binary_free_owner(buf);
         } else if (counted) {
             pack_read_done();
         }
@@ -786,11 +812,12 @@ bool shader_cache_load(u64 key, u32 code_size, ShaderBinary* out) {
     u8* file = nullptr;
     DWORD read = 0;
     bool whole = GetFileSizeEx(f, &size) && size.QuadPart > (LONGLONG)sizeof(ProgramHeader) &&
-                 size.QuadPart <= PROGRAM_MAX_FILE && (file = (u8*)malloc((usize)size.QuadPart)) != nullptr &&
+                 size.QuadPart <= PROGRAM_MAX_FILE &&
+                 (file = (u8*)shader_binary_alloc((usize)size.QuadPart)) != nullptr &&
                  ReadFile(f, file, (DWORD)size.QuadPart, &read, nullptr) && read == (DWORD)size.QuadPart;
     CloseHandle(f);
     if (!whole) {
-        free(file);
+        shader_binary_free_owner(file);
         return false;
     }
     bool ok = decode_program_owned(file, (usize)size.QuadPart, key, code_size, out); // takes ownership

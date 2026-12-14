@@ -27,7 +27,7 @@ u32 shader_build_options(ShaderStage stage, const ShaderTarget& target,
 }
 
 bool shader_build_binary(const TranslatedShader& t, const void* dxil, usize size, ShaderBinary* out) {
-    out->dxil = malloc(size);
+    out->dxil = shader_binary_alloc(size);
     if (!out->dxil)
         return false;
     out->dxil_owner = out->dxil;

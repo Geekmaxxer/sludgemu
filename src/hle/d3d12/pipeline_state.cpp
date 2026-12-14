@@ -75,14 +75,18 @@ static void* const* g_pipeline_state_table = nullptr;
 static ID3D12Device* g_device = nullptr;
 
 static void unlist_pipeline(ConsolePipelineState* pso);
+static const PipelineFixedState* intern_fixed_state(const PipelineFixedState& raw);
 
 static void pipeline_state_destroy(void* object) {
     ConsolePipelineState* pso = (ConsolePipelineState*)object;
     unlist_pipeline(pso);
     if (pso->twin)
         console_release(pso->twin);
-    for (u32 i = 0; i < (u32)pso->variant_count; i++)
-        gpu_retire(pso->variants[i].desktop);
+    if (pso->variants) {
+        for (u32 i = 0; i < (u32)pso->variant_count; i++)
+            gpu_retire(pso->variants[i].desktop);
+        free(pso->variants);
+    }
     if (pso->root_signature)
         console_release(pso->root_signature);
 }
@@ -482,7 +486,8 @@ HRESULT console_deserialize_pipeline_state(ConsoleDevice*, bool compute, const C
                                 : "packet shorter than its context registers");
         return console_return(pso, iid, out);
     }
-    PipelineFixedState& f = pso->fixed;
+    PipelineFixedState f;
+    memset(&f, 0, sizeof(f));
     decode_fixed_state((const u8*)s->packet + context, (const u8*)s->metadata, &f);
     f.sample_mask = g.sample_mask;
     f.topology_type = (D3D12_PRIMITIVE_TOPOLOGY_TYPE)g.primitive_topology_type;
@@ -496,6 +501,9 @@ HRESULT console_deserialize_pipeline_state(ConsoleDevice*, bool compute, const C
     memcpy(f.elements, g.elements, sizeof(f.elements));
     memcpy(f.element_per_instance, g.element_per_instance, sizeof(f.element_per_instance));
     memcpy(f.element_step_rate, g.element_step_rate, sizeof(f.element_step_rate));
+    pso->fixed = intern_fixed_state(f);
+    if (!pso->fixed)
+        return console_return(pso, iid, out);
     const ConsoleSerializedShader& gs = s->stages[HW_STAGE_GS];
     if (console_mesh_pipeline(g, gs.code && gs.code_size, other_stages(s))) {
         request_mesh_programs(pso, s, g);
@@ -756,7 +764,8 @@ static bool request_stream_pixel(ConsolePipelineState* pso, const StreamPipeline
 }
 
 // Programs from the stream's vertex and pixel shader containers.
-static bool request_stream_programs(ConsolePipelineState* pso, const StreamPipeline& sp, const char** why) {
+static bool request_stream_programs(ConsolePipelineState* pso, const StreamPipeline& sp,
+                                    const PipelineFixedState& fixed, const char** why) {
     ConsoleContainerShader vs;
     u64 ct0 = prof_enabled() ? prof_now_qpc() : 0;
     bool opened = console_container_open(sp.vs.pShaderBytecode, sp.vs.BytecodeLength, SHADER_VERTEX, &vs, why);
@@ -773,8 +782,8 @@ static bool request_stream_programs(ConsolePipelineState* pso, const StreamPipel
     console_user_data_layout(pso->root_signature->layout, CONSOLE_FIRST_ROOT_SGPR_GRAPHICS, &info);
     info.user_sgprs = vs.user_sgprs;
     info.vs_out_cntl = vs.vs_out_cntl;
-    info.element_count = pso->fixed.element_count;
-    memcpy(info.elements, pso->fixed.elements, sizeof(info.elements));
+    info.element_count = fixed.element_count;
+    memcpy(info.elements, fixed.elements, sizeof(info.elements));
     fetch_layout(sp.layout, vs, &info);
     pso->programs[0] = shader_program_get(vs.code, vs.code_size, info);
     bool pixel = request_stream_pixel(pso, sp, vs, nullptr, why);
@@ -784,7 +793,8 @@ static bool request_stream_programs(ConsolePipelineState* pso, const StreamPipel
 
 // Programs from the stream's mesh and pixel shader containers. The mesh shader runs in the geometry stage,
 // user SGPRs and root parameters placed as in request_mesh_programs.
-static bool request_stream_mesh_programs(ConsolePipelineState* pso, const StreamPipeline& sp, const char** why) {
+static bool request_stream_mesh_programs(ConsolePipelineState* pso, const StreamPipeline& sp,
+                                         PipelineFixedState* fixed, const char** why) {
     pso->mesh = true;
     ConsoleContainerShader ms;
     u64 ct0 = prof_enabled() ? prof_now_qpc() : 0;
@@ -815,7 +825,7 @@ static bool request_stream_mesh_programs(ConsolePipelineState* pso, const Stream
     info.mesh_max_vertices = ms.mesh_max_vertices;
     info.mesh_max_primitives = ms.mesh_max_primitives;
     info.vs_out_cntl = ms.vs_out_cntl;
-    pso->fixed.topology_type = (D3D12_PRIMITIVE_TOPOLOGY_TYPE)info.mesh_topology;
+    fixed->topology_type = (D3D12_PRIMITIVE_TOPOLOGY_TYPE)info.mesh_topology;
     bool pixel = request_stream_pixel(pso, sp, ms, info.mesh_param_link, why);
     if (pixel)
         pso->programs[0] = shader_program_get(ms.code, ms.code_size, info);
@@ -862,16 +872,25 @@ static HRESULT create_stream_pipeline(const StreamPipeline& sp, bool readable, c
         readable = false;
     }
     if (readable) {
-        pso->fixed = sp.fixed;
-        if (pso->fixed.topology_type >= D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH ||
-            pso->fixed.topology_type == D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED)
-            pso->fixed.topology_type = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-        if (compute)
+        if (compute) {
             pso->translated = request_compute_program(pso, sp.cs, &why);
-        else if (sp.ms.pShaderBytecode && sp.ms.BytecodeLength)
-            pso->translated = request_stream_mesh_programs(pso, sp, &why);
-        else
-            pso->translated = request_stream_programs(pso, sp, &why);
+        } else {
+            PipelineFixedState fixed = sp.fixed;
+            if (fixed.topology_type >= D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH ||
+                fixed.topology_type == D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED)
+                fixed.topology_type = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            if (sp.ms.pShaderBytecode && sp.ms.BytecodeLength)
+                pso->translated = request_stream_mesh_programs(pso, sp, &fixed, &why);
+            else
+                pso->translated = request_stream_programs(pso, sp, fixed, &why);
+            if (pso->translated) {
+                pso->fixed = intern_fixed_state(fixed);
+                if (!pso->fixed) {
+                    pso->translated = false;
+                    why = "out of memory";
+                }
+            }
+        }
         pipeline_created(pso);
     }
     if (!pso->translated)
@@ -975,27 +994,30 @@ HRESULT console_derive_pipeline_state(ConsoleDevice*, void* source, u32 count, c
     pso->mesh = src->mesh;
     pso->programs[0] = src->programs[0];
     pso->programs[1] = src->programs[1];
-    pso->fixed = src->fixed;
-    if (!src->compute) {
+    if (!src->compute && src->fixed) {
+        PipelineFixedState fixed = *src->fixed;
         const DerivedState* d = (const DerivedState*)descs;
         for (u32 i = 0; i < count; i++) {
             switch (d[i].type) {
             case DERIVED_DEPTH_STENCIL:
-                pso->fixed.depth_stencil = d[i].depth_stencil;
+                fixed.depth_stencil = d[i].depth_stencil;
                 break;
             case DERIVED_RASTERIZER:
-                pso->fixed.rasterizer = d[i].rasterizer;
+                fixed.rasterizer = d[i].rasterizer;
                 break;
             case DERIVED_BLEND:
-                pso->fixed.blend = d[i].blend;
+                fixed.blend = d[i].blend;
                 break;
             case DERIVED_SAMPLE_MASK:
-                pso->fixed.sample_mask = d[i].sample_mask;
+                fixed.sample_mask = d[i].sample_mask;
                 break;
             default:
                 break; // console options and limits: nothing on the desktop
             }
         }
+        pso->fixed = intern_fixed_state(fixed);
+        if (!pso->fixed)
+            pso->translated = false;
     }
     pipeline_created(pso);
     return console_return(pso, iid, out);
@@ -1108,8 +1130,15 @@ static ID3D12PipelineState* make_graphics(const ConsolePipelineState* pso, const
             return nullptr;
         }
     }
+    if (!pso->fixed) {
+        shader_program_binary_unlock(pso->programs[0]);
+        if (psprog)
+            shader_program_binary_unlock(psprog);
+        *result = E_FAIL;
+        return nullptr;
+    }
     GraphicsPipelineDesc d;
-    graphics_pipeline_describe(pso->fixed, o, pso->mesh, signature, first, ps, gs, &d);
+    graphics_pipeline_describe(*pso->fixed, o, pso->mesh, signature, first, ps, gs, &d);
     ID3D12PipelineState* desktop = nullptr;
     HRESULT hr = graphics_pipeline_create(d, key, &desktop, origin);
     if (hr == PIPELINE_E_DRIVER_CRASH) {
@@ -1123,7 +1152,7 @@ static ID3D12PipelineState* make_graphics(const ConsolePipelineState* pso, const
         if (got_first || got_ps) {
             const ShaderBinary& use_first = got_first ? fb_first : first;
             const ShaderBinary* use_ps = got_ps ? &fb_ps : ps;
-            graphics_pipeline_describe(pso->fixed, o, pso->mesh, signature, use_first, use_ps, gs, &d);
+            graphics_pipeline_describe(*pso->fixed, o, pso->mesh, signature, use_first, use_ps, gs, &d);
             hr = graphics_pipeline_create(d, key, &desktop, origin);
             shader_binary_free(&fb_first);
             shader_binary_free(&fb_ps);
@@ -1208,7 +1237,8 @@ static PipelineOutputs variant_key(const ConsolePipelineState* pso, const Pipeli
     const ShaderProgram* ps = pso->programs[1];
     if (!ps)
         key.quad_mask = 0;
-    if (!pso->fixed.depth_stencil.DepthEnable && !pso->fixed.depth_stencil.StencilEnable &&
+    if ((!pso->fixed ||
+         (!pso->fixed->depth_stencil.DepthEnable && !pso->fixed->depth_stencil.StencilEnable)) &&
         !(ps && ps->binary.ps_writes_depth))
         key.depth_format = DXGI_FORMAT_UNKNOWN;
     return key;
@@ -1216,9 +1246,12 @@ static PipelineOutputs variant_key(const ConsolePipelineState* pso, const Pipeli
 
 static PipelineVariant* find_variant(ConsolePipelineState* pso, const PipelineOutputs& key) {
     long count = pso->variant_count;
+    if (!count)
+        return nullptr;
+    PipelineVariant* variants = pso->variants;
     for (long i = 0; i < count; i++)
-        if (memcmp(&pso->variants[i].outputs, &key, sizeof(key)) == 0)
-            return &pso->variants[i];
+        if (memcmp(&variants[i].outputs, &key, sizeof(key)) == 0)
+            return &variants[i];
     return nullptr;
 }
 
@@ -1230,26 +1263,39 @@ static PipelineVariant* add_variant(ConsolePipelineState* pso, const PipelineOut
     *added = false;
     AcquireSRWLockExclusive(&pso->lock);
     PipelineVariant* v = find_variant(pso, key);
-    if (!v && pso->variant_count < PIPELINE_MAX_VARIANTS) {
-        v = &pso->variants[pso->variant_count];
-        v->outputs = key;
-        v->state = VARIANT_BUILDING;
-        v->builder = builder;
-        v->build_claimed = builder ? 1 : 0; // a builder builds what it adds
-        v->wait_ran_out = false;
-        v->held = 0;
-        v->hold_rank = 0;
-        v->front = 0;
-        v->stall_counted = 0;
-        v->wanted = false;
-        v->done_us = 0;
-        v->desktop = nullptr;
-        v->signature = nullptr;
-        InterlockedIncrement(&pso->variant_count); // publishes it, filled in
-        *added = true;
+    long max_variants = pso->compute ? 1 : PIPELINE_MAX_VARIANTS;
+    bool oom = false;
+    if (!v && pso->variant_count < max_variants) {
+        PipelineVariant* variants = pso->variants;
+        if (!variants) {
+            variants = (PipelineVariant*)calloc((usize)max_variants, sizeof(PipelineVariant));
+            if (!variants) {
+                oom = true;
+            } else {
+                InterlockedExchangePointer((void* volatile*)&pso->variants, variants);
+            }
+        }
+        if (variants) {
+            v = &variants[pso->variant_count];
+            v->outputs = key;
+            v->state = VARIANT_BUILDING;
+            v->builder = builder;
+            v->build_claimed = builder ? 1 : 0; // a builder builds what it adds
+            v->wait_ran_out = false;
+            v->held = 0;
+            v->hold_rank = 0;
+            v->front = 0;
+            v->stall_counted = 0;
+            v->wanted = false;
+            v->done_us = 0;
+            v->desktop = nullptr;
+            v->signature = nullptr;
+            InterlockedIncrement(&pso->variant_count); // publishes it, filled in
+            *added = true;
+        }
     }
     ReleaseSRWLockExclusive(&pso->lock);
-    if (!v)
+    if (!v && !oom)
         LOG_W_ONCE("d3d12", "a pipeline is drawn with more than %d sets of formats; draws skipped",
                    PIPELINE_MAX_VARIANTS);
     // The pixel program declares each output as the number type of the target its pipeline was made for;
@@ -2119,11 +2165,8 @@ static ShaderProgram* quad_program(ConsolePipelineState* pso) {
     AcquireSRWLockExclusive(&pso->lock);
     if (!pso->quad_asked) {
         ShaderProgram* ps = pso->programs[1];
-        if (ps) {
-            ShaderInfo info = ps->info;
-            info.ps_quad_mask = 1;
-            pso->quad_program = shader_program_with_info(ps, info);
-        }
+        if (ps)
+            pso->quad_program = shader_program_with_quad_mask(ps);
         MemoryBarrier();
         pso->quad_asked = 1;
     }
@@ -2154,7 +2197,9 @@ bool console_pipeline_quad_mask_usable(ConsolePipelineState* pso) {
 #define SCREEN_PASS_STALL_US 12000000ull
 
 static bool is_screen_pass(const ConsolePipelineState* pso, const PipelineOutputs* outputs) {
-    const PipelineFixedState& f = pso->fixed;
+    if (!pso->fixed)
+        return false;
+    const PipelineFixedState& f = *pso->fixed;
     return !pso->compute && !pso->mesh && f.element_count == 0 && !f.depth_stencil.DepthEnable &&
            f.topology_type == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE && outputs && outputs->render_target_count;
 }
@@ -2658,7 +2703,7 @@ static void CALLBACK recipe_job_tp(PTP_CALLBACK_INSTANCE, void* context) {
 // before the title starts, and it is counted. Runs on the worker that made it.
 static void note_graphics_pipeline(const ConsolePipelineState* pso, const PipelineOutputs& outputs,
                                    ID3DBlob* signature, u32 driver_ms) {
-    if (!pso->identity || !pso->programs[0])
+    if (!pso->identity || !pso->programs[0] || !pso->fixed)
         return;
     BookRecipe r;
     memset(&r, 0, sizeof(r));
@@ -2672,7 +2717,7 @@ static void note_graphics_pipeline(const ConsolePipelineState* pso, const Pipeli
     r.flags = pso->mesh ? RECIPE_MESH : 0;
     r.driver_ms = driver_ms;
     r.outputs = outputs;
-    pipeline_fixed_normalize(pso->fixed, &r.fixed);
+    r.fixed = *pso->fixed;
     const void* blob = signature->GetBufferPointer();
     u32 blob_size = (u32)signature->GetBufferSize();
     bool new_signature = pipeline_book_needs_signature(r.signature, blob_size);
@@ -2730,12 +2775,86 @@ static u64 hash_fixed_state(const PipelineFixedState& f, u64 h) {
     return h;
 }
 
+// Immutable intern table for normalized PipelineFixedState structs: titles create tens of thousands
+// of graphics pipelines sharing a few hundred distinct fixed-function states.
+struct FixedStateEntry {
+    u64 hash;
+    PipelineFixedState* state;
+};
+
+static SRWLOCK g_fixed_lock = SRWLOCK_INIT;
+static FixedStateEntry* g_fixed_table = nullptr;
+static u32 g_fixed_cap = 0;
+static u32 g_fixed_count = 0;
+
+static const PipelineFixedState* fixed_table_find_locked(u64 h, const PipelineFixedState& norm) {
+    if (!g_fixed_cap)
+        return nullptr;
+    u32 mask = g_fixed_cap - 1;
+    for (u32 slot = (u32)h & mask; g_fixed_table[slot].state; slot = (slot + 1) & mask) {
+        if (g_fixed_table[slot].hash == h && memcmp(g_fixed_table[slot].state, &norm, sizeof(norm)) == 0)
+            return g_fixed_table[slot].state;
+    }
+    return nullptr;
+}
+
+static const PipelineFixedState* intern_fixed_state(const PipelineFixedState& raw) {
+    PipelineFixedState norm;
+    pipeline_fixed_normalize(raw, &norm);
+    u64 h = hash_fixed_state(norm, 0xcbf29ce484222325ull);
+    if (!h)
+        h = 1;
+    AcquireSRWLockShared(&g_fixed_lock);
+    const PipelineFixedState* found = fixed_table_find_locked(h, norm);
+    ReleaseSRWLockShared(&g_fixed_lock);
+    if (found)
+        return found;
+
+    AcquireSRWLockExclusive(&g_fixed_lock);
+    found = fixed_table_find_locked(h, norm);
+    if (!found) {
+        if (g_fixed_count * 2 >= g_fixed_cap) {
+            u32 new_cap = g_fixed_cap ? g_fixed_cap * 2 : 256;
+            FixedStateEntry* grown = (FixedStateEntry*)calloc(new_cap, sizeof(FixedStateEntry));
+            if (grown) {
+                u32 mask = new_cap - 1;
+                for (u32 i = 0; i < g_fixed_cap; i++) {
+                    if (!g_fixed_table[i].state)
+                        continue;
+                    u32 slot = (u32)g_fixed_table[i].hash & mask;
+                    while (grown[slot].state)
+                        slot = (slot + 1) & mask;
+                    grown[slot] = g_fixed_table[i];
+                }
+                free(g_fixed_table);
+                g_fixed_table = grown;
+                g_fixed_cap = new_cap;
+            }
+        }
+        if (g_fixed_cap && g_fixed_count * 2 < g_fixed_cap) {
+            PipelineFixedState* copy = (PipelineFixedState*)malloc(sizeof(PipelineFixedState));
+            if (copy) {
+                *copy = norm;
+                u32 mask = g_fixed_cap - 1;
+                u32 slot = (u32)h & mask;
+                while (g_fixed_table[slot].state)
+                    slot = (slot + 1) & mask;
+                g_fixed_table[slot] = {h, copy};
+                g_fixed_count++;
+                found = copy;
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&g_fixed_lock);
+    return found;
+}
+
 static u64 pipeline_identity(const ConsolePipelineState* pso) {
     u64 h = hash_u64(0xcbf29ce484222325ull, pso->compute);
     for (u32 i = 0; i < 2; i++)
         h = hash_u64(h, pso->programs[i] ? pso->programs[i]->key : 0);
-    if (!pso->compute)
-        h = hash_fixed_state(pso->fixed, h);
+    if (!pso->compute && pso->fixed)
+        h = hash_fixed_state(*pso->fixed, h);
     return h ? h : 1;
 }
 

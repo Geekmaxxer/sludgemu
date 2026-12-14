@@ -11,7 +11,7 @@
 static void make_binary(ShaderBinary* b, u32 seed) {
     memset(b, 0, sizeof(*b));
     b->dxil_size = 1000 + seed;
-    b->dxil = malloc(b->dxil_size);
+    b->dxil = shader_binary_alloc(b->dxil_size);
     b->dxil_owner = b->dxil;
     for (usize i = 0; i < b->dxil_size; i++)
         ((u8*)b->dxil)[i] = (u8)(i * 7 + seed);
@@ -305,7 +305,7 @@ void test_shader_cache_ownership() {
         ShaderBinary b;
         memset(&b, 0, sizeof(b));
         b.dxil_size = 512 + i * 37;
-        b.dxil = malloc(b.dxil_size);
+        b.dxil = shader_binary_alloc(b.dxil_size);
         CHECK(b.dxil != nullptr);
         if (!b.dxil)
             break;

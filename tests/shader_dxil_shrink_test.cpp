@@ -9,6 +9,7 @@
 
 #include "gpu/shader_cache.h"
 #include "gpu/shader_programs.h"
+#include "hle/d3d12/d3d12_objects.h"
 #include "test.h"
 
 // shader_programs.cpp queries the device for this; the shrink/reload paths under test never branch
@@ -31,10 +32,15 @@ static bool matches(const ShaderBinary& b, const u8* bytes, usize size) {
 }
 
 void test_shader_dxil_shrink() {
-    // A sole-owned heap payload (never interned): freed exactly once.
+    // Regression guards: cold ShaderInfo / PipelineFixedState / PipelineVariant storage must stay
+    // outlined so tens of thousands of live programs and pipelines do not pin hundreds of MiB.
+    CHECK(sizeof(ShaderProgram) <= 2048);
+    CHECK(sizeof(ConsolePipelineState) <= 512);
+
+    // A sole-owned heap payload (never interned): freed exactly once on the dedicated DXIL heap.
     {
         ShaderProgram* p = make_program(0xB1, 64);
-        p->binary.dxil = malloc(64);
+        p->binary.dxil = shader_binary_alloc(64);
         p->binary.dxil_owner = p->binary.dxil;
         memset(p->binary.dxil, 0x5A, 64);
         p->binary.dxil_size = 64;
@@ -42,6 +48,7 @@ void test_shader_dxil_shrink() {
         CHECK(shader_program_release_dxil(p, &had) == 64 && had && p->binary.dxil == nullptr);
         bool had2 = true;
         CHECK(shader_program_release_dxil(p, &had2) == 0 && !had2);
+        shader_binary_heap_compact();
         free(p);
     }
 

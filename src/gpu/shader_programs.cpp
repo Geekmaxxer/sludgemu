@@ -533,7 +533,8 @@ static void dump(const ShaderProgram* p, const char* hlsl, const char* reason) {
     if (!g_dump_dir[0])
         return;
     dump_file(p, "bin", p->code, p->code_size);
-    dump_file(p, "info", &p->info, sizeof(p->info));
+    if (p->info)
+        dump_file(p, "info", p->info, sizeof(*p->info));
     char path[MAX_PATH + 64];
     snprintf(path, sizeof(path), "%s\\%016llx.hlsl", g_dump_dir, (unsigned long long)p->key);
     FILE* f = fopen(path, "w");
@@ -550,7 +551,8 @@ static void dump_dxil(const ShaderProgram* p, const DxilBytes& dxil) {
     if (!g_dump_dir[0])
         return;
     dump_file(p, "bin", p->code, p->code_size);
-    dump_file(p, "info", &p->info, sizeof(p->info));
+    if (p->info)
+        dump_file(p, "info", p->info, sizeof(*p->info));
     dump_file(p, "dxil", dxil.data, dxil.size);
 }
 
@@ -559,21 +561,23 @@ static void dump_dxil(const ShaderProgram* p, const DxilBytes& dxil) {
 // nothing on are dropped as the hardware would, but the console compiler never makes such a pair: the
 // register value is likely not the one the console runs with, and a clip plane or layer may be lost.
 static void check_translation(const ShaderProgram* p, const TranslatedShader& t) {
-    if (p->info.wave_size && t.code_wave_size && t.code_wave_size != p->info.wave_size)
+    if (!p->info)
+        return;
+    if (p->info->wave_size && t.code_wave_size && t.code_wave_size != p->info->wave_size)
         LOG_W("gpu", "shader %016llx: launched as wave%u, but its code is wave%u", (unsigned long long)p->key,
-              p->info.wave_size, t.code_wave_size);
+              p->info->wave_size, t.code_wave_size);
     if (t.dropped_position_exports)
         LOG_W(
             "gpu",
             "shader %016llx: position exports 0x%x dropped: PA_CL_VS_OUT_CNTL 0x%08x places nothing on them",
-            (unsigned long long)p->key, t.dropped_position_exports, p->info.vs_out_cntl);
+            (unsigned long long)p->key, t.dropped_position_exports, p->info->vs_out_cntl);
 }
 
 // Translates the program to HLSL in `t`; false (logged, and the HLSL released) if it can't be.
 static bool translate_program(const ShaderProgram* p, TranslatedShader* t) {
     ProfActivityGuard act("shader_hlsl_trans", p->key);
     u64 t0 = prof_now_qpc();
-    bool translated = shader_translate(p->code, p->code_size, p->info, g_target, t);
+    bool translated = shader_translate(p->code, p->code_size, *p->info, g_target, t);
     prof_record(PROF_SHADER_HLSL_TRANS, prof_qpc_to_us(prof_now_qpc() - t0), p->key, "shader", "hlsl_trans");
     check_translation(p, *t);
     if (!translated) {
@@ -636,32 +640,35 @@ static bool compile_program(Worker& w, const ShaderProgram* p, const TranslatedS
 
 static SRWLOCK g_code_lock = SRWLOCK_INIT;
 
-// One holder of the program's code is done with it; the last frees it.
+// One holder of the program's code and inputs is done with them; the last frees both together.
 static void release_code(ShaderProgram* p) {
     if (InterlockedDecrement(&p->code_refs) == 0) {
         AcquireSRWLockExclusive(&g_code_lock);
-        u8* old = p->code;
+        ShaderInfo* old = p->info;
+        p->info = nullptr;
         p->code = nullptr;
         ReleaseSRWLockExclusive(&g_code_lock);
-        free(old);
+        shader_binary_free_owner(old);
     }
 }
 
-ShaderProgram* shader_program_with_info(ShaderProgram* p, const ShaderInfo& info) {
+ShaderProgram* shader_program_with_quad_mask(ShaderProgram* p) {
     u8* code = nullptr;
     u32 size = 0;
+    ShaderInfo info = {};
     AcquireSRWLockShared(&g_code_lock);
-    if (p->code && (code = (u8*)malloc(p->code_size)) != nullptr) {
+    if (p->code && p->info && (code = (u8*)malloc(p->code_size)) != nullptr) {
         memcpy(code, p->code, p->code_size);
         size = p->code_size;
+        info = *p->info;
     }
     ReleaseSRWLockShared(&g_code_lock);
-    ShaderInfo stored;
-    if (!code && !code_store_get(p->key, &code, &size, &stored)) {
+    if (!code && !code_store_get(p->key, &code, &size, &info)) {
         LOG_W("gpu", "program %016llx: its code is gone, so it can't be translated with other inputs",
               (unsigned long long)p->key);
         return nullptr;
     }
+    info.ps_quad_mask = 1;
     ShaderProgram* other = shader_program_get(code, size, info);
     free(code);
     return other;
@@ -676,12 +683,12 @@ bool shader_program_compile_hlsl(const ShaderProgram* p, ShaderBinary* out) {
     ShaderInfo info = {};
     if (!code_store_get(p->key, &code, &code_size, &info)) {
         AcquireSRWLockShared(&g_code_lock);
-        if (p->code && p->code_size) {
+        if (p->code && p->info && p->code_size) {
             code = (u8*)malloc(p->code_size);
             if (code) {
                 memcpy(code, p->code, p->code_size);
                 code_size = p->code_size;
-                info = p->info;
+                info = *p->info;
             }
         }
         ReleaseSRWLockShared(&g_code_lock);
@@ -693,7 +700,7 @@ bool shader_program_compile_hlsl(const ShaderProgram* p, ShaderBinary* out) {
     tmp.key = p->key;
     tmp.code = code;
     tmp.code_size = code_size;
-    tmp.info = info;
+    tmp.info = &info;
     TranslatedShader t = {};
     if (!translate_program(&tmp, &t)) {
         free(code);
@@ -716,7 +723,7 @@ bool shader_program_compile_hlsl(const ShaderProgram* p, ShaderBinary* out) {
 // translate it before titles create it (gpu/pipeline_warmup.h).
 static void store_code(void* context) {
     ShaderProgram* p = (ShaderProgram*)context;
-    if (code_store_put(p->key, p->code, p->code_size, p->info) == CODE_PUT_FAILED)
+    if (code_store_put(p->key, p->code, p->code_size, *p->info) == CODE_PUT_FAILED)
         LOG_W_ONCE("gpu",
                    "code store: cannot keep program %016llx (error %lu); later translator builds can't make "
                    "its pipelines before the title starts",
@@ -802,7 +809,7 @@ static bool intern_dxil(ShaderBinary& b) {
             if (tombstone == DXIL_INTERN_SIZE)
                 tombstone = slot;
         } else if (e.hash == hash && e.size == b.dxil_size && memcmp(e.dxil, b.dxil, b.dxil_size) == 0) {
-            free(b.dxil_owner); // joiner's own allocation; the intern payload stays
+            shader_binary_free_owner(b.dxil_owner); // joiner's own allocation; the intern payload stays
             b.dxil_owner = nullptr;
             b.dxil = (void*)e.dxil; // intern-owned payload
             e.refs++;
@@ -838,7 +845,8 @@ static bool intern_release(const void* ptr, usize size) {
         if (e.dxil != DXIL_INTERN_TOMBSTONE && e.dxil == ptr) {
             bool last = --e.refs == 0;
             if (last) {
-                free(e.owner); // the allocation owning the payload, never the payload pointer itself
+                shader_binary_free_owner(
+                    e.owner); // the allocation owning the payload, never the payload pointer itself
                 e.owner = nullptr;
                 e.dxil = DXIL_INTERN_TOMBSTONE;
                 g_dxil_intern_count--;
@@ -1046,7 +1054,7 @@ static DxilBuild build_dxil(Worker& w, const ShaderProgram* p, TranslatedShader*
     {
         ProfActivityGuard act("shader_ir_lift", p->key);
         u64 t0 = prof_now_qpc();
-        bool ok = shader_translate_ir(p->code, p->code_size, p->info, g_target, w.ir, w.ir_desc, t);
+        bool ok = shader_translate_ir(p->code, p->code_size, *p->info, g_target, w.ir, w.ir_desc, t);
         prof_record(PROF_SHADER_IR_LIFT, prof_qpc_to_us(prof_now_qpc() - t0), p->key, "shader", "ir_lift");
         w.ir_populated = true;
         if (!ok) {
@@ -1253,6 +1261,7 @@ static void report_drained(const LARGE_INTEGER& start) {
           g_stats.fallbacks, failed, compile_waits, (unsigned long long)(compile_peak >> 20),
           g_stats.interned, g_stats.interned_bytes, (unsigned long long)(ir_released >> 20));
     maybe_shrink_dxil();
+    shader_binary_heap_compact();
 }
 
 static DWORD WINAPI worker_main(void* param) {
@@ -1607,7 +1616,7 @@ static u64 release_dxil(ShaderProgram* p, bool* had_dxil, bool idle_only, u64 no
             if (intern_release(b.dxil, b.dxil_size))
                 freed = b.dxil_size;
         } else {
-            free(b.dxil_owner);
+            shader_binary_free_owner(b.dxil_owner);
             freed = b.dxil_size;
         }
         b.dxil = nullptr;
@@ -1643,10 +1652,12 @@ void shader_programs_shrink_dxil() {
         }
     }
     ReleaseSRWLockShared(&g_program_lock);
-    if (shrunk)
+    if (shrunk) {
+        shader_binary_heap_compact();
         LOG_I("gpu",
               "shader DXIL shrink: %u programs let go, %llu MiB freed (reloaded from the disk cache on demand)",
               shrunk, (unsigned long long)(freed >> 20));
+    }
 }
 
 bool shader_programs_init(ID3D12Device* device, const ShaderTarget& target, const wchar_t* cache_root) {
@@ -1756,7 +1767,7 @@ void shader_programs_memory_usage(u32* count, u64* owned_dxil_bytes, u64* code_b
                 ReleaseSRWLockShared(&p->binary_lock);
             }
             if (p->code)
-                code += p->code_size;
+                code += p->code_size + sizeof(ShaderInfo);
         }
         ReleaseSRWLockShared(&g_program_lock);
     }
@@ -1798,20 +1809,25 @@ static ShaderProgram* get_program(const void* code, u32 code_size, const ShaderI
     ShaderProgram* p = nullptr;
     if (g_program_count < PROGRAM_TABLE_SIZE / 2) {
         p = (ShaderProgram*)calloc(1, sizeof(ShaderProgram));
-        u8* copy = p ? (u8*)malloc(code_size) : nullptr;
-        if (p && copy) {
+        usize info_stride = ALIGN_UP(sizeof(ShaderInfo), 16);
+        u8* inputs = p ? (u8*)shader_binary_alloc(info_stride + code_size) : nullptr;
+        if (p && inputs) {
+            ShaderInfo* info_copy = (ShaderInfo*)inputs;
+            u8* copy = inputs + info_stride;
+            *info_copy = info;
             memcpy(copy, code, code_size);
+            p->info = info_copy;
             p->code = copy;
             p->code_size = code_size;
             p->code_refs = need == STORE_PUT ? 2 : 1;
             p->store_noted = by_title || store_need(key) == STORE_NOTHING;
-            p->info = info;
             p->stage = info.stage;
             p->key = key;
             p->code_tag = shader_code_tag(code, code_size);
             g_programs[slot] = p;
             g_program_count++;
         } else {
+            shader_binary_free_owner(inputs);
             free(p);
             p = nullptr;
         }

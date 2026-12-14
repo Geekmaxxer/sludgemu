@@ -1053,7 +1053,9 @@ struct ConsolePipelineState {
     bool mesh;                  // graphics: a mesh pipeline (programs: mesh, pixel); drawn by DispatchMesh
     bool translated;            // programs were requested (otherwise draws with it are skipped)
     ShaderProgram* programs[2]; // graphics: vertex, pixel (may be null); compute: compute
-    PipelineFixedState fixed;
+    // Graphics pipelines: normalized fixed-function state interned for process lifetime; nullptr for
+    // compute or untranslated pipelines.
+    const PipelineFixedState* fixed;
     u16 ps_integer_targets; // the pixel program's target number types (ShaderInfo::ps_integer_targets)
     // The pixel program translated for per-pixel quad sample masks (ShaderInfo::ps_quad_mask), asked for
     // when first drawn under one: set (or left null when it can't be) before quad_asked.
@@ -1073,11 +1075,11 @@ struct ConsolePipelineState {
     volatile long dispatch_book_noted; // compute: BOOK_DISPATCHED noted in the pipeline book
     u64 book_signature; // compute: its desktop root signature in the pipeline book (set before READY)
 
-    // Variants are only added (under the lock), each filled in before the count that publishes it:
-    // draws find theirs without locking.
+    // Variants are allocated lazily on first add_variant (1 slot for compute, PIPELINE_MAX_VARIANTS
+    // for graphics) and published before variant_count increments: draws find theirs without locking.
     SRWLOCK lock;
     volatile long variant_count;
-    PipelineVariant variants[PIPELINE_MAX_VARIANTS];
+    PipelineVariant* volatile variants;
     volatile long skip_reported; // why its draws are skipped was logged
     volatile long late_reported; // draws skipped while it is being made were logged
     // A screen pass (see is_screen_pass) waited past the budget for itself once and still wasn't made: its
