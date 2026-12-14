@@ -2277,8 +2277,24 @@ static void test_store_traps() {
     mem_remove_write_listener(on_write);
 }
 
-// Device writes: pending until their event is set, then reported like CPU writes; and the addresses
-// showing a frame, for writes through page numbers.
+// Device writes: pending until their event is set (or polled callback completes), then reported like
+// CPU writes; and the addresses showing a frame, for writes through page numbers.
+struct PolledDeviceMock {
+    bool done[4];
+    u32 released[4];
+    u32 release_calls;
+};
+
+static bool polled_mock_is_done(void* ctx, u64 token) {
+    return ((PolledDeviceMock*)ctx)->done[(u32)token];
+}
+
+static void polled_mock_release(void* ctx, u64 token) {
+    PolledDeviceMock* m = (PolledDeviceMock*)ctx;
+    m->released[(u32)token]++;
+    m->release_calls++;
+}
+
 static void test_device_writes() {
     mem_add_write_listener(on_write);
     g_write_reports = 0;
@@ -2307,6 +2323,140 @@ static void test_device_writes() {
     mem_poll_device_writes();
     CHECK(g_write_reports == 1 && g_write_base == 0x40 && g_write_size == 2 * PAGE);
     CHECK(!mem_device_writes_pending_frame(0x40));
+
+    // Polled address-only group: unsorted, overlapping, adjacent, and disjoint spans coalesce for
+    // binary-search queries while preserving original span count and order in notify_write.
+    PolledDeviceMock mock = {};
+    MemSpan addr_spans[4] = {
+        {0x50000, 0x2000, false},
+        {0x11000, 0x1000, false},
+        {0x10000, 0x1000, false},
+        {0x10800, 0x1000, false},
+    };
+    mem_expect_device_writes_polled(polled_mock_is_done, polled_mock_release, &mock, 1, addr_spans, 4);
+    CHECK(mem_device_writes_outstanding());
+    CHECK(!mem_device_writes_pending_frame(0x40));
+    CHECK(!mem_device_writes_pending(0x0F000, 0x1000));
+    CHECK(mem_device_writes_pending(0x0F800, 0x1000));
+    CHECK(mem_device_writes_pending(0x10000, 0x10));
+    CHECK(mem_device_writes_pending(0x11FF0, 0x10));
+    CHECK(!mem_device_writes_pending(0x12000, 0x3E000));
+    CHECK(mem_device_writes_pending(0x12000, 0x3E001));
+    CHECK(mem_device_writes_pending(0x51000, 0x2000));
+    CHECK(!mem_device_writes_pending(0x52000, 0x1000));
+    g_write_reports = 0;
+    mem_poll_device_writes();
+    CHECK(g_write_reports == 0 && mock.release_calls == 0);
+    mock.done[1] = true;
+    mem_poll_device_writes();
+    CHECK(mock.release_calls == 1 && mock.released[1] == 1);
+    CHECK(g_write_reports == 4 && g_write_base == 0x10800 && g_write_size == 0x1000);
+    CHECK(!mem_device_writes_outstanding() && !mem_device_writes_pending(0x10000, 0x10));
+
+    // Polled frame-only group: unsorted + adjacent frame spans coalesce and skip addr_groups.
+    mock = {};
+    MemSpan frame_spans[2] = {
+        {0x60, PAGE, true},
+        {0x40, 2 * PAGE, true},
+    };
+    mem_expect_device_writes_polled(polled_mock_is_done, polled_mock_release, &mock, 2, frame_spans, 2);
+    CHECK(mem_device_writes_outstanding());
+    CHECK(!mem_device_writes_pending(0x40, 0x10));
+    CHECK(!mem_device_writes_pending_frame(0x30));
+    CHECK(mem_device_writes_pending_frame(0x40) && mem_device_writes_pending_frame(0x50) &&
+          mem_device_writes_pending_frame(0x60));
+    CHECK(!mem_device_writes_pending_frame(0x70));
+    g_write_reports = 0;
+    mock.done[2] = true;
+    mem_poll_device_writes();
+    CHECK(mock.release_calls == 1 && mock.released[2] == 1);
+    CHECK(g_write_reports == 2 && g_write_base == 0x40 && g_write_size == 2 * PAGE);
+    CHECK(!mem_device_writes_pending_frame(0x40) && !mem_device_writes_outstanding());
+
+    // Mixed multi-group batch drain: event group 0 + polled group 2 finish in one poll while polled
+    // group 1 remains pending with tightened bounds.
+    mock = {};
+    done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    MemSpan sp0 = {0x10000, 0x1000, false};
+    MemSpan sp1 = {0x30000, 0x1000, false};
+    MemSpan sp2 = {0x90000, 0x1000, false};
+    mem_expect_device_writes(done, &sp0, 1);
+    mem_expect_device_writes_polled(polled_mock_is_done, polled_mock_release, &mock, 0, &sp1, 1);
+    mem_expect_device_writes_polled(polled_mock_is_done, polled_mock_release, &mock, 3, &sp2, 1);
+    CHECK(mem_device_writes_pending(0x10000, 0x100) && mem_device_writes_pending(0x30000, 0x100) &&
+          mem_device_writes_pending(0x90000, 0x100));
+    SetEvent(done);
+    mock.done[3] = true;
+    g_write_reports = 0;
+    mem_poll_device_writes();
+    CHECK(g_write_reports == 2 && g_write_base == 0x90000 && g_write_size == 0x1000);
+    CHECK(mock.release_calls == 1 && mock.released[0] == 0 && mock.released[3] == 1);
+    CHECK(mem_device_writes_outstanding());
+    CHECK(!mem_device_writes_pending(0x10000, 0x100) && mem_device_writes_pending(0x30000, 0x100) &&
+          !mem_device_writes_pending(0x90000, 0x100));
+    mock.done[0] = true;
+    g_write_reports = 0;
+    mem_poll_device_writes();
+    CHECK(g_write_reports == 1 && g_write_base == 0x30000 && g_write_size == 0x1000);
+    CHECK(mock.release_calls == 2 && mock.released[0] == 1);
+    CHECK(!mem_device_writes_outstanding() && !mem_device_writes_pending(0x30000, 0x100));
+
+    // Zero-size span covers nothing (but is still reported), and a zero-size query inside a
+    // pending span is not pending.
+    mock = {};
+    MemSpan zero_spans[2] = {{0xC0000, 0, false}, {0xC1000, PAGE, false}};
+    mem_expect_device_writes_polled(polled_mock_is_done, polled_mock_release, &mock, 1, zero_spans, 2);
+    CHECK(!mem_device_writes_pending(0xC0000, 0x10));
+    CHECK(!mem_device_writes_pending(0xC1800, 0));
+    CHECK(mem_device_writes_pending(0xC1800, 0x10));
+    g_write_reports = 0;
+    mock.done[1] = true;
+    mem_poll_device_writes();
+    CHECK(g_write_reports == 2 && g_write_base == 0xC1000 && g_write_size == PAGE);
+    CHECK(!mem_device_writes_outstanding());
+
+    // Address span overflowing the top of the address space saturates instead of wrapping to
+    // cover low addresses; an overflowing query range saturates the same way.
+    mock = {};
+    MemSpan ovf = {UINT64_MAX - 0x1000, 0x2000, false};
+    mem_expect_device_writes_polled(polled_mock_is_done, polled_mock_release, &mock, 2, &ovf, 1);
+    CHECK(mem_device_writes_pending(UINT64_MAX - 0x800, 0x100));
+    CHECK(mem_device_writes_pending(UINT64_MAX - 0x100, 0x10000));
+    CHECK(!mem_device_writes_pending(0x1000, 0x1000));
+    g_write_reports = 0;
+    mock.done[2] = true;
+    mem_poll_device_writes();
+    CHECK(g_write_reports == 1 && !mem_device_writes_outstanding());
+
+    // Frame run of UINT64_MAX bytes saturates its end instead of wrapping to a short run.
+    mock = {};
+    MemSpan fovf = {0x40, UINT64_MAX, true};
+    mem_expect_device_writes_polled(polled_mock_is_done, polled_mock_release, &mock, 3, &fovf, 1);
+    CHECK(mem_device_writes_pending_frame(0x40));
+    CHECK(mem_device_writes_pending_frame(0x7FFFFFFF));
+    CHECK(!mem_device_writes_pending_frame(0x30));
+    CHECK(!mem_device_writes_pending(0x40, 0x10));
+    g_write_reports = 0;
+    mock.done[3] = true;
+    mem_poll_device_writes();
+    CHECK(g_write_reports == 1 && g_write_base == 0x40 && g_write_size == UINT64_MAX);
+    CHECK(!mem_device_writes_outstanding());
+
+    // Many unsorted spans: sorting/coalescing must keep gaps exact (no run-on pending).
+    mock = {};
+    MemSpan many[40];
+    for (u32 i = 0; i < ARRAY_COUNT(many); i++)
+        many[i] = {0x200000 + (39 - i) * 0x20000, PAGE, false};
+    mem_expect_device_writes_polled(polled_mock_is_done, polled_mock_release, &mock, 0, many,
+                                    ARRAY_COUNT(many));
+    CHECK(mem_device_writes_pending(0x200000, 0x10));
+    CHECK(mem_device_writes_pending(0x200000 + 39 * 0x20000, 0x10));
+    CHECK(!mem_device_writes_pending(0x200000 + PAGE, 0x10));
+    CHECK(!mem_device_writes_pending(0x1FFFF0, 0x10));
+    g_write_reports = 0;
+    mock.done[0] = true;
+    mem_poll_device_writes();
+    CHECK(g_write_reports == 40 && !mem_device_writes_outstanding());
 
     MemAddressLimits limits = {};
     u8* a = (u8*)mem_reserve_placeholder(2 * PAGE, limits, 0, PAGE_READWRITE, 0);

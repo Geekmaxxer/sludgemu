@@ -20,6 +20,7 @@
 #include "common/log.h"
 #include "core/memory.h"
 #include "core/vfs.h"
+#include "gpu/gpu.h"
 #include "hle/dstorage/bcpack.h"
 #include "hle/hle.h"
 
@@ -387,6 +388,31 @@ class ConsoleStatusArray final : public IUnknown {
     volatile long m_refs = 1;
 };
 
+// Completion for device writes is tracked with a fence signal queued after the writes, never a
+// status entry: a status entry captures the first failure since the previous status entry, so an
+// internal one would swallow guest failures into a slot nobody reads. A fence write partitions
+// nothing and completes once the requests before it complete, failed or not. Values are issued
+// strictly increasingly on this queue's own fence, under the queue lock, so another queue's
+// signal can never report this queue's group complete early. Each enrolled group holds one COM
+// reference, released by the poller that reports it finished. UINT64_MAX from GetCompletedValue
+// is device removal, not completion, and is never counted as a finished write.
+static ID3D12Fence* create_device_fence() {
+    ID3D12Device13* device = gpu_device();
+    ID3D12Fence* fence = nullptr;
+    if (!device || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))))
+        return nullptr;
+    return fence;
+}
+
+static bool device_fence_is_done(void* ctx, u64 token) {
+    u64 completed = ((ID3D12Fence*)ctx)->GetCompletedValue();
+    return completed != UINT64_MAX && completed >= token;
+}
+
+static void device_fence_release(void* ctx, u64) {
+    ((ID3D12Fence*)ctx)->Release();
+}
+
 static const GUID* const k_queue_iids[] = {&IID_ConsoleQueue, &IID_ConsoleQueue1, &IID_ConsoleQueue2};
 
 // A command waiting for its queue to be processed.
@@ -491,10 +517,13 @@ class ConsoleQueue final : public IUnknown {
         slot_counts(&info->empty_slot_count, &info->requests_until_auto_submit);
     }
 
-    ConsoleQueue(IDStorageQueue1* desktop, const ConsoleQueueDesc1& desc, u16 capacity)
-        : m_desktop(desktop), m_desc(desc), m_capacity(capacity) {}
+    ConsoleQueue(IDStorageQueue1* desktop, const ConsoleQueueDesc1& desc, u16 capacity,
+                 ID3D12Fence* fence)
+        : m_desktop(desktop), m_desc(desc), m_capacity(capacity), m_fence(fence) {}
     ~ConsoleQueue() {
         m_desktop->Release();
+        if (m_fence)
+            m_fence->Release();
         free(m_pending);
         free(m_writes);
         free(m_write_linear);
@@ -532,6 +561,8 @@ class ConsoleQueue final : public IUnknown {
     bool* m_write_linear = nullptr; // VA span written via linear physical view (only flush taken pages)
     u32 m_write_count = 0;
     u32 m_write_capacity = 0;
+    ID3D12Fence* m_fence = nullptr; // ours: released in the destructor; nullptr: event fallback
+    u64 m_fence_value = 0;          // last signal value issued on m_fence; under m_lock only
     volatile long m_refs = 1;
 };
 
@@ -600,31 +631,44 @@ void ConsoleQueue::add_write(u64 base, u64 size, bool frames, bool via_linear) {
     m_writes[m_write_count++] = {base, size, frames};
 }
 
-// Memory the requests passed on write is the memory system's device writes until an event queued
-// after them is set (see mem_expect_device_writes): GPU copies of it wait for the data, and get it once
-// written. Queued before the title's own completion commands, which complete in order after it.
+// Memory the requests passed on write is the memory system's device writes until the completion
+// queued after them (our fence signal, or a fallback event where no fence is available) completes
+// (see mem_expect_device_writes): GPU copies of it wait for the data, and get it once written.
+// Queued before the title's own completion commands, which complete in order after it.
 void ConsoleQueue::finish_writes() {
     if (!m_write_count)
         return;
-    HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!done) {
+    ID3D12Fence* fence = nullptr;
+    u64 value = 0;
+    HANDLE done = nullptr;
+    if (m_fence) {
+        fence = m_fence;
+        value = ++m_fence_value;
+        fence->AddRef();
+        mem_expect_device_writes_polled(device_fence_is_done, device_fence_release, fence, value,
+                                        m_writes, m_write_count);
+    } else if ((done = CreateEventW(nullptr, TRUE, FALSE, nullptr)) != nullptr) {
+        mem_expect_device_writes(done, m_writes, m_write_count);
+    } else {
         LOG_E("dstorage", "cannot create an event (%lu); request destinations aren't tracked",
               GetLastError());
-        m_write_count = 0;
-        return;
     }
-    mem_expect_device_writes(done, m_writes, m_write_count);
-    // Clear watches and taken pages AFTER registering pending device writes so page_tables/texture_sync
-    // cannot re-take or re-watch these frames before DirectStorage finishes writing them.
-    for (u32 i = 0; i < m_write_count; i++) {
-        if (m_writes[i].frames)
-            continue;
-        if (m_write_linear[i])
-            mem_flush_taken_pages((const void*)m_writes[i].base, m_writes[i].size);
+    if (fence || done) {
+        // Clear watches and taken pages AFTER registering pending device writes so page_tables/texture_sync
+        // cannot re-take or re-watch these frames before DirectStorage finishes writing them.
+        for (u32 i = 0; i < m_write_count; i++) {
+            if (m_writes[i].frames)
+                continue;
+            if (m_write_linear[i])
+                mem_flush_taken_pages((const void*)m_writes[i].base, m_writes[i].size);
+            else
+                mem_end_write_watches((const void*)m_writes[i].base, m_writes[i].size);
+        }
+        if (fence)
+            m_desktop->EnqueueSignal(fence, value);
         else
-            mem_end_write_watches((const void*)m_writes[i].base, m_writes[i].size);
+            m_desktop->EnqueueSetEvent(done);
     }
-    m_desktop->EnqueueSetEvent(done);
     m_write_count = 0;
 }
 
@@ -1071,7 +1115,7 @@ class ConsoleFactory : public IUnknown {
               desc->base.priority, (unsigned long)hr);
         if (FAILED(hr))
             return hr;
-        ConsoleQueue* queue = new ConsoleQueue(desktop, *desc, capacity);
+        ConsoleQueue* queue = new ConsoleQueue(desktop, *desc, capacity, create_device_fence());
         hr = queue->QueryInterface(iid, out);
         queue->Release();
         return hr;

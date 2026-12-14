@@ -502,16 +502,28 @@ void mem_flush_taken_pages(const void* base, u64 size);
 // Device writes: title memory that something other than the CPU writes (DirectStorage requests),
 // finishing when `done` is signaled. Until then mem_device_writes_pending reports the memory; once
 // mem_poll_device_writes finds `done` signaled (and closes it), the spans are reported to the write
-// listener (MEM_DEVICE_WROTE). Spans are title addresses, or with `frames` set page frames: `base` the
-// page number of the first frame, `size` bytes of consecutive frames. Devices writing frames through
-// our view of physical memory name the frames: wherever the title shows them, then or later, they were
-// written (MEM_DEVICE_WROTE_FRAMES).
+// listener (MEM_DEVICE_WROTE). `done` ownership transfers to the poller (it is closed after
+// completion); either reset mode works, as pollers wait on it only under the exclusive lock, in
+// the same hold that pops a signaled group.
+// Spans are title addresses, or with `frames` set page frames: `base` the page number of the first
+// frame, `size` bytes of consecutive frames. Devices writing frames through our view of physical
+// memory name the frames: wherever the title shows them, then or later, they were written
+// (MEM_DEVICE_WROTE_FRAMES).
 struct MemSpan {
     u64 base;
     u64 size;
     bool frames;
 };
 void mem_expect_device_writes(void* done, const MemSpan* spans, u32 count);
+// Same as mem_expect_device_writes, polled via userspace callbacks instead of a kernel event handle.
+// `is_done(ctx, token)` may be called concurrently, under a shared lock, until it returns true:
+// it must not block, must not call back into mem_*, and must be level-triggered (observing
+// completion must not consume it). `release(ctx, token)` is called exactly once, without memory
+// locks held, after `is_done` returned true.
+typedef bool (*MemDevicePollFn)(void* ctx, u64 token);
+typedef void (*MemDeviceReleaseFn)(void* ctx, u64 token);
+void mem_expect_device_writes_polled(MemDevicePollFn is_done, MemDeviceReleaseFn release, void* ctx,
+                                     u64 token, const MemSpan* spans, u32 count);
 // Whether device writes into [base, base + size) haven't finished. Doesn't report finished ones.
 bool mem_device_writes_pending(u64 base, u64 size);
 // Whether device writes into the page frame with page number `pfn` haven't finished.
