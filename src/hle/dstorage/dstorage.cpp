@@ -10,6 +10,7 @@
 // decompression queue. Their failures therefore surface through DirectStorage's own status
 // arrays and error records, in order, like any other failure.
 
+#include <intrin.h>
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
@@ -387,6 +388,108 @@ class ConsoleStatusArray final : public IUnknown {
     volatile long m_refs = 1;
 };
 
+// Userspace status-array pool for tracking pending device writes without kernel event syscalls.
+#define DEVICE_STATUS_WORDS 16u
+#define DEVICE_STATUS_SLOTS (DEVICE_STATUS_WORDS * 64u) // 1024 slots (~8 KiB per queue)
+
+struct DeviceStatusPool {
+    IDStorageStatusArray* array;
+    SRWLOCK lock;
+    u64 used[DEVICE_STATUS_WORDS];
+    volatile long armed[DEVICE_STATUS_SLOTS];
+    volatile long refs;
+
+    static DeviceStatusPool* create(IDStorageFactory* factory) {
+        IDStorageStatusArray* arr = nullptr;
+        if (!factory || FAILED(factory->CreateStatusArray(DEVICE_STATUS_SLOTS, "sludgemu_device_writes",
+                                                          IID_PPV_ARGS(&arr))))
+            return nullptr;
+        DeviceStatusPool* p = (DeviceStatusPool*)calloc(1, sizeof(DeviceStatusPool));
+        if (!p) {
+            arr->Release();
+            return nullptr;
+        }
+        p->array = arr;
+        InitializeSRWLock(&p->lock);
+        p->refs = 1;
+        return p;
+    }
+
+    void release() {
+        if (InterlockedDecrement(&refs) == 0) {
+            array->Release();
+            free(this);
+        }
+    }
+
+    bool alloc_slot(u32* out_slot) {
+        AcquireSRWLockExclusive(&lock);
+        for (u32 w = 0; w < DEVICE_STATUS_WORDS; w++) {
+            u64 free_bits = ~used[w];
+            if (!free_bits)
+                continue;
+            unsigned long bit = 0;
+            _BitScanForward64(&bit, free_bits);
+            u32 slot = w * 64u + (u32)bit;
+            used[w] |= (1ull << bit);
+            InterlockedExchange(&armed[slot], 0);
+            InterlockedIncrement(&refs);
+            ReleaseSRWLockExclusive(&lock);
+            *out_slot = slot;
+            return true;
+        }
+        ReleaseSRWLockExclusive(&lock);
+        return false;
+    }
+
+    void free_slot(u32 slot) {
+        InterlockedExchange(&armed[slot], 0);
+        AcquireSRWLockExclusive(&lock);
+        used[slot >> 6] &= ~(1ull << (slot & 63u));
+        ReleaseSRWLockExclusive(&lock);
+        release();
+    }
+};
+
+static bool device_status_is_done(void* ctx, u32 slot) {
+    DeviceStatusPool* pool = (DeviceStatusPool*)ctx;
+    if (!*(volatile long*)&pool->armed[slot])
+        return false;
+    _ReadBarrier();
+    return pool->array->IsComplete(slot);
+}
+
+static void device_status_release(void* ctx, u32 slot) {
+    ((DeviceStatusPool*)ctx)->free_slot(slot);
+}
+
+struct PendingStatusSlots {
+    u32 inline_slots[64];
+    u32* slots = inline_slots;
+    u32 count = 0;
+    u32 capacity = 64;
+
+    ~PendingStatusSlots() {
+        if (slots != inline_slots)
+            free(slots);
+    }
+
+    void push(u32 slot) {
+        if (count == capacity) {
+            u32 next = capacity * 2;
+            u32* grown = (u32*)malloc((usize)next * sizeof(u32));
+            if (!grown)
+                FATAL("out of memory for status slots");
+            memcpy(grown, slots, (usize)count * sizeof(u32));
+            if (slots != inline_slots)
+                free(slots);
+            slots = grown;
+            capacity = next;
+        }
+        slots[count++] = slot;
+    }
+};
+
 static const GUID* const k_queue_iids[] = {&IID_ConsoleQueue, &IID_ConsoleQueue1, &IID_ConsoleQueue2};
 
 // A command waiting for its queue to be processed.
@@ -491,10 +594,13 @@ class ConsoleQueue final : public IUnknown {
         slot_counts(&info->empty_slot_count, &info->requests_until_auto_submit);
     }
 
-    ConsoleQueue(IDStorageQueue1* desktop, const ConsoleQueueDesc1& desc, u16 capacity)
-        : m_desktop(desktop), m_desc(desc), m_capacity(capacity) {}
+    ConsoleQueue(IDStorageQueue1* desktop, const ConsoleQueueDesc1& desc, u16 capacity,
+                 DeviceStatusPool* status_pool)
+        : m_desktop(desktop), m_desc(desc), m_capacity(capacity), m_status_pool(status_pool) {}
     ~ConsoleQueue() {
         m_desktop->Release();
+        if (m_status_pool)
+            m_status_pool->release();
         free(m_pending);
         free(m_writes);
         free(m_write_linear);
@@ -505,7 +611,7 @@ class ConsoleQueue final : public IUnknown {
     void log_failures();
     void send(const ConsoleRequest* r);
     void add_write(u64 base, u64 size, bool frames = false, bool via_linear = false);
-    void finish_writes();
+    void finish_writes(PendingStatusSlots* to_arm);
     bool auto_submit() const { return !(m_desc.options & QUEUE_OPTION_NO_AUTO_SUBMIT); }
 
     void slot_counts(u16* empty, u16* until_auto_submit) {
@@ -532,6 +638,7 @@ class ConsoleQueue final : public IUnknown {
     bool* m_write_linear = nullptr; // VA span written via linear physical view (only flush taken pages)
     u32 m_write_count = 0;
     u32 m_write_capacity = 0;
+    DeviceStatusPool* m_status_pool = nullptr;
     volatile long m_refs = 1;
 };
 
@@ -560,6 +667,7 @@ void ConsoleQueue::enqueue(const PendingCommand& c) {
 
 // The pending commands go to the desktop queue, in order, and it is submitted.
 void ConsoleQueue::process_locked() {
+    PendingStatusSlots to_arm;
     for (u32 i = 0; i < m_pending_count; i++) {
         const PendingCommand& c = m_pending[i];
         switch (c.type) {
@@ -568,18 +676,24 @@ void ConsoleQueue::process_locked() {
                 send(&c.request);
             break;
         case PENDING_STATUS:
-            finish_writes();
+            finish_writes(&to_arm);
             m_desktop->EnqueueStatus(c.status.array, c.status.index);
             break;
         case PENDING_EVENT:
-            finish_writes();
+            finish_writes(&to_arm);
             m_desktop->EnqueueSetEvent(c.event);
             break;
         }
     }
-    finish_writes();
+    finish_writes(&to_arm);
     m_pending_count = 0;
     m_desktop->Submit();
+    // Arm status slots only after Submit() so IsComplete(slot) is never sampled before the queued
+    // EnqueueStatus takes effect.
+    if (m_status_pool) {
+        for (u32 i = 0; i < to_arm.count; i++)
+            InterlockedExchange(&m_status_pool->armed[to_arm.slots[i]], 1);
+    }
     WakeAllConditionVariable(&m_drained);
 }
 
@@ -600,12 +714,33 @@ void ConsoleQueue::add_write(u64 base, u64 size, bool frames, bool via_linear) {
     m_writes[m_write_count++] = {base, size, frames};
 }
 
-// Memory the requests passed on write is the memory system's device writes until an event queued
-// after them is set (see mem_expect_device_writes): GPU copies of it wait for the data, and get it once
-// written. Queued before the title's own completion commands, which complete in order after it.
-void ConsoleQueue::finish_writes() {
+// Memory the requests passed on write is the memory system's device writes until a status entry (or
+// fallback event) queued after them completes (see mem_expect_device_writes): GPU copies of it wait for
+// the data, and get it once written. Queued before the title's own completion commands, which complete in
+// order after it.
+void ConsoleQueue::finish_writes(PendingStatusSlots* to_arm) {
     if (!m_write_count)
         return;
+    u32 slot = 0;
+    if (m_status_pool && m_status_pool->alloc_slot(&slot)) {
+        mem_expect_device_writes_polled(device_status_is_done, device_status_release, m_status_pool, slot,
+                                        m_writes, m_write_count);
+        // Clear watches and taken pages AFTER registering pending device writes so
+        // page_tables/texture_sync cannot re-take or re-watch these frames before DirectStorage
+        // finishes writing them.
+        for (u32 i = 0; i < m_write_count; i++) {
+            if (m_writes[i].frames)
+                continue;
+            if (m_write_linear[i])
+                mem_flush_taken_pages((const void*)m_writes[i].base, m_writes[i].size);
+            else
+                mem_end_write_watches((const void*)m_writes[i].base, m_writes[i].size);
+        }
+        m_desktop->EnqueueStatus(m_status_pool->array, slot);
+        to_arm->push(slot);
+        m_write_count = 0;
+        return;
+    }
     HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!done) {
         LOG_E("dstorage", "cannot create an event (%lu); request destinations aren't tracked",
@@ -1071,7 +1206,8 @@ class ConsoleFactory : public IUnknown {
               desc->base.priority, (unsigned long)hr);
         if (FAILED(hr))
             return hr;
-        ConsoleQueue* queue = new ConsoleQueue(desktop, *desc, capacity);
+        ConsoleQueue* queue =
+            new ConsoleQueue(desktop, *desc, capacity, DeviceStatusPool::create(g_desktop_factory));
         hr = queue->QueryInterface(iid, out);
         queue->Release();
         return hr;

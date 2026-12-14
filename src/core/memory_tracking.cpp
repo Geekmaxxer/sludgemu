@@ -1951,32 +1951,208 @@ bool tracking_single_step(EXCEPTION_POINTERS* ep) {
 
 struct DeviceWrites {
     HANDLE done;
-    MemSpan* spans;
+    MemDevicePollFn is_done;
+    MemDeviceReleaseFn release;
+    void* ctx;
+    u32 token;
+    MemSpan* spans; // original spans for exact notify_write order/counts (owns allocation)
+    Span* addr_iv;  // sorted, coalesced !frames [start, end) intervals
+    Span* frame_iv; // sorted, coalesced frames [pfn_lo, pfn_hi) intervals
     u32 count;
-    u64 lo, hi; // bounds of the address spans
-    bool frames; // some spans are frame spans
+    u32 addr_count;
+    u32 frame_count;
+    u64 lo, hi;             // bounds of addr_iv (UINT64_MAX, 0 if addr_count == 0)
+    u64 frame_lo, frame_hi; // bounds of frame_iv (UINT64_MAX, 0 if frame_count == 0)
 };
 
 static struct {
     DeviceWrites* groups;
     u32 count;
     u32 capacity;
+    u32 addr_groups;
+    u32 frame_groups;
+    u64 all_lo, all_hi;
+    u64 all_frame_lo, all_frame_hi;
     SRWLOCK lock;
-} g_device = {nullptr, 0, 0, SRWLOCK_INIT};
+} g_device = {nullptr, 0, 0, 0, 0, UINT64_MAX, 0, UINT64_MAX, 0, SRWLOCK_INIT};
 
-void mem_expect_device_writes(void* done, const MemSpan* spans, u32 count) {
-    DeviceWrites g = {done, (MemSpan*)malloc((usize)count * sizeof(MemSpan)), count, UINT64_MAX, 0, false};
-    if (!g.spans)
-        FATAL("out of memory for device writes");
-    memcpy(g.spans, spans, (usize)count * sizeof(MemSpan));
-    for (u32 i = 0; i < count; i++) {
-        if (spans[i].frames) {
-            g.frames = true;
-            continue;
+static int __cdecl cmp_span_start(const void* a, const void* b) {
+    u64 sa = ((const Span*)a)->start;
+    u64 sb = ((const Span*)b)->start;
+    return (sa > sb) - (sa < sb);
+}
+
+static u32 sort_and_coalesce_spans(Span* iv, u32 n) {
+    if (n <= 1)
+        return n;
+    bool sorted = true;
+    for (u32 i = 1; i < n; i++) {
+        if (iv[i].start < iv[i - 1].start) {
+            sorted = false;
+            break;
         }
-        g.lo = spans[i].base < g.lo ? spans[i].base : g.lo;
-        g.hi = spans[i].base + spans[i].size > g.hi ? spans[i].base + spans[i].size : g.hi;
     }
+    if (!sorted) {
+        if (n <= 24) {
+            for (u32 i = 1; i < n; i++) {
+                Span key = iv[i];
+                u32 j = i;
+                while (j > 0 && iv[j - 1].start > key.start) {
+                    iv[j] = iv[j - 1];
+                    j--;
+                }
+                iv[j] = key;
+            }
+        } else {
+            qsort(iv, n, sizeof(Span), cmp_span_start);
+        }
+    }
+    u32 out = 0;
+    for (u32 i = 1; i < n; i++) {
+        if (iv[i].start <= iv[out].end) {
+            if (iv[i].end > iv[out].end)
+                iv[out].end = iv[i].end;
+        } else {
+            iv[++out] = iv[i];
+        }
+    }
+    return out + 1;
+}
+
+static bool span_overlaps(const Span* iv, u32 n, u64 base, u64 end) {
+    u32 lo = 0, hi = n;
+    while (lo < hi) {
+        u32 mid = lo + ((hi - lo) >> 1);
+        if (iv[mid].end <= base)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo < n && iv[lo].start < end;
+}
+
+static bool span_contains(const Span* iv, u32 n, u64 point) {
+    u32 lo = 0, hi = n;
+    while (lo < hi) {
+        u32 mid = lo + ((hi - lo) >> 1);
+        if (iv[mid].end <= point)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo < n && iv[lo].start <= point;
+}
+
+static void device_recompute_bounds_locked() {
+    u32 addr_n = 0, frame_n = 0;
+    u64 lo = UINT64_MAX, hi = 0;
+    u64 flo = UINT64_MAX, fhi = 0;
+    for (u32 i = 0; i < g_device.count; i++) {
+        const DeviceWrites& g = g_device.groups[i];
+        if (g.addr_count) {
+            addr_n++;
+            if (g.lo < lo)
+                lo = g.lo;
+            if (g.hi > hi)
+                hi = g.hi;
+        }
+        if (g.frame_count) {
+            frame_n++;
+            if (g.frame_lo < flo)
+                flo = g.frame_lo;
+            if (g.frame_hi > fhi)
+                fhi = g.frame_hi;
+        }
+    }
+    g_device.all_lo = lo;
+    g_device.all_hi = hi;
+    g_device.all_frame_lo = flo;
+    g_device.all_frame_hi = fhi;
+    *(volatile u32*)&g_device.addr_groups = addr_n;
+    *(volatile u32*)&g_device.frame_groups = frame_n;
+}
+
+static bool device_group_done(const DeviceWrites& g) {
+    if (g.is_done)
+        return g.is_done(g.ctx, g.token);
+    return WaitForSingleObject(g.done, 0) == WAIT_OBJECT_0;
+}
+
+static void device_group_release(const DeviceWrites& g) {
+    if (g.is_done) {
+        if (g.release)
+            g.release(g.ctx, g.token);
+    } else if (g.done) {
+        CloseHandle(g.done);
+    }
+}
+
+static void expect_device_writes_impl(HANDLE done, MemDevicePollFn is_done, MemDeviceReleaseFn release,
+                                      void* ctx, u32 token, const MemSpan* spans, u32 count) {
+    u32 raw_addr = 0, raw_frame = 0;
+    for (u32 i = 0; i < count; i++) {
+        if (!spans[i].size)
+            continue;
+        if (spans[i].frames)
+            raw_frame++;
+        else
+            raw_addr++;
+    }
+    usize spans_bytes = (usize)count * sizeof(MemSpan);
+    usize iv_bytes = ((usize)raw_addr + (usize)raw_frame) * sizeof(Span);
+    usize total_bytes = spans_bytes + iv_bytes;
+    u8* buf = (u8*)malloc(total_bytes ? total_bytes : 1);
+    if (!buf)
+        FATAL("out of memory for device writes");
+
+    DeviceWrites g = {};
+    g.done = done;
+    g.is_done = is_done;
+    g.release = release;
+    g.ctx = ctx;
+    g.token = token;
+    g.spans = (MemSpan*)buf;
+    g.addr_iv = raw_addr ? (Span*)(buf + spans_bytes) : nullptr;
+    g.frame_iv = raw_frame ? (Span*)(buf + spans_bytes + (usize)raw_addr * sizeof(Span)) : nullptr;
+    g.count = count;
+    g.lo = UINT64_MAX;
+    g.hi = 0;
+    g.frame_lo = UINT64_MAX;
+    g.frame_hi = 0;
+
+    if (count)
+        memcpy(g.spans, spans, spans_bytes);
+    u32 ai = 0, fi = 0;
+    for (u32 i = 0; i < count; i++) {
+        const MemSpan& sp = spans[i];
+        if (!sp.size)
+            continue;
+        if (sp.frames) {
+            u64 pages = ((sp.size + MEM_PAGE_SIZE - 1) / MEM_PAGE_SIZE) << MEM_PAGE_NUMBER_SHIFT;
+            if (!pages)
+                continue;
+            u64 end = sp.base + pages;
+            if (end < sp.base)
+                end = UINT64_MAX;
+            g.frame_iv[fi++] = {sp.base, end};
+        } else {
+            u64 end = sp.base + sp.size;
+            if (end < sp.base)
+                end = UINT64_MAX;
+            g.addr_iv[ai++] = {sp.base, end};
+        }
+    }
+    g.addr_count = sort_and_coalesce_spans(g.addr_iv, ai);
+    if (g.addr_count) {
+        g.lo = g.addr_iv[0].start;
+        g.hi = g.addr_iv[g.addr_count - 1].end;
+    }
+    g.frame_count = sort_and_coalesce_spans(g.frame_iv, fi);
+    if (g.frame_count) {
+        g.frame_lo = g.frame_iv[0].start;
+        g.frame_hi = g.frame_iv[g.frame_count - 1].end;
+    }
+
     AcquireSRWLockExclusive(&g_device.lock);
     if (g_device.count == g_device.capacity) {
         u32 capacity = g_device.capacity ? g_device.capacity * 2 : 64;
@@ -1986,8 +2162,34 @@ void mem_expect_device_writes(void* done, const MemSpan* spans, u32 count) {
         g_device.groups = grown;
         g_device.capacity = capacity;
     }
-    g_device.groups[g_device.count++] = g;
+    g_device.groups[g_device.count] = g;
+    if (g.addr_count) {
+        if (g.lo < g_device.all_lo)
+            g_device.all_lo = g.lo;
+        if (g.hi > g_device.all_hi)
+            g_device.all_hi = g.hi;
+        *(volatile u32*)&g_device.addr_groups = g_device.addr_groups + 1;
+    }
+    if (g.frame_count) {
+        if (g.frame_lo < g_device.all_frame_lo)
+            g_device.all_frame_lo = g.frame_lo;
+        if (g.frame_hi > g_device.all_frame_hi)
+            g_device.all_frame_hi = g.frame_hi;
+        *(volatile u32*)&g_device.frame_groups = g_device.frame_groups + 1;
+    }
+    *(volatile u32*)&g_device.count = g_device.count + 1;
     ReleaseSRWLockExclusive(&g_device.lock);
+}
+
+void mem_expect_device_writes(void* done, const MemSpan* spans, u32 count) {
+    expect_device_writes_impl(done, nullptr, nullptr, nullptr, 0, spans, count);
+}
+
+void mem_expect_device_writes_polled(MemDevicePollFn is_done, MemDeviceReleaseFn release, void* ctx,
+                                     u32 token, const MemSpan* spans, u32 count) {
+    if (!is_done)
+        FATAL("polled device writes require is_done callback");
+    expect_device_writes_impl(nullptr, is_done, release, ctx, token, spans, count);
 }
 
 bool mem_device_writes_outstanding() {
@@ -1995,35 +2197,36 @@ bool mem_device_writes_outstanding() {
 }
 
 bool mem_device_writes_pending(u64 base, u64 size) {
-    if (!mem_device_writes_outstanding())
+    if (*(volatile u32*)&g_device.addr_groups == 0)
         return false;
     u64 end = base + size;
+    if (end < base)
+        end = UINT64_MAX;
     bool pending = false;
     AcquireSRWLockShared(&g_device.lock);
-    for (u32 i = 0; i < g_device.count && !pending; i++) {
-        const DeviceWrites& g = g_device.groups[i];
-        if (g.lo >= end || g.hi <= base)
-            continue;
-        for (u32 k = 0; k < g.count && !pending; k++)
-            pending = !g.spans[k].frames && g.spans[k].base < end && g.spans[k].base + g.spans[k].size > base;
+    if (g_device.all_lo < end && g_device.all_hi > base) {
+        for (u32 i = 0; i < g_device.count && !pending; i++) {
+            const DeviceWrites& g = g_device.groups[i];
+            if (!g.addr_count || g.lo >= end || g.hi <= base)
+                continue;
+            pending = span_overlaps(g.addr_iv, g.addr_count, base, end);
+        }
     }
     ReleaseSRWLockShared(&g_device.lock);
     return pending;
 }
 
 bool mem_device_writes_pending_frame(u64 pfn) {
-    if (!mem_device_writes_outstanding())
+    if (*(volatile u32*)&g_device.frame_groups == 0)
         return false;
     bool pending = false;
     AcquireSRWLockShared(&g_device.lock);
-    for (u32 i = 0; i < g_device.count && !pending; i++) {
-        const DeviceWrites& g = g_device.groups[i];
-        if (!g.frames)
-            continue;
-        for (u32 k = 0; k < g.count && !pending; k++) {
-            const MemSpan& sp = g.spans[k];
-            u64 pages = (sp.size + MEM_PAGE_SIZE - 1) / MEM_PAGE_SIZE << MEM_PAGE_NUMBER_SHIFT;
-            pending = sp.frames && pfn >= sp.base && pfn < sp.base + pages;
+    if (pfn >= g_device.all_frame_lo && pfn < g_device.all_frame_hi) {
+        for (u32 i = 0; i < g_device.count && !pending; i++) {
+            const DeviceWrites& g = g_device.groups[i];
+            if (!g.frame_count || pfn < g.frame_lo || pfn >= g.frame_hi)
+                continue;
+            pending = span_contains(g.frame_iv, g.frame_count, pfn);
         }
     }
     ReleaseSRWLockShared(&g_device.lock);
@@ -2033,27 +2236,46 @@ bool mem_device_writes_pending_frame(u64 pfn) {
 void mem_poll_device_writes() {
     if (!mem_device_writes_outstanding())
         return;
-    for (;;) {
-        // One finished group at a time, reported without the lock held.
-        DeviceWrites finished = {};
-        AcquireSRWLockExclusive(&g_device.lock);
-        for (u32 i = 0; i < g_device.count; i++) {
-            if (WaitForSingleObject(g_device.groups[i].done, 0) != WAIT_OBJECT_0)
-                continue;
-            finished = g_device.groups[i];
-            memmove(&g_device.groups[i], &g_device.groups[i + 1],
-                    (g_device.count - i - 1) * sizeof(DeviceWrites));
-            g_device.count--;
+    // Fast path: check under shared lock so readers (mem_device_writes_pending*) and concurrent
+    // pollers never stall on an exclusive lock when no group has finished yet.
+    bool any_done = false;
+    AcquireSRWLockShared(&g_device.lock);
+    for (u32 i = 0; i < g_device.count; i++) {
+        if (device_group_done(g_device.groups[i])) {
+            any_done = true;
             break;
         }
-        ReleaseSRWLockExclusive(&g_device.lock);
-        if (!finished.done)
-            return;
-        CloseHandle(finished.done);
-        for (u32 k = 0; k < finished.count; k++)
-            notify_write(finished.spans[k].base, finished.spans[k].size,
-                         finished.spans[k].frames ? MEM_DEVICE_WROTE_FRAMES : MEM_DEVICE_WROTE);
-        free(finished.spans);
+    }
+    ReleaseSRWLockShared(&g_device.lock);
+    if (!any_done)
+        return;
+
+    // Batch-pop every finished group in one exclusive lock hold, then release and notify unlocked.
+    SmallList<DeviceWrites, 16> finished;
+    AcquireSRWLockExclusive(&g_device.lock);
+    u32 keep = 0;
+    for (u32 i = 0; i < g_device.count; i++) {
+        if (device_group_done(g_device.groups[i])) {
+            finished.push(g_device.groups[i]);
+        } else {
+            if (keep != i)
+                g_device.groups[keep] = g_device.groups[i];
+            keep++;
+        }
+    }
+    if (keep != g_device.count) {
+        *(volatile u32*)&g_device.count = keep;
+        device_recompute_bounds_locked();
+    }
+    ReleaseSRWLockExclusive(&g_device.lock);
+
+    for (u32 i = 0; i < finished.count; i++) {
+        const DeviceWrites& g = finished.items[i];
+        device_group_release(g);
+        for (u32 k = 0; k < g.count; k++)
+            notify_write(g.spans[k].base, g.spans[k].size,
+                         g.spans[k].frames ? MEM_DEVICE_WROTE_FRAMES : MEM_DEVICE_WROTE);
+        free(g.spans);
     }
 }
 

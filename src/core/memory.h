@@ -512,6 +512,13 @@ struct MemSpan {
     bool frames;
 };
 void mem_expect_device_writes(void* done, const MemSpan* spans, u32 count);
+// Same as mem_expect_device_writes, polled via userspace callbacks instead of a kernel event handle.
+// `is_done(ctx, token)` must be safe to call concurrently under a shared lock without blocking;
+// `release(ctx, token)` is called once without memory locks held after `is_done` returns true.
+typedef bool (*MemDevicePollFn)(void* ctx, u32 token);
+typedef void (*MemDeviceReleaseFn)(void* ctx, u32 token);
+void mem_expect_device_writes_polled(MemDevicePollFn is_done, MemDeviceReleaseFn release, void* ctx,
+                                     u32 token, const MemSpan* spans, u32 count);
 // Whether device writes into [base, base + size) haven't finished. Doesn't report finished ones.
 bool mem_device_writes_pending(u64 base, u64 size);
 // Whether device writes into the page frame with page number `pfn` haven't finished.
