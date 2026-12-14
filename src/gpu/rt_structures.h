@@ -40,9 +40,9 @@ inline u64 rt_structure_end(u64 address, u64 bytes) {
 }
 
 // Whether [address, address + bytes) overlaps [lo, hi). Adjacent ranges (one's end the other's start) and
-// empty ranges overlap nothing.
+// empty ranges on either side overlap nothing, even strictly inside the other range.
 inline bool rt_structure_overlaps_range(u64 address, u64 bytes, u64 lo, u64 hi) {
-    return address < hi && lo < rt_structure_end(address, bytes);
+    return bytes && lo < hi && address < hi && lo < rt_structure_end(address, bytes);
 }
 
 // Number of empty 64 MiB RT blocks kept warm per heap before releasing additional empty blocks.
@@ -64,6 +64,38 @@ inline bool rt_block_should_reclaim(bool live, bool empty, u32* spares_kept, u32
     }
     return true;
 }
+
+// One pinned range of desktop structure memory (see RtLease): in block `block` of heap `heap` (0:
+// structures, 1: nodes — the HeapKind values in rt_structures.cpp) at `offset`, or the whole own buffer
+// `own` (`block`/`offset` unused then). Opaque to callers, who only store leases and hand them back.
+struct RtLeaseRange {
+    u32 heap;
+    u32 block;
+    u64 offset;
+    u64 bytes;
+    ID3D12Resource* own;
+};
+
+// A recorded list's hold on the desktop memory its builds and copies name (destination from
+// rt_structure_target, copy/update source from rt_structure_find): while pinned, that memory is not
+// retired or reused, however it was dropped meanwhile — a mapping change on another thread, or an
+// unrelated submission draining drops, must not hand the range to a newer structure while the recording
+// that named its old desktop address is still unsubmitted (or held back, or to be replayed). The
+// recording keeps the lease in its BuiltStructure: pinned at target/find time, released just after the
+// submission that runs it (the retire point taken then covers that submission, held-back numbers
+// included), re-acquired from the stored ranges when the list is executed again, and released at
+// reset/destroy if still pinned. rt_lease_acquire/rt_lease_release are idempotent via `pinned` (a
+// zero lease pins nothing); a lease is moved by copying it and not releasing the copy.
+struct RtLease {
+    RtLeaseRange ranges[2]; // the structure's desktop memory, then its stand-in nodes (0 if none)
+    u32 count;
+    bool pinned;
+};
+
+// Pins (or, when `pinned` is already set, leaves pinned) the lease's ranges; releases them (or, when not
+// pinned, does nothing) and clears `pinned` — the ranges stay stored, so a replayed list re-acquires.
+void rt_lease_acquire(RtLease* lease);
+void rt_lease_release(RtLease* lease);
 
 // A bottom-level structure's stand-in nodes (SHADER_RT_NODE_BYTES in shader/translate.h): memory of their
 // own, which passes write at `desktop` and title code reads at title GPU address `title`.
@@ -89,9 +121,12 @@ struct RtDroppedTops {
 // the top-level one's in `list`'s queue order (into `*dropped`; a top-level structure the new one replaces
 // at the same address keeps its entry until the build or copy names the new one there). The new one is in
 // no table yet (see gpu_directory_record_structure, gpu_directory_set_bottom). `*nodes` gets none (logged)
-// if there is no room for them. False (logged) without memory.
+// if there is no room for them. `*lease` (may be null) gets the new or kept structure's ranges, pinned:
+// the caller keeps it with the recording until that is submitted (see RtLease). False (logged) without
+// memory, leaving `*lease` empty.
 bool rt_structure_target(ID3D12GraphicsCommandList2* list, u64 address, u64 title_bytes, u64 capacity,
-                         bool top, u64 node_bytes, u64* location, RtNodes* nodes, RtDroppedTops* dropped);
+                         bool top, u64 node_bytes, u64* location, RtNodes* nodes, RtDroppedTops* dropped,
+                         RtLease* lease);
 
 // Publishes the bottom-level structure `address` at `location` with its stand-in nodes at title address
 // `nodes` in the directory's bottom table (gpu_directory_set_bottom), under the structures lock: false
@@ -103,14 +138,16 @@ bool rt_structure_publish_bottom(u64 address, u64 location, u64 nodes);
 
 // The queues were given the recordings that dropped structures so far: their memory is reused once the GPU
 // is done with it. Called after every queue submission, built structures or not, so structures a mapping
-// change dropped while only traces were submitted still retire instead of stalling in `dropped`; cheap
-// (one atomic read) when nothing was dropped.
+// change dropped while only traces were submitted still retire (and empty blocks are still reclaimed)
+// instead of stalling until the next build; cheap (one atomic read) while nothing dropped or retiring is
+// pending. Ranges a recording still pins (RtLease) stay in `dropped` until their list is submitted.
 void rt_structures_submitted();
 
 // The desktop structure of title structure `address`: its location, capacity, title memory, level and
-// (`nodes` may be null) stand-in nodes; false if it has none.
+// (`nodes` may be null) stand-in nodes; false if it has none. `*lease` (may be null) gets its ranges,
+// pinned as in rt_structure_target — a copy or update recorded from the returned location reads them.
 bool rt_structure_find(u64 address, u64* location, u64* capacity, u64* title_bytes, bool* top,
-                       RtNodes* nodes);
+                       RtNodes* nodes, RtLease* lease);
 
 // Records the copy of `count` instance descriptions at desktop address `src` (title memory) to `dst` (16-byte
 // aligned unordered access memory), bottom-level structures named by desktop address, and their stand-in

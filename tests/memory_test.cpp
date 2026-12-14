@@ -2390,7 +2390,9 @@ static void test_rt_structures_reclaim() {
     CHECK(rt_structure_overlaps_range(0x1000, 0x400, 0x13FF, 0x1400)); // last byte
     CHECK(!rt_structure_overlaps_range(0x1000, 0x400, 0x1400, 0x1500)); // adjacent after: no overlap
     CHECK(!rt_structure_overlaps_range(0x1000, 0x400, 0x0C00, 0x1000)); // adjacent before: no overlap
-    CHECK(!rt_structure_overlaps_range(0x1000, 0, 0x1000, 0x1400)); // empty structure range
+    CHECK(!rt_structure_overlaps_range(0x1000, 0, 0x1000, 0x1400)); // empty structure range, edge-aligned
+    CHECK(!rt_structure_overlaps_range(0x1200, 0, 0x1000, 0x1400)); // empty structure range, interior
+    CHECK(!rt_structure_overlaps_range(0x1000, 0x400, 0x1200, 0x1200)); // empty change range, interior
     // A resize from 0x1000 by 0x400 to exactly the neighbour at 0x1400 still fits; one byte over drops it
     // (and the neighbour) through the new-structure path instead of keeping a range over both.
     CHECK(!rt_structure_overlaps_range(0x1400, 0x400, 0x1000, rt_structure_end(0x1000, 0x400)));

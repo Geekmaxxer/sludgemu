@@ -8,6 +8,7 @@
 #include "gpu/graphics_pipeline.h"
 #include "gpu/gpu_window.h"
 #include "gpu/list_pool.h"
+#include "gpu/rt_structures.h"
 #include "gpu/tile_pool.h"
 #include "hle/d3d12/console_object.h"
 #include "hle/d3d12/descriptor_shadow.h"
@@ -424,6 +425,9 @@ struct ConsoleCommandList {
     // directory's bottom-level table names them when the list is submitted, not before (instances of a
     // structure not built yet would name whatever its memory holds); the list itself changes top-level
     // entries (gpu_directory_record_structure), whose old views are released when it is first submitted.
+    // `lease`/`source_lease` pin the desktop ranges the recording names (destination, and copy/update
+    // source) from recording until the submission that runs it, so an unrelated retire cannot hand the
+    // memory to a newer structure first (gpu/rt_structures.h); re-acquired on replay, released at reset.
     // Reused across resets.
     struct BuiltStructure {
         u64 address;  // the title's
@@ -431,6 +435,8 @@ struct ConsoleCommandList {
         u64 nodes;    // bottom-level: its stand-in nodes' title GPU address (0: none)
         u32 old_view; // top-level: the view its entry named before (0: none, or released)
         bool top;
+        RtLease lease;        // destination ranges (none: dropped top)
+        RtLease source_lease; // copy/update source ranges (none: build afresh)
     }* built_structures;
     u32 built_structure_count;
     u32 built_structure_capacity;

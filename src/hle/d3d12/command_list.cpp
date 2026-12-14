@@ -28,6 +28,7 @@
 #include "gpu/frame_dump.h"
 #include "gpu/gpu.h"
 #include "gpu/gpu_window.h"
+#include "gpu/rt_structures.h"
 #include "gpu/shader_programs.h"
 #include "hle/d3d12/barriers.h"
 #include "hle/d3d12/command_fixups.h"
@@ -917,8 +918,19 @@ bool list_split_deferred(ConsoleCommandList* self, DeferredDispatch* work) {
 
 // --- lifetime ----------------------------------------------------------------------------------------
 
+// Releases the pins the recording's built structures still hold (released ones are no-ops): a reset
+// discards the recording, a destroy its list, so neither may leave ranges pinned by a recording that
+// will never run.
+static void release_built_leases(ConsoleCommandList* self) {
+    for (u32 i = 0; i < self->built_structure_count; i++) {
+        rt_lease_release(&self->built_structures[i].lease);
+        rt_lease_release(&self->built_structures[i].source_lease);
+    }
+}
+
 static void list_destroy(void* object) {
     ConsoleCommandList* self = (ConsoleCommandList*)object;
+    release_built_leases(self);
     for (u32 k = 0; k < self->win_cache_count; k++) {
         if (self->win_cache[k].buffer) {
             gpu_retire(self->win_cache[k].buffer);
@@ -1015,6 +1027,7 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
         InterlockedIncrement(&g_root_view_epoch); // periodic safety refresh (mapping changes also bump epoch)
     memset(&self->state, 0, sizeof(self->state));
     self->table_count = 0;
+    release_built_leases(self);
     self->built_structure_count = 0;
     if (++self->table_seen_gen == 0) {
         memset(self->table_seen, 0, sizeof(self->table_seen));

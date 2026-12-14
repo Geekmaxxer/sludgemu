@@ -81,14 +81,24 @@ static struct {
     u64 bytes;
 } g_rt = {SRWLOCK_INIT};
 
-// Lock-free fast-path count of live entries in `g_rt.structures` (updated under `g_rt.lock` exclusive,
-// before each release of it: an insert in flight has not published its count yet, which the mapping
-// listener's fast path must not mistake for "no structures" — see on_mapping_changed).
-static volatile long g_rt_struct_count = 0;
-// Entries in `g_rt.dropped` not yet retired (incremented in finish_drop under the exclusive lock, cleared
-// in rt_structures_submitted under it): lets every submission ask cheaply whether anything is waiting.
-static volatile long g_rt_dropped_count = 0;
+// Entries in `g_rt.dropped` plus `g_rt.retiring` not yet freed (incremented in finish_drop under the
+// exclusive lock, re-derived in rt_structures_submitted under it after draining and collecting): lets
+// every submission ask cheaply whether anything is waiting, and keeps polling while only retiring
+// entries remain — clearing the count at drain time, before their retire points are reached, would
+// strand them (and the empty blocks they hold up) until the next drop.
+static volatile long g_rt_pending_count = 0;
 static volatile long g_rt_listener_registered = 0;
+
+// Recorded lists' pins on desktop ranges (RtLease, rt_structures.h): a range with a pin is not retired
+// or reused. The pin lock is a leaf — taken under the structures lock (target, find, drain) or alone
+// (acquire/release at submission, reset and destroy), and never held across any other lock — so the
+// order rt -> pins and queue -> pins cannot cycle.
+struct Pin {
+    RtLeaseRange range;
+    u32 count;
+};
+static SRWLOCK g_rt_pin_lock = SRWLOCK_INIT;
+static Array<Pin> g_rt_pins;
 
 // The passes preparing build inputs (shaders/rt_instances.hlsl, shaders/rt_indices.hlsl), made at first use.
 struct Pass {
@@ -324,21 +334,93 @@ static u32 lower_bound(u64 address) {
     return lo;
 }
 
+static bool lease_range_eq(const RtLeaseRange& a, const RtLeaseRange& b) {
+    return a.heap == b.heap && a.block == b.block && a.offset == b.offset && a.bytes == b.bytes &&
+           a.own == b.own;
+}
+
+// Pin lock held.
+static void pin_one_locked(const RtLeaseRange& range) {
+    for (u32 i = 0; i < g_rt_pins.count; i++)
+        if (lease_range_eq(g_rt_pins[i].range, range)) {
+            g_rt_pins[i].count++;
+            return;
+        }
+    g_rt_pins.push({range, 1});
+}
+
+// Pin lock held.
+static void unpin_one_locked(const RtLeaseRange& range) {
+    for (u32 i = 0; i < g_rt_pins.count; i++)
+        if (lease_range_eq(g_rt_pins[i].range, range)) {
+            if (--g_rt_pins[i].count)
+                return;
+            g_rt_pins[i] = g_rt_pins[--g_rt_pins.count];
+            return;
+        }
+}
+
+void rt_lease_acquire(RtLease* lease) {
+    if (!lease || !lease->count || lease->pinned)
+        return;
+    AcquireSRWLockExclusive(&g_rt_pin_lock);
+    for (u32 i = 0; i < lease->count; i++)
+        pin_one_locked(lease->ranges[i]);
+    ReleaseSRWLockExclusive(&g_rt_pin_lock);
+    lease->pinned = true;
+}
+
+void rt_lease_release(RtLease* lease) {
+    if (!lease || !lease->count || !lease->pinned)
+        return;
+    AcquireSRWLockExclusive(&g_rt_pin_lock);
+    for (u32 i = 0; i < lease->count; i++)
+        unpin_one_locked(lease->ranges[i]);
+    ReleaseSRWLockExclusive(&g_rt_pin_lock);
+    lease->pinned = false;
+}
+
+// Whether a dropped range is still pinned by a recorded list. Structures lock held (by the drain).
+static bool range_pinned(const Dropped& d) {
+    RtLeaseRange range = {(u32)d.heap, d.block, d.offset, d.bytes, d.own};
+    AcquireSRWLockShared(&g_rt_pin_lock);
+    bool pinned = false;
+    for (u32 i = 0; i < g_rt_pins.count && !pinned; i++)
+        pinned = lease_range_eq(g_rt_pins[i].range, range);
+    ReleaseSRWLockShared(&g_rt_pin_lock);
+    return pinned;
+}
+
+// `s`'s ranges as a lease (pinned by the caller where wanted). Structures lock held.
+static void lease_from_structure(const Structure& s, RtLease* lease) {
+    *lease = {};
+    if (s.own) {
+        lease->ranges[lease->count++] = {(u32)HEAP_STRUCTURES, 0, 0, s.capacity, s.own};
+    } else {
+        lease->ranges[lease->count++] = {(u32)HEAP_STRUCTURES, s.block, s.offset, s.capacity, nullptr};
+    }
+    if (s.nodes.bytes) {
+        lease->ranges[lease->count++] = {(u32)HEAP_NODES, s.node_block,
+                                         s.nodes.desktop -
+                                             g_rt.blocks[HEAP_NODES][s.node_block].address,
+                                         s.nodes.bytes, nullptr};
+    }
+}
+
 // Retires structure `i`'s desktop and stand-in node memory and removes it from `g_rt.structures`. Lock held.
 static void finish_drop(u32 i) {
     const Structure& s = g_rt.structures[i];
     g_rt.dropped.push({HEAP_STRUCTURES, s.block, s.offset, s.capacity, s.own});
-    InterlockedIncrement(&g_rt_dropped_count);
+    InterlockedIncrement(&g_rt_pending_count);
     if (s.nodes.bytes) {
         g_rt.dropped.push({HEAP_NODES, s.node_block,
                            s.nodes.desktop - g_rt.blocks[HEAP_NODES][s.node_block].address, s.nodes.bytes,
                            nullptr});
-        InterlockedIncrement(&g_rt_dropped_count);
+        InterlockedIncrement(&g_rt_pending_count);
     }
     memmove(&g_rt.structures[i], &g_rt.structures[i + 1],
             (g_rt.structures.count - i - 1) * sizeof(Structure));
     g_rt.structures.count--;
-    InterlockedExchange(&g_rt_struct_count, (long)g_rt.structures.count);
 }
 
 // Drops structure `i` for a build or copy on `list` into `address`, of a top-level structure if `top`: out of
@@ -376,23 +458,10 @@ static void on_mapping_changed(const u8* base, u64 size) {
         return;
     u64 lo = (u64)(uintptr_t)base;
     u64 hi = rt_structure_end(lo, size);
-    // Fast path when no structure is live. The lockless count alone cannot prove that: an insert in flight
-    // holds the lock exclusively and publishes the count only at its end, so a zero read may just mean
-    // "not published yet". A successful shared try-lock proves no insert is in flight (it needs the
-    // exclusive lock), and the count is then rechecked under it; if the try fails, the blocking probe
-    // below waits for the insert to publish and sees it.
-    bool probing = false;
-    if (InterlockedCompareExchange(&g_rt_struct_count, 0, 0) == 0 &&
-        TryAcquireSRWLockShared(&g_rt.lock)) {
-        if (!g_rt.structures.count) {
-            ReleaseSRWLockShared(&g_rt.lock);
-            return;
-        }
-        probing = true; // already holding the shared lock for the probe
-    }
-    if (!probing)
-        AcquireSRWLockShared(&g_rt.lock);
-    // Shared-lock probe so non-RT remaps do not contend for exclusive access.
+    // Shared-lock probe so non-RT remaps do not contend for exclusive access. (No lockless shortcut: an
+    // insert in flight has not published anything a lockless read could trust, and the probe below would
+    // take the shared lock either way.)
+    AcquireSRWLockShared(&g_rt.lock);
     u32 i = lower_bound(lo);
     if (i > 0 && rt_structure_overlaps_range(g_rt.structures[i - 1].address,
                                              g_rt.structures[i - 1].title_bytes, lo, hi))
@@ -435,7 +504,8 @@ void rt_structures_init() {
 }
 
 bool rt_structure_target(ID3D12GraphicsCommandList2* list, u64 address, u64 title_bytes, u64 capacity,
-                         bool top, u64 node_bytes, u64* location, RtNodes* nodes, RtDroppedTops* dropped) {
+                         bool top, u64 node_bytes, u64* location, RtNodes* nodes, RtDroppedTops* dropped,
+                         RtLease* lease) {
     // No lazy listener registration here: rt_structures_init runs at device creation, before any list of
     // the device can target a structure (see rt_structures.h).
     capacity = (capacity + ALIGNMENT - 1) & ~(u64)(ALIGNMENT - 1);
@@ -446,6 +516,8 @@ bool rt_structure_target(ID3D12GraphicsCommandList2* list, u64 address, u64 titl
     node_bytes = (node_bytes + ALIGNMENT - 1) & ~(u64)(ALIGNMENT - 1);
     *nodes = {};
     dropped->count = 0;
+    if (lease)
+        *lease = {};
     AcquireSRWLockExclusive(&g_rt.lock);
     u32 i = lower_bound(address);
     bool replaced_top = false; // a top-level structure at `address` dropped, whose entry still names it
@@ -464,6 +536,10 @@ bool rt_structure_target(ID3D12GraphicsCommandList2* list, u64 address, u64 titl
             s.title_bytes = title_bytes;
             *location = s.location;
             *nodes = s.nodes;
+            if (lease) {
+                lease_from_structure(s, lease);
+                rt_lease_acquire(lease);
+            }
             ReleaseSRWLockExclusive(&g_rt.lock);
             return true;
         }
@@ -511,9 +587,12 @@ bool rt_structure_target(ID3D12GraphicsCommandList2* list, u64 address, u64 titl
         memmove(&g_rt.structures[i + 1], &g_rt.structures[i],
                 (g_rt.structures.count - 1 - i) * sizeof(Structure));
         g_rt.structures[i] = s;
-        InterlockedExchange(&g_rt_struct_count, (long)g_rt.structures.count);
         *location = s.location;
         *nodes = s.nodes;
+        if (lease) {
+            lease_from_structure(s, lease);
+            rt_lease_acquire(lease);
+        }
     } else if (replaced_top && dropped->count < RT_MAX_DROPPED_TOPS) {
         // No new one to name in the entry of the one it replaces: out of the table now.
         dropped->address[dropped->count] = address;
@@ -524,7 +603,9 @@ bool rt_structure_target(ID3D12GraphicsCommandList2* list, u64 address, u64 titl
 }
 
 bool rt_structure_find(u64 address, u64* location, u64* capacity, u64* title_bytes, bool* top,
-                       RtNodes* nodes) {
+                       RtNodes* nodes, RtLease* lease) {
+    if (lease)
+        *lease = {};
     AcquireSRWLockShared(&g_rt.lock);
     u32 i = lower_bound(address);
     bool found = i < g_rt.structures.count && g_rt.structures[i].address == address;
@@ -535,6 +616,10 @@ bool rt_structure_find(u64 address, u64* location, u64* capacity, u64* title_byt
         *top = g_rt.structures[i].top;
         if (nodes)
             *nodes = g_rt.structures[i].nodes;
+        if (lease) {
+            lease_from_structure(g_rt.structures[i], lease);
+            rt_lease_acquire(lease);
+        }
     }
     ReleaseSRWLockShared(&g_rt.lock);
     return found;
@@ -559,12 +644,25 @@ bool rt_structure_publish_bottom(u64 address, u64 location, u64 nodes) {
 void rt_structures_submitted() {
     // A drop in flight (finish_drop under the exclusive lock, count not yet published) is missed here and
     // drained by the next submission: only its retirement waits, never its safety — nothing is reused
-    // before the retire point taken here covers the work that submitted until now.
-    if (InterlockedCompareExchange(&g_rt_dropped_count, 0, 0) == 0)
+    // before the retire point taken here covers the work that submitted until now. The pending count
+    // covers retiring entries too and is only re-derived here, after draining and collecting, so
+    // submissions keep polling (and empty blocks keep being reclaimed) while retire points are still
+    // outstanding, with no new drop needed to restart them.
+    if (InterlockedCompareExchange(&g_rt_pending_count, 0, 0) == 0)
         return;
     AcquireSRWLockExclusive(&g_rt.lock);
+    u32 kept = 0;
     for (u32 i = 0; i < g_rt.dropped.count; i++) {
         const Dropped& d = g_rt.dropped[i];
+        // A recording that named this range has not been submitted yet (or not executed again): retiring
+        // it now would take a point the recording's later submission misses, and its desktop address
+        // could be handed to a newer structure before the recording runs. It waits here until the
+        // recording's list is submitted and releases the pin; that submission precedes this drain in
+        // queue order, so the point taken then covers it.
+        if (range_pinned(d)) {
+            g_rt.dropped[kept++] = d;
+            continue;
+        }
         if (d.own) {
             gpu_retire(d.own);
             g_rt.bytes -= d.bytes;
@@ -577,9 +675,9 @@ void rt_structures_submitted() {
         r->bytes = d.bytes;
         gpu_retire_point(&r->point); // work submitted until now may still use it
     }
-    g_rt.dropped.clear();
-    InterlockedExchange(&g_rt_dropped_count, 0);
+    g_rt.dropped.count = kept;
     collect_retired();
+    InterlockedExchange(&g_rt_pending_count, (long)(g_rt.dropped.count + g_rt.retiring.count));
     ReleaseSRWLockExclusive(&g_rt.lock);
 }
 
