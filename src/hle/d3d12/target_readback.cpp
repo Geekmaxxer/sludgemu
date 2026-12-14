@@ -234,8 +234,10 @@ bool target_readback_record(ID3D12GraphicsCommandList7* list, const ConsoleResou
         layout == D3D12_BARRIER_LAYOUT_RENDER_TARGET || layout == D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE)
         return false;
     GpuAddress to;
-    // Retile destination VA baked into the recording list: escaped disposition atomically with the window.
-    if (!gpu_translate(r->gpu_address, rb->extent_end, GPU_WRITE, &to, nullptr, true)) {
+    // Retile destination VA baked into the recording list (replayable like any segment): escaped
+    // disposition atomically with the window, and sticky-route-pin the extent for page-table service.
+    if (!gpu_translate(r->gpu_address, rb->extent_end, GPU_WRITE, &to, nullptr, true, false, false,
+                       nullptr, true)) {
         LOG_W_ONCE("d3d12", "a texture write-back's title memory (0x%llx+0x%llx) isn't GPU memory",
                    (unsigned long long)r->gpu_address, (unsigned long long)rb->extent_end);
         return false;

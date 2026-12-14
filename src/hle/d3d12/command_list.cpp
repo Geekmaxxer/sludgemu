@@ -305,10 +305,11 @@ static u64 root_address(ConsoleCommandList* self, u64 address, u64 reach, GpuAcc
         LOG_W_ONCE("d3d12", "GPU address 0x%llx is outside GPU-visible memory", address);
         return 0;
     }
-    // Cache only page-table-served reaches: the storing translation route-pinned every translated
-    // page, and the bit is sticky (preserved across window service/demotion, cleared only with the
-    // entry on a mapping change, which the cache epoch keys). A later hit therefore needs no
-    // full-span re-scan: reach=1 still re-translates (and re-verifies) the first page.
+    // Cache only page-table-served reaches: the storing translation route-pinned every page it
+    // translated (the reach contract stops at the first window/prefer-window page, which stays
+    // unpinned as before reclaim), and the bit is sticky (preserved across window service/
+    // demotion, cleared only with the entry on a mapping change, which the cache epoch keys). A
+    // later hit therefore needs no full-span re-scan: reach=1 still re-translates the first page.
     if (cached && reach > 1 && was_pt)
         *cached = ((seen & ~3ull) == base_key) ? (base_key | (seen & 3ull) | need_flags) : (base_key | need_flags);
     u64 result = a.desktop_address;
