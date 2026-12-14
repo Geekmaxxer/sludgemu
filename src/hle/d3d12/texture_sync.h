@@ -130,6 +130,10 @@ ConsoleResource* texture_sync_host_written_at(u64 address, const D3D12_RESOURCE_
 // was copied into.
 void texture_sync_supersede(u64 start, u64 end);
 
+// The tile queue's submission after which `r` holds what its memory held when last marked: UINT64_MAX while
+// an upload of it isn't submitted, 0 without a tile queue (work using it follows its uploads then). Cheap.
+u64 texture_sync_fill_point(const ConsoleResource* r);
+
 // Whether uploads are waiting; cheap.
 bool texture_sync_pending();
 // Whether any dirty texture is ready to upload (not blocked on active device writes).

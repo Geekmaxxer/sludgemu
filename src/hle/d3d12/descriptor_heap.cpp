@@ -1405,6 +1405,96 @@ static bool queue_show_record(ConsoleDescriptorHeap* heap, u32 desktop_index, u6
     return true;
 }
 
+// Views whose textures are still being filled (see console_descriptor_follow_fills).
+struct FillingView {
+    ConsoleDescriptorHeap* heap; // both with a reference
+    u64 id;
+    u32 slot;
+};
+
+struct FillingViews {
+    FillingView* items;
+    u32 count;
+    u32 capacity;
+
+    void push(const FillingView& v) {
+        if (count == capacity) {
+            u32 grown_capacity = capacity ? capacity * 2 : 256;
+            FillingView* grown = (FillingView*)realloc(items, grown_capacity * sizeof(FillingView));
+            if (!grown)
+                FATAL("out of memory tracking views of textures being filled");
+            items = grown;
+            capacity = grown_capacity;
+        }
+        items[count++] = v;
+    }
+};
+
+static struct {
+    SRWLOCK lock; // leaf lock, taken under slot locks
+    CONDITION_VARIABLE work;
+    FillingViews waiting; // for a submission to follow them
+    FillingViews handed;  // to the thread that shows them, once the tile queue finished `number`
+    u64 number;
+    u64 value;          // what it signals `shown` with after them
+    ID3D12Fence* shown; // nullptr without the thread: views show at once
+} g_fills = {SRWLOCK_INIT, CONDITION_VARIABLE_INIT};
+
+// Whether the view of record `r` has to wait until its texture is filled: queued then, and the slot keeps the
+// view it shows. A slot that shows none has no work reading it. Relocated tables belong to one recording, so
+// no work in flight reads those either. Slot lock held.
+static bool wait_for_fill(ConsoleDescriptorHeap* heap, u32 slot, u32 desktop_index, u64 id,
+                          const ViewRecord* r) {
+    if (!g_fills.shown || slot != desktop_index || !(r->key.type_word & DESCRIPTOR_MARKER_IMAGE) ||
+        !r->key.keeper || !heap->shown || !heap->shown[desktop_index])
+        return false;
+    u64 point = texture_sync_fill_point((const ConsoleResource*)r->key.keeper);
+    if (point != UINT64_MAX && point <= gpu_queue_completed(gpu_tile_queue_slot()))
+        return false;
+    u64 raw_id;
+    RecordTable* t = record_table_for_id(heap->desktop_type, id, &raw_id);
+    if (!console_try_add_ref(heap))
+        return false;
+    if (!view_records_add_ref(&t->records, raw_id)) { // (also has a texture nothing showed uploaded again)
+        console_release(heap);
+        return false;
+    }
+    AcquireSRWLockExclusive(&g_fills.lock);
+    g_fills.waiting.push({heap, id, slot});
+    ReleaseSRWLockExclusive(&g_fills.lock);
+    return true;
+}
+
+bool console_descriptor_fills_waiting() {
+    return *(const volatile u32*)&g_fills.waiting.count != 0;
+}
+
+void console_descriptor_follow_fills(ID3D12CommandQueue* queue) {
+    if (!g_fills.shown)
+        return;
+    AcquireSRWLockExclusive(&g_fills.lock);
+    if (g_fills.waiting.count) {
+        for (u32 i = 0; i < g_fills.waiting.count; i++) {
+            const FillingView& v = g_fills.waiting.items[i];
+            u64 raw_id;
+            RecordTable* t = record_table_for_id(v.heap->desktop_type, v.id, &raw_id);
+            const ViewRecord* r = view_record_at(&t->records, view_record_index(raw_id));
+            u64 point = texture_sync_fill_point((const ConsoleResource*)r->key.keeper);
+            // Still dirty: its memory is being written, so on console too the view shows before the contents.
+            if (point != UINT64_MAX && point > g_fills.number)
+                g_fills.number = point;
+            g_fills.handed.push(v);
+        }
+        g_fills.waiting.count = 0;
+        g_fills.value++;
+        WakeConditionVariable(&g_fills.work);
+    }
+    u64 value = g_fills.value;
+    ReleaseSRWLockExclusive(&g_fills.lock);
+    if (g_fills.shown->GetCompletedValue() < value)
+        gpu_queue_wait_on(queue, g_fills.shown, value);
+}
+
 static void set_record(ConsoleDescriptorHeap* heap, u32 index, u64 id) {
     if (!heap->records && !id)
         return; // no record held there yet
@@ -2328,7 +2418,8 @@ static void push_copy_batch(DescriptorCopyBatch* b, D3D12_DESCRIPTOR_HEAP_TYPE t
 
 static bool mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 desktop_index, const u8* console,
                                u32 type_word, u64 id, DescriptorCopyBatch* batch,
-                               PendingShowBatch* psb = nullptr, ShowRecordBatch* sb = nullptr) {
+                               PendingShowBatch* psb = nullptr, ShowRecordBatch* sb = nullptr,
+                               bool filled = false) {
     u64 raw_id;
     RecordTable* t = record_table_for_id(heap->desktop_type, id, &raw_id);
     u32 rec_epoch = *(const volatile u32*)&t->records.epoch;
@@ -2382,6 +2473,8 @@ static bool mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 deskto
         }
         return false;
     }
+    if (r && !filled && wait_for_fill(heap, slot, desktop_index, id, r))
+        return false;
     D3D12_CPU_DESCRIPTOR_HANDLE dst = {heap->visible_cpu_start + (u64)desktop_index * heap->desktop_stride};
     // Touch before any publication: show_record/queue_show_record publish `shown` and the block
     // below publishes `seen`, so a mirror that finds this record already shown must already know
@@ -2418,6 +2511,60 @@ static bool mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 deskto
         queue_show_record(heap, desktop_index, 0, 0, slot, batch, psb, sb);
     }
     return true;
+}
+
+static void show_filled_view(const FillingView& v) {
+    ConsoleDescriptorHeap* heap = v.heap;
+    SRWLOCK* lock = heap_slot_lock(heap, v.slot);
+    AcquireSRWLockExclusive(lock);
+    u8 console[CONSOLE_DESCRIPTOR_SIZE_RESOURCE];
+    memcpy(console, heap->memory + (u64)v.slot * heap->stride, sizeof(console));
+    u32 type_word;
+    u64 names;
+    // A slot written again since was mirrored, or waits, for what it holds now.
+    if (slot_marker(heap, console, &type_word, &names) && (type_word & DESCRIPTOR_MARKER_RECORD) &&
+        names == v.id)
+        mirror_record_view(heap, v.slot, v.slot, console, type_word, v.id, nullptr, nullptr, nullptr, true);
+    ReleaseSRWLockExclusive(lock);
+    u64 raw_id;
+    RecordTable* t = record_table_for_id(heap->desktop_type, v.id, &raw_id);
+    view_records_release(&t->records, raw_id);
+    console_release(heap);
+}
+
+static DWORD WINAPI show_filled_worker(LPVOID) {
+    prof_set_thread_name(GetCurrentThreadId(), "show_filled");
+    FillingViews views = {};
+    for (;;) {
+        AcquireSRWLockExclusive(&g_fills.lock);
+        while (!g_fills.handed.count)
+            SleepConditionVariableSRW(&g_fills.work, &g_fills.lock, INFINITE, 0);
+        FillingViews taken = g_fills.handed;
+        g_fills.handed = views;
+        views = taken;
+        u64 number = g_fills.number, value = g_fills.value;
+        ReleaseSRWLockExclusive(&g_fills.lock);
+        gpu_queue_wait(gpu_tile_queue_slot(), number);
+        for (u32 i = 0; i < views.count; i++)
+            show_filled_view(views.items[i]);
+        views.count = 0;
+        g_fills.shown->Signal(value);
+    }
+}
+
+static void start_show_filled() {
+    ID3D12Fence* fence = nullptr;
+    HRESULT hr = gpu_device()->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
+    HANDLE thread =
+        SUCCEEDED(hr) ? CreateThread(nullptr, 0, show_filled_worker, nullptr, 0, nullptr) : nullptr;
+    if (!thread) {
+        LOG_W("d3d12", "no thread for views of textures being filled: they show before the contents");
+        if (fence)
+            fence->Release();
+        return;
+    }
+    CloseHandle(thread);
+    g_fills.shown = fence;
 }
 
 static constexpr u64 zero_slot_fingerprint() {
@@ -2559,7 +2706,11 @@ void console_descriptor_write_record(const DescriptorSlot& slot, const ViewKey& 
             bool same_vis = id != 0 && seen && seen->generation && seen_is_record(seen->records) &&
                             seen->address == id && heap->shown &&
                             *(const volatile u64*)&heap->shown[index] == id;
-            if (!same_vis) {
+            if (!same_vis && raw_id &&
+                wait_for_fill(heap, index, index, id,
+                              view_record_at(&t->records, view_record_index(raw_id)))) {
+                // shown once the texture is filled
+            } else if (!same_vis) {
                 u64 shown_id = id;
                 if (shown_id) {
                     // Touch before show_record publishes `shown`, via the record this write holds.
@@ -3576,6 +3727,7 @@ void console_descriptor_heap_init() {
     init_view_records();
     start_descriptor_tick();
     start_desc_sync_workers();
+    start_show_filled();
 }
 
 u32 console_descriptor_size(u32 type) {

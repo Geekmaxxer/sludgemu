@@ -329,6 +329,14 @@ static void drain_wake_uploads(PassFn pass) {
     }
 }
 
+// The work submitted next reads the views written so far: those of textures still being filled show first.
+// Queue lock held.
+static void follow_fills(ID3D12CommandQueue* desktop) {
+    if (console_descriptor_fills_waiting() && texture_sync_pending())
+        run_uploads_on_tile_queue(); // textures other threads made since this submission's uploads
+    console_descriptor_follow_fills(desktop);
+}
+
 // Hands one held-back op to the desktop queue. Queue lock held.
 static void run_op(BacklogOp& op, void* ctx_ptr) {
     BacklogRunCtx* ctx = (BacklogRunCtx*)ctx_ptr;
@@ -351,6 +359,7 @@ static void run_op(BacklogOp& op, void* ctx_ptr) {
         if (op.count && !op.internal) {
             target_tiles_submit(); // textures recorded into the lists get their tiles first
             gpu_page_tables_submit(self->desktop);
+            follow_fills(self->desktop);
         }
         gpu_queue_execute_reserved(self->desktop, self->slot, op.number, op.count, op.lists);
         for (u32 i = 0; i < op.count; i++)
@@ -379,6 +388,7 @@ static void run_op(BacklogOp& op, void* ctx_ptr) {
         if (list) {
             target_tiles_submit(); // textures the dispatch uses get their tiles first
             gpu_page_tables_submit(self->desktop);
+            follow_fills(self->desktop);
         }
         gpu_queue_execute_reserved(self->desktop, self->slot, op.number, list ? 1 : 0, &list);
         if (list)
@@ -626,6 +636,7 @@ static void submit_tiles_and_pt(ID3D12CommandQueue* desktop) {
         target_tiles_submit(); // textures recorded into the lists get their tiles first
         gpu_page_tables_submit(desktop);
     }
+    follow_fills(desktop);
 }
 
 static u64 submit(ConsoleCommandQueue* self, u32 count, ID3D12CommandList* const* lists, u32 after_slot,
