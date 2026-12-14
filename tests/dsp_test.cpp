@@ -160,7 +160,10 @@ void test_xdsp() {
             for (u32 i = 0; i < n; i++)
                 tin[i] =
                     sinf((f32)i * 0.41f + 0.3f) + 0.35f * cosf((f32)i * 1.73f) + ((i == 1) ? 0.5f : 0.0f);
-            CHECK(run_block(st1, s1, tin, tspec));
+            bool ran_fwd = run_block(st1, s1, tin, tspec);
+            CHECK(ran_fwd);
+            if (!ran_fwd)
+                return; // leak buffers: a stalled worker may still reference them
             if (n <= 128) {
                 f32 dft_worst = 0.0f;
                 for (u32 k = 0; k <= n / 2; k++) {
@@ -181,7 +184,10 @@ void test_xdsp() {
                 }
                 CHECK(dft_worst < 1e-3f);
             }
-            CHECK(run_block(st2, s2, tspec, tout));
+            bool ran_inv = run_block(st2, s2, tspec, tout);
+            CHECK(ran_inv);
+            if (!ran_inv)
+                return; // leak buffers: a stalled worker may still reference them
             f32 rt_worst = 0.0f;
             for (u32 i = 0; i < n; i++)
                 upd_worst(rt_worst, fabsf(tout[i] - tin[i]));
@@ -198,8 +204,14 @@ void test_xdsp() {
         CHECK(SUCCEEDED(dsp_activate(client, &pia, &ps2, &pst2)));
         for (u32 i = 0; i < 256; i++)
             tin[i] = sinf((f32)i * 0.23f) - 0.4f * cosf((f32)i * 1.11f);
-        CHECK(run_block(pst1, ps1, tin, tspec));
-        CHECK(run_block(pst2, ps2, tspec, tout));
+        bool ran_fwd = run_block(pst1, ps1, tin, tspec);
+        CHECK(ran_fwd);
+        if (!ran_fwd)
+            return; // leak buffers: a stalled worker may still reference them
+        bool ran_inv = run_block(pst2, ps2, tspec, tout);
+        CHECK(ran_inv);
+        if (!ran_inv)
+            return; // leak buffers: a stalled worker may still reference them
         f32 polar_worst = 0.0f;
         for (u32 i = 0; i < 256; i++)
             upd_worst(polar_worst, fabsf(tout[i] - tin[i]));
@@ -237,7 +249,10 @@ void test_xdsp() {
                 st_in[i] = sinf((f32)(b * st_block + i) * 0.09f);
                 st_in[st_block + i] = cosf((f32)(b * st_block + i) * 0.13f);
             }
-            CHECK(run_block(scstream, scs, st_in, st_out));
+            bool ran = run_block(scstream, scs, st_in, st_out);
+            CHECK(ran);
+            if (!ran)
+                return; // leak buffers: a stalled worker may still reference them
             f32 sw = 0.0f;
             for (u32 i = 0; i < st_block; i++) {
                 upd_worst(sw, fabsf(st_out[i] - st_in[i]));
@@ -288,7 +303,10 @@ void test_xdsp() {
                 c_in[i] = v;
                 c_hist[b * c_block + i] = v;
             }
-            CHECK(run_block(dcstream, dcs, c_in, c_out));
+            bool ran = run_block(dcstream, dcs, c_in, c_out);
+            CHECK(ran);
+            if (!ran)
+                return; // leak buffers: a stalled worker may still reference them
             f32 dw = 0.0f;
             for (u32 i = 0; i < c_block; i++) {
                 u32 t = b * c_block + i;
@@ -341,7 +359,10 @@ void test_xdsp() {
                 for (u32 i = 0; i != m_block; i++)
                     m_in[i] = sinf((f32)(b * m_block + i) * 0.13f) +
                               0.4f * cosf((f32)(b * m_block + i) * 0.71f);
-                CHECK(run_block(mcstream, mcs, m_in, m_out));
+                bool ran = run_block(mcstream, mcs, m_in, m_out);
+                CHECK(ran);
+                if (!ran)
+                    return; // leak buffers: a stalled worker may still reference them
                 for (u32 i = 0; i != m_block; i++) {
                     f32 expect = m_in[i];
                     if (b != 0 && i >= m_delay)
@@ -386,47 +407,55 @@ void test_xdsp() {
         DspStatus* bcs = nullptr;
         void* bcstream = nullptr;
         CHECK(SUCCEEDED(dsp_activate(client, &bconv, &bcs, &bcstream)));
-        CHECK(run_block(bcstream, bcs, b_in, b_out)); // warm up worker
+        bool ran = run_block(bcstream, bcs, b_in, b_out); // warm up worker
+        CHECK(ran);
+        if (!ran)
+            return; // leak buffers: a stalled worker may still reference them
         LARGE_INTEGER freq = {}, t0 = {}, t1 = {};
         QueryPerformanceFrequency(&freq);
         QueryPerformanceCounter(&t0);
         u32 last_seq = *(volatile u32*)&bcs->last_processed;
-        // Bounded completion: the spin budget caps each wait, so a stuck worker fails below
-        // instead of hanging the suite.
+        // Bounded completion, as in run_block: at most ~2 s of Sleep(1) polls per wait, so a
+        // stuck worker fails below instead of hanging the suite.
         auto wait_outstanding = [&](u32 bound) {
-            for (u32 spin = 0; spin != 2000000u; spin++) {
+            for (u32 spin = 0; spin != 2000u; spin++) {
                 if ((s32)bound - (s32)(last_seq - *(volatile u32*)&bcs->last_processed) > 0)
                     return true;
-                YieldProcessor();
+                Sleep(1);
             }
             return false;
         };
-        bool completed = true;
+        bool submitted_all = true;
         for (u32 b = 0; b < bench_blocks; b++) {
-            completed = wait_outstanding(48);
-            if (!completed)
+            submitted_all = wait_outstanding(48);
+            if (!submitted_all)
                 break;
             DspCommand cmd = {1.0f, 1.0f, b_in, b_out, nullptr};
             if (FAILED(dsp_submit(bcstream, &cmd, &last_seq))) {
-                completed = false;
+                submitted_all = false;
                 break;
             }
         }
-        completed = completed && wait_outstanding(1);
+        // Drain even after a submit error: queued commands still reference b_in/b_out.
+        bool drained = wait_outstanding(1);
         QueryPerformanceCounter(&t1);
+        bool completed = submitted_all && drained;
         CHECK(completed);
+        if (!drained)
+            return; // leak bench buffers/stream: queued work may still reference them
         if (completed) {
             // Identical input blocks: after 80 partitions (20 groups of 4) and several slot wraps
             // (500 blocks), every slot holds the same window, so the delta-partition output is
-            // gain_sum * input in every sample. A wrong slot, group, or gain fails here.
+            // gain_sum * input in every sample. (Identical windows cannot catch a wrong slot
+            // permutation; the delayed-impulse test above covers slot order.)
             f32 bench_worst = 0.0f;
             for (u32 i = 0; i != bench_block; i++)
                 upd_worst(bench_worst, fabsf(b_out[i] - (f32)(gain_sum * (f64)b_in[i])));
             CHECK(3e-3f > bench_worst);
+            f64 total_ms = (f64)(t1.QuadPart - t0.QuadPart) * 1000.0 / (f64)freq.QuadPart;
+            printf("xdsp bench (%u-frame, %u partitions, %u blocks): %.2f ms (%.3f ms/block)\n", bench_block,
+                   bench_parts, bench_blocks, total_ms, total_ms / (f64)bench_blocks);
         }
-        f64 total_ms = (f64)(t1.QuadPart - t0.QuadPart) * 1000.0 / (f64)freq.QuadPart;
-        printf("xdsp bench (%u-frame, %u partitions, %u blocks): %.2f ms (%.3f ms/block)\n", bench_block,
-               bench_parts, bench_blocks, total_ms, total_ms / (f64)bench_blocks);
         CHECK(SUCCEEDED(dsp_deactivate(bcstream)));
     }
     free(b_resp);
