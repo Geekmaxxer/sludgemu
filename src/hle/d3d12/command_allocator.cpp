@@ -1,6 +1,7 @@
 // Console ID3D12CommandAllocator.
 
 #include <stdlib.h>
+#include <string.h>
 
 #include "common/log.h"
 #include "gpu/gpu.h"
@@ -61,6 +62,154 @@ ID3D12CommandAllocator* console_allocator_desktop(ConsoleCommandAllocator* self)
     return desktop;
 }
 
+// --- pooled spill desktop command allocators ----------------------------------------------------------
+//
+// Segments beyond ALLOCATOR_PRIMARY_MAX_SEGMENTS route to tiered LIFO spill allocators that are reset
+// and returned to this bounded pool on allocator_reset(). Keeping burst recordings off primary
+// allocators prevents FIFO-rotated allocators from each retaining multi-MiB driver chunks forever.
+
+#define SPILL_POOL_MAX          128u
+#define SPILL_POOL_IDLE_MS      30000u
+#define SPILL_POOL_TRIM_STEP_MS 5000u
+
+struct PooledSpill {
+    ID3D12CommandAllocator* allocator;
+    D3D12_COMMAND_LIST_TYPE type;
+    u8 tier;
+    u64 parked_ms;
+};
+
+static SRWLOCK g_spill_pool_lock = SRWLOCK_INIT;
+static PooledSpill g_spill_pool[SPILL_POOL_MAX];
+static u32 g_spill_pool_count = 0;
+static volatile long g_spill_pool_count_approx = 0;
+static volatile LONG64 g_spill_pool_trim_ms = 0;
+
+static u32 spill_pool_collect_idle_locked(u64 now, IUnknown** retire_out, u32 retire_cap) {
+    u32 retire_n = 0;
+    u32 kept = 0;
+    for (u32 i = 0; i < g_spill_pool_count; i++) {
+        const PooledSpill& e = g_spill_pool[i];
+        if (retire_n < retire_cap && now >= e.parked_ms && now - e.parked_ms >= SPILL_POOL_IDLE_MS) {
+            InterlockedDecrement(&g_allocator_desktop_live);
+            retire_out[retire_n++] = e.allocator;
+        } else {
+            g_spill_pool[kept++] = e;
+        }
+    }
+    g_spill_pool_count = kept;
+    InterlockedExchange(&g_spill_pool_count_approx, (long)kept);
+    return retire_n;
+}
+
+static ID3D12CommandAllocator* spill_pool_take(D3D12_COMMAND_LIST_TYPE type, u32 tier, HRESULT* out_hr) {
+    *out_hr = S_OK;
+    ID3D12CommandAllocator* picked = nullptr;
+    if (g_spill_pool_count_approx > 0) {
+        u64 now = GetTickCount64();
+        IUnknown* to_retire[SPILL_POOL_MAX];
+        u32 retire_n = 0;
+        AcquireSRWLockExclusive(&g_spill_pool_lock);
+        for (u32 i = g_spill_pool_count; i > 0; i--) {
+            u32 idx = i - 1;
+            if (g_spill_pool[idx].type == type && g_spill_pool[idx].tier == (u8)tier) {
+                picked = g_spill_pool[idx].allocator;
+                u32 tail = g_spill_pool_count - 1 - idx;
+                if (tail)
+                    memmove(&g_spill_pool[idx], &g_spill_pool[idx + 1], tail * sizeof(PooledSpill));
+                g_spill_pool_count--;
+                InterlockedExchange(&g_spill_pool_count_approx, (long)g_spill_pool_count);
+                break;
+            }
+        }
+        retire_n = spill_pool_collect_idle_locked(now, to_retire, ARRAY_COUNT(to_retire));
+        ReleaseSRWLockExclusive(&g_spill_pool_lock);
+        if (retire_n)
+            gpu_retire_batch(to_retire, retire_n);
+        if (picked)
+            return picked;
+    }
+    HRESULT hr = gpu_device()->CreateCommandAllocator(type, IID_PPV_ARGS(&picked));
+    if (FAILED(hr)) {
+        *out_hr = hr;
+        // OOM is logged once, as the degradation warning in console_allocator_next_segment.
+        if (!gpu_device_lost(hr) && !allocator_spill_may_degrade(hr))
+            LOG_E("d3d12", "CreateCommandAllocator(spill type %d tier %u) failed (0x%08lx)", type, tier,
+                  (unsigned long)hr);
+        return nullptr;
+    }
+    InterlockedIncrement(&g_allocator_desktop_live);
+    return picked;
+}
+
+// Parks an already-reset spill allocator in the bounded pool (allocator_reset Resets first and only
+// parks when every Reset succeeded); overflow and idle entries are retired outside the lock.
+static void spill_pool_park(D3D12_COMMAND_LIST_TYPE type, u32 tier, ID3D12CommandAllocator* alloc) {
+    u64 now = GetTickCount64();
+    IUnknown* to_retire[SPILL_POOL_MAX];
+    u32 retire_n = 0;
+    bool overflow = false;
+    AcquireSRWLockExclusive(&g_spill_pool_lock);
+    retire_n = spill_pool_collect_idle_locked(now, to_retire, ARRAY_COUNT(to_retire));
+    if (g_spill_pool_count < SPILL_POOL_MAX) {
+        g_spill_pool[g_spill_pool_count++] = {alloc, type, (u8)tier, now};
+        InterlockedExchange(&g_spill_pool_count_approx, (long)g_spill_pool_count);
+    } else {
+        InterlockedDecrement(&g_allocator_desktop_live);
+        overflow = true;
+    }
+    ReleaseSRWLockExclusive(&g_spill_pool_lock);
+    if (retire_n)
+        gpu_retire_batch(to_retire, retire_n);
+    if (overflow)
+        gpu_retire(alloc);
+}
+
+static void spill_pool_trim_if_due() {
+    if (g_spill_pool_count_approx <= 0)
+        return;
+    u64 now = GetTickCount64();
+    LONG64 last = g_spill_pool_trim_ms;
+    if (now - (u64)last < SPILL_POOL_TRIM_STEP_MS ||
+        InterlockedCompareExchange64(&g_spill_pool_trim_ms, (LONG64)now, last) != last)
+        return;
+    IUnknown* to_retire[SPILL_POOL_MAX];
+    AcquireSRWLockExclusive(&g_spill_pool_lock);
+    u32 retire_n = spill_pool_collect_idle_locked(now, to_retire, ARRAY_COUNT(to_retire));
+    ReleaseSRWLockExclusive(&g_spill_pool_lock);
+    if (retire_n)
+        gpu_retire_batch(to_retire, retire_n);
+}
+
+ID3D12CommandAllocator* console_allocator_next_segment(ConsoleCommandAllocator* self) {
+    if (!self)
+        return nullptr;
+    s32 tier = allocator_segment_tier(self->segments_recorded, self->spill_failed);
+    if (tier < 0)
+        return console_allocator_desktop(self); // primary range, or degraded (sticky until Reset)
+    if (!self->spills[tier]) {
+        HRESULT hr = S_OK;
+        self->spills[tier] = spill_pool_take(self->type, (u32)tier, &hr);
+        if (!self->spills[tier] && allocator_spill_may_degrade(hr)) {
+            // Optional spill unavailable for plain OOM: carry this allocator's remaining segments
+            // on its primary (logged degradation) and stick to that until the next successful
+            // Reset, so the failing creation is not retried per segment. Other failures stay
+            // explicit (nullptr) below.
+            self->spill_failed = true;
+            LOG_W("d3d12",
+                  "spill command allocator tier %u unavailable (0x%08lx); recording segments of this "
+                  "allocator on its primary until its next reset",
+                  (u32)tier, (unsigned long)hr);
+            return console_allocator_desktop(self);
+        }
+    }
+    return self->spills[tier];
+}
+
+void console_allocator_segment_recorded(ConsoleCommandAllocator* self) {
+    self->segments_recorded++;
+}
+
 // --- memory for AllocateFromCommandAllocatorX ------------------------------------------------------
 //
 // Titles write constants and small buffers there with the CPU for the GPU to read, as into command
@@ -92,6 +241,13 @@ static void allocator_destroy(void* object) {
     free(self->upload);
     console_allocator_release_relocations(self);
     free(self->relocation_runs);
+    for (u32 t = 0; t < ALLOCATOR_SPILL_TIERS; t++) {
+        if (self->spills[t]) {
+            InterlockedDecrement(&g_allocator_desktop_live);
+            gpu_retire(self->spills[t]);
+            self->spills[t] = nullptr;
+        }
+    }
     if (self->desktop) { // retired with the console object
         InterlockedDecrement(&g_allocator_desktop_live);
         self->desktop = nullptr;
@@ -415,6 +571,44 @@ u32 console_allocator_upload_room(const ConsoleCommandAllocator* self) {
 // --- entries -----------------------------------------------------------------------------------------
 
 static HRESULT WINAPI allocator_reset(ConsoleCommandAllocator* self) {
+    // Title contract (ID3D12CommandAllocator::Reset): reset only with no recording in progress on
+    // this allocator and the GPU (and any parent bundle execution) finished with its recordings --
+    // after the fence of its last submission. Nothing internal resets a title allocator: queue
+    // backlog and bundle paths record on pool lists or retire per-instance, never Reset this
+    // allocator, and their work is covered by that same fence. Driver success is not treated as
+    // completion proof beyond this contract.
+    //
+    // Reset order: normally spill tiers descending (the highest tier present holds the last-used
+    // segments, where an active recording shows), then primary (the only one when no spill was
+    // used). While spill degradation is sticky the recording ran on the primary, so it resets
+    // first instead. Any failure returns its HRESULT with all state held for a retry; only when
+    // every Reset succeeds is anything cleared or parked.
+    auto reset_spills = [&]() -> HRESULT {
+        for (s32 t = (s32)ALLOCATOR_SPILL_TIERS - 1; t >= 0; t--) {
+            if (!self->spills[t])
+                continue;
+            HRESULT shr = self->spills[t]->Reset();
+            if (FAILED(shr)) {
+                if (!gpu_device_lost(shr))
+                    LOG_W_ONCE("d3d12",
+                               "spill command allocator tier %u reset failed (0x%08lx); allocator reset aborted",
+                               (u32)t, (unsigned long)shr);
+                return shr;
+            }
+        }
+        return S_OK;
+    };
+    HRESULT hr = S_OK;
+    if (self->spill_failed)
+        hr = self->desktop ? self->desktop->Reset() : S_OK;
+    if (SUCCEEDED(hr))
+        hr = reset_spills();
+    if (!self->spill_failed && SUCCEEDED(hr))
+        hr = self->desktop ? self->desktop->Reset() : S_OK;
+    if (FAILED(hr))
+        return hr;
+
+    // Every Reset succeeded: now clear the allocator memory state and park the (reset) spills.
     self->current_chunk = 0;
     self->chunk_used = 0;
     if (self->scratch_count > 1 || (self->scratch_count == 1 && self->scratch[0].size > SCRATCH_BYTES)) {
@@ -442,7 +636,20 @@ static HRESULT WINAPI allocator_reset(ConsoleCommandAllocator* self) {
     self->upload_current = 0;
     self->upload_used = 0;
     console_allocator_release_relocations(self); // the GPU is done with the tables placed there too
-    return self->desktop ? self->desktop->Reset() : S_OK;
+    self->segments_recorded = 0;
+    self->spill_failed = false;
+    bool parked = false;
+    for (u32 t = 0; t < ALLOCATOR_SPILL_TIERS; t++) {
+        if (self->spills[t]) {
+            ID3D12CommandAllocator* spill = self->spills[t];
+            self->spills[t] = nullptr;
+            spill_pool_park(self->type, t, spill);
+            parked = true;
+        }
+    }
+    if (!parked)
+        spill_pool_trim_if_due();
+    return hr;
 }
 
 static void WINAPI allocator_set_callback_x(ConsoleCommandAllocator* self, ConsoleAllocatorCallback callback,
@@ -469,6 +676,10 @@ HRESULT console_create_command_allocator(ConsoleDevice* device, D3D12_COMMAND_LI
         sizeof(ConsoleCommandAllocator), &k_allocator_class, g_allocator_table, nullptr);
     allocator->type = type;
     allocator->desktop = nullptr;
+    for (u32 t = 0; t < ALLOCATOR_SPILL_TIERS; t++)
+        allocator->spills[t] = nullptr;
+    allocator->spill_failed = false;
+    allocator->segments_recorded = 0;
     InterlockedIncrement(&g_allocator_live);
     return console_return(allocator, iid, out);
 }

@@ -42,6 +42,33 @@ void reuse_submitted(ReuseOrder* r, u32 entry, u64 number) {
     r->oldest = (r->oldest + 1) % r->count;
 }
 
+bool reuse_drop_oldest(ReuseOrder* r, u64 completed, u32* dropped, u32* moved_from) {
+    if (!r->count)
+        return false;
+    u32 e = r->order[r->oldest];
+    if (r->submissions[e] > completed)
+        return false;
+    u32 tail = r->count - 1 - r->oldest;
+    if (tail)
+        memmove(r->order + r->oldest, r->order + r->oldest + 1, tail * sizeof(u32));
+    r->count--;
+    if (!r->count || r->oldest == r->count)
+        r->oldest = 0;
+    u32 last = r->count;
+    if (e != last) {
+        r->submissions[e] = r->submissions[last];
+        for (u32 i = 0; i < r->count; i++) {
+            if (r->order[i] == last) {
+                r->order[i] = e;
+                break;
+            }
+        }
+    }
+    *dropped = e;
+    *moved_from = last;
+    return true;
+}
+
 void reuse_free(ReuseOrder* r) {
     free(r->order);
     free(r->submissions);

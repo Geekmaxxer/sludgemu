@@ -156,6 +156,10 @@ void gpu_set_name(ID3D12Object* object, const char* format, ...);
 // it had been given when the object was retired.
 void gpu_retire(IUnknown* object);
 void gpu_retire_batch(IUnknown* const* objects, u32 count);
+// Releases objects the caller has proven no queue can still be using (e.g. a pool entry whose last
+// submission completed): queued for the async release thread, with no retire ring and no GPU waits,
+// so it is safe under queue locks. Every object must be non-null.
+void gpu_release_completed(IUnknown* const* objects, u32 count);
 
 // The same point for memory of our own (tiles, see gpu/tile_pool.h): taken when something stops being
 // used, reached once every queue finished what it had been given by then.

@@ -8,6 +8,47 @@
 // More lists in flight than this means the GPU is far behind the queue (or blocked on later work).
 #define POOL_LARGE 16
 
+// Releases idle completed list/allocator pairs after a transient backlog burst stayed quiet (see
+// list_pool_trim_keep/due in list_pool.h). Runs only from gpu_list_pool_submitted, after
+// reuse_submitted, on the begin-time completed snapshot: no taken index is outstanding then (every
+// pool pairs begin->submitted under its caller's lock), so renumbering cannot strand a caller's
+// entry, and a never-submitted entry is never trimmed away from under its recording. Dropped pairs
+// are proven completed against the snapshot (fence completion is monotonic), so they go through
+// gpu_release_completed -- no retire ring, no GPU waits -- safe under the caller's queue lock.
+// Drops are capped per call so the repeated rename in reuse_drop_oldest stays bounded.
+static void trim_idle(GpuListPool* pool) {
+    if (pool->order.count <= POOL_TRIM_MIN_KEEP)
+        return;
+    u64 now = GetTickCount64();
+    if (!list_pool_trim_due(now, pool->last_grow_ms, pool->last_trim_ms, pool->order.count))
+        return;
+    pool->last_trim_ms = now;
+    u64 completed = pool->begin_completed;
+    u32 in_flight = 0;
+    for (u32 i = 0; i < pool->order.count; i++)
+        if (pool->order.submissions[i] > completed)
+            in_flight++;
+    u32 keep = list_pool_trim_keep(in_flight);
+    if (pool->order.count <= keep)
+        return;
+    IUnknown* released[POOL_TRIM_MAX_DROP * 2];
+    u32 released_n = 0, drops = 0;
+    u32 dropped = 0, moved_from = 0;
+    while (pool->order.count > keep && drops < POOL_TRIM_MAX_DROP &&
+           reuse_drop_oldest(&pool->order, completed, &dropped, &moved_from)) {
+        if (pool->entries[dropped].list)
+            released[released_n++] = pool->entries[dropped].list;
+        if (pool->entries[dropped].allocator)
+            released[released_n++] = pool->entries[dropped].allocator;
+        if (moved_from != dropped)
+            pool->entries[dropped] = pool->entries[moved_from];
+        memset(&pool->entries[moved_from], 0, sizeof(GpuPooledList));
+        drops++;
+    }
+    if (released_n)
+        gpu_release_completed(released, released_n);
+}
+
 ID3D12GraphicsCommandList8* gpu_list_pool_begin(GpuListPool* pool, u64 completed, u32* entry) {
     bool created = false;
     u32 e = reuse_take(&pool->order, completed, &created);
@@ -27,8 +68,11 @@ ID3D12GraphicsCommandList8* gpu_list_pool_begin(GpuListPool* pool, u64 completed
         LOG_E("gpu", "%s: out of memory for another command list", pool->name);
         return nullptr;
     }
-    if (created && pool->order.count >= POOL_LARGE && !(pool->order.count & (pool->order.count - 1)))
-        LOG_W("gpu", "%s: %u lists in flight; the queue is far behind", pool->name, pool->order.count);
+    if (created) {
+        pool->last_grow_ms = GetTickCount64();
+        if (pool->order.count >= POOL_LARGE && !(pool->order.count & (pool->order.count - 1)))
+            LOG_W("gpu", "%s: %u lists in flight; the queue is far behind", pool->name, pool->order.count);
+    }
 
     GpuPooledList& l = pool->entries[e];
     HRESULT hr;
@@ -37,8 +81,12 @@ ID3D12GraphicsCommandList8* gpu_list_pool_begin(GpuListPool* pool, u64 completed
         hr = l.allocator ? S_OK : device->CreateCommandAllocator(pool->type, IID_PPV_ARGS(&l.allocator));
         if (SUCCEEDED(hr))
             hr = device->CreateCommandList(0, pool->type, l.allocator, nullptr, IID_PPV_ARGS(&l.list));
-        if (SUCCEEDED(hr))
+        if (SUCCEEDED(hr)) {
             gpu_set_name(l.list, "%s %u", pool->name, e);
+            // A fresh list may reuse a destroyed list's address: begin its DRED markers fresh
+            // (the reset rotates any stale entry into history, it does not delete it).
+            gpu_dred_reset_list(l.list);
+        }
     } else {
         hr = l.allocator->Reset(); // the GPU finished its last submission (reuse_take)
         if (SUCCEEDED(hr))
@@ -51,12 +99,14 @@ ID3D12GraphicsCommandList8* gpu_list_pool_begin(GpuListPool* pool, u64 completed
             LOG_E("gpu", "%s: cannot record (0x%08lx)", pool->name, (unsigned long)hr);
         return nullptr;
     }
+    pool->begin_completed = completed;
     *entry = e;
     return l.list;
 }
 
 void gpu_list_pool_submitted(GpuListPool* pool, u32 entry, u64 number) {
     reuse_submitted(&pool->order, entry, number);
+    trim_idle(pool);
 }
 
 void gpu_list_pool_discard(GpuListPool* pool, u32 entry) {
@@ -79,5 +129,8 @@ void gpu_list_pool_release(GpuListPool* pool) {
     free(pool->entries);
     pool->entries = nullptr;
     pool->entries_capacity = 0;
+    pool->last_grow_ms = 0;
+    pool->last_trim_ms = 0;
+    pool->begin_completed = 0;
     reuse_free(&pool->order);
 }

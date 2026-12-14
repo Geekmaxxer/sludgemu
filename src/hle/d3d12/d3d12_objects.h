@@ -10,6 +10,7 @@
 #include "gpu/list_pool.h"
 #include "gpu/rt_structures.h"
 #include "gpu/tile_pool.h"
+#include "hle/d3d12/allocator_spill.h"
 #include "hle/d3d12/console_object.h"
 #include "hle/d3d12/descriptor_shadow.h"
 #include "hle/d3d12/queue_backlog.h"
@@ -155,10 +156,22 @@ struct ConsoleCommandAllocator {
     }* relocation_runs;
     u32 relocation_run_count;
     u32 relocation_run_capacity;
+    ID3D12CommandAllocator* spills[ALLOCATOR_SPILL_TIERS];
+    bool spill_failed; // spill creation hit OOM: record on the primary until the next successful Reset
+    u32 segments_recorded;
 };
 
 // Returns the allocator's desktop ID3D12CommandAllocator, creating it lazily on first recording use.
 ID3D12CommandAllocator* console_allocator_desktop(ConsoleCommandAllocator* allocator);
+// Returns the desktop allocator for the next segment to record on `allocator` (peeked by the count
+// of successful segments so far, not incremented), spilling past ALLOCATOR_PRIMARY_MAX_SEGMENTS onto
+// a shared LIFO pool so burst recordings don't bloat primaries. When spill creation fails with
+// E_OUTOFMEMORY the primary is used instead (logged once, sticky until the next allocator Reset, so
+// a failing allocator is not retried per segment); any other failure returns nullptr for the caller
+// to fail explicitly. The caller counts each successful segment with
+// console_allocator_segment_recorded.
+ID3D12CommandAllocator* console_allocator_next_segment(ConsoleCommandAllocator* allocator);
+void console_allocator_segment_recorded(ConsoleCommandAllocator* allocator);
 
 // `size` bytes at `alignment` (a power of two, at most 64 KiB) from the allocator's memory, valid until
 // it is reset; nullptr when out of memory.
@@ -487,6 +500,8 @@ struct ConsoleCommandList {
     bool table_unplaced;
     u32 reset_count;
     u32 target_layout_capacity;
+    ListTailTrimState tail_trim;
+    u32 live_tail_lists;
 };
 
 struct ConsoleCommandListDesc {

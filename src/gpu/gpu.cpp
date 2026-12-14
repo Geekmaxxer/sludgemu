@@ -971,7 +971,7 @@ static void stop_async_release_thread() {
     g_async_rel_drained = nullptr;
 }
 
-static void enqueue_ready_releases(IUnknown* const* objs, u32 count) {
+void gpu_release_completed(IUnknown* const* objs, u32 count) {
     if (!count)
         return;
     InitOnceExecuteOnce(&g_async_rel_once, init_async_release, nullptr, nullptr);
@@ -1171,7 +1171,7 @@ u64 gpu_queue_submitted(u32 slot) {
     u32 rel_count = collect_take_locked(released, ARRAY_COUNT(released));
     ReleaseSRWLockExclusive(&g_submit_lock);
     if (rel_count)
-        enqueue_ready_releases(released, rel_count);
+        gpu_release_completed(released, rel_count);
     return number;
 }
 
@@ -1223,7 +1223,7 @@ u64 gpu_queue_execute(ID3D12CommandQueue* queue, u32 slot, u32 count, ID3D12Comm
     u32 rel_count = collect_take_locked(released, ARRAY_COUNT(released));
     ReleaseSRWLockExclusive(&g_submit_lock);
     if (rel_count)
-        enqueue_ready_releases(released, rel_count);
+        gpu_release_completed(released, rel_count);
     u64 t_col1 = t_col0 ? prof_now_qpc() : 0;
     if (prof) {
         prof_record(PROF_SUBMIT_LOCK, prof_qpc_to_us(t_lock1 - t_lock0), 0, "gpu", "SubmitLock");
@@ -1270,7 +1270,7 @@ void gpu_queue_execute_reserved(ID3D12CommandQueue* queue, u32 slot, u64 number,
     u32 rel_count = collect_take_locked(released, ARRAY_COUNT(released));
     ReleaseSRWLockExclusive(&g_submit_lock);
     if (rel_count)
-        enqueue_ready_releases(released, rel_count);
+        gpu_release_completed(released, rel_count);
     u64 t_col1 = t_col0 ? prof_now_qpc() : 0;
     if (prof) {
         prof_record(PROF_SUBMIT_LOCK, prof_qpc_to_us(t_lock1 - t_lock0), 0, "gpu", "SubmitLock");
@@ -1578,7 +1578,7 @@ void gpu_retire_batch(IUnknown* const* objects, u32 count) {
         rel_count = collect_take_locked(released, ARRAY_COUNT(released));
     ReleaseSRWLockExclusive(&g_submit_lock);
     if (rel_count)
-        enqueue_ready_releases(released, rel_count);
+        gpu_release_completed(released, rel_count);
 }
 
 void gpu_retire(IUnknown* object) {

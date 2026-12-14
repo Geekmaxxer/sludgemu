@@ -19,7 +19,32 @@ struct GpuListPool {
     ReuseOrder order;
     GpuPooledList* entries; // indexed like `order`
     u32 entries_capacity;
+    u64 last_grow_ms;
+    u64 last_trim_ms;
+    u64 begin_completed; // completed snapshot of the latest successful begin: submitted's trim uses it
 };
+
+// Idle-trim policy (see trim_idle in list_pool.cpp): after a growth burst stays quiet for
+// POOL_TRIM_GRACE_MS (30 s, several frame bursts), drop completed entries down to
+// max(in_flight + POOL_TRIM_HEADROOM, POOL_TRIM_MIN_KEEP), at most one step per POOL_TRIM_STEP_MS.
+#define POOL_TRIM_MIN_KEEP 6u
+#define POOL_TRIM_HEADROOM 4u
+#define POOL_TRIM_GRACE_MS 30000ull
+#define POOL_TRIM_STEP_MS  5000ull
+#define POOL_TRIM_MAX_DROP 16u
+
+inline u32 list_pool_trim_keep(u32 in_flight) {
+    u32 keep = in_flight + POOL_TRIM_HEADROOM;
+    return keep < POOL_TRIM_MIN_KEEP ? POOL_TRIM_MIN_KEEP : keep;
+}
+
+inline bool list_pool_trim_due(u64 now_ms, u64 last_grow_ms, u64 last_trim_ms, u32 count) {
+    if (count <= POOL_TRIM_MIN_KEEP)
+        return false;
+    if (now_ms < last_grow_ms || now_ms - last_grow_ms < POOL_TRIM_GRACE_MS)
+        return false;
+    return !(last_trim_ms && now_ms >= last_trim_ms && now_ms - last_trim_ms < POOL_TRIM_STEP_MS);
+}
 
 // A list recording on a reset allocator, or nullptr (logged). `completed` is the last submission of the
 // pool's queue the GPU finished. Returns the entry for gpu_list_pool_submitted in `*entry`.

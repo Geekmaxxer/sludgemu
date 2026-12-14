@@ -11,8 +11,10 @@
 // wait for work only that thread submits later (console queues never block their callers), which is a
 // deadlock. The pool grows to the number of submissions in flight and stays there.
 //
-// Not thread safe: one owner, under its own lock. Entry indices stay valid while the pool lives; the
-// caller keeps its per-entry data in arrays it grows to reuse_capacity().
+// Not thread safe: one owner, under its own lock. Entry indices are dense in 0..count-1 and stable
+// between reuse_drop_oldest calls; dropping renames the former last entry into the dropped slot, so
+// callers move their per-entry data then (see reuse_drop_oldest) and hold a taken index only until
+// reuse_submitted. The caller keeps per-entry data in arrays it grows to reuse_capacity().
 
 struct ReuseOrder {
     u32* order;       // entry indices, circular from `oldest`: the oldest use first
@@ -29,6 +31,12 @@ u32 reuse_take(ReuseOrder* r, u64 completed, bool* created);
 
 // The entry reuse_take returned is used by submission `number`; the next take looks at the entry after.
 void reuse_submitted(ReuseOrder* r, u32 entry, u64 number);
+
+// Drops the oldest entry when its last submission finished (`<= completed`), compacting entry indices
+// back into 0..count-1 by renaming the former last index (`*moved_from`) into `*dropped`. When
+// `*moved_from != *dropped`, the caller moves its per-entry data from `*moved_from` into `*dropped`
+// after releasing `*dropped`. Returns false if empty or the oldest entry is still in flight.
+bool reuse_drop_oldest(ReuseOrder* r, u64 completed, u32* dropped, u32* moved_from);
 
 inline u32 reuse_capacity(const ReuseOrder* r) {
     return r->capacity;

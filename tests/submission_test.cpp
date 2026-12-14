@@ -4,8 +4,10 @@
 
 #include "test.h"
 
+#include "gpu/list_pool.h"
 #include "gpu/reuse_order.h"
 #include "gpu/ring_space.h"
+#include "hle/d3d12/allocator_spill.h"
 #include "hle/d3d12/queue_backlog.h"
 #include "gpu/upload_attempt.h"
 
@@ -619,12 +621,161 @@ static void test_backlog_upload_gate() {
     CHECK(backlog_op_uploads_needed(op, false, false, 7, counting_pending, &calls));
     CHECK(calls == 1u);
 }
+
+static void test_reuse_drop_oldest() {
+    ReuseOrder r = {};
+    u32 dropped = 0, moved_from = 0;
+    CHECK(!reuse_drop_oldest(&r, 0, &dropped, &moved_from));
+
+    // Grow to 6 entries (submissions 1..6), then advance oldest into the middle by reusing two.
+    u32 payload[16] = {};
+    bool created = false;
+    u64 sub = 1;
+    for (u32 i = 0; i < 6; i++) {
+        u32 e = reuse_take(&r, 0, &created);
+        CHECK(created && e == i);
+        payload[e] = (u32)sub;
+        reuse_submitted(&r, e, sub++);
+    }
+    // Reuse entries 0 and 1 as submissions 7 and 8; order is now [2(3), 3(4), 4(5), 5(6), 0(7), 1(8)].
+    for (u32 i = 0; i < 2; i++) {
+        u32 e = reuse_take(&r, 2, &created);
+        CHECK(!created && e == i);
+        payload[e] = (u32)sub;
+        reuse_submitted(&r, e, sub++);
+    }
+    CHECK(r.count == 6 && r.oldest == 1 && r.order[r.oldest] == 2);
+
+    // GPU completed through 5: entries with submissions 3, 4, 5 can be dropped; 6, 7, 8 remain in flight.
+    u32 dropped_tags[6] = {};
+    u32 dropped_n = 0;
+    while (reuse_drop_oldest(&r, 5, &dropped, &moved_from)) {
+        dropped_tags[dropped_n++] = payload[dropped];
+        if (moved_from != dropped)
+            payload[dropped] = payload[moved_from];
+        payload[moved_from] = 0;
+    }
+    CHECK(dropped_n == 3 && r.count == 3);
+
+    // Pending/in-flight indices: the wrapped oldest (submission 6) is past completed=5, so nothing
+    // more drops and the remaining order/indices are untouched.
+    CHECK(!reuse_drop_oldest(&r, 5, &dropped, &moved_from));
+    CHECK(r.count == 3);
+    CHECK(dropped_tags[0] == 3 && dropped_tags[1] == 4 && dropped_tags[2] == 5);
+
+    // Remaining entries stay dense in 0..count-1 and preserve oldest-first order (6, 7, 8).
+    bool seen[3] = {};
+    for (u32 i = 0; i < r.count; i++) {
+        u32 e = r.order[(r.oldest + i) % r.count];
+        CHECK(e < r.count && !seen[e]);
+        if (e < r.count)
+            seen[e] = true;
+        CHECK(r.submissions[e] == 6 + i && payload[e] == 6 + i);
+    }
+
+    // Once completed catches up, taking returns 6, 7, 8 in order without creating new entries.
+    for (u32 i = 0; i < 3; i++) {
+        u32 e = reuse_take(&r, 8, &created);
+        CHECK(!created && payload[e] == 6 + i);
+        payload[e] = (u32)sub;
+        reuse_submitted(&r, e, sub++);
+    }
+
+    // Drain all remaining entries (including oldest == count wrap-around), then grow fresh again.
+    u32 drained = 0;
+    while (reuse_drop_oldest(&r, sub, &dropped, &moved_from)) {
+        if (moved_from != dropped)
+            payload[dropped] = payload[moved_from];
+        payload[moved_from] = 0;
+        drained++;
+    }
+    CHECK(drained == 3 && r.count == 0 && r.oldest == 0);
+    CHECK(!reuse_drop_oldest(&r, sub, &dropped, &moved_from));
+
+    u32 fresh = reuse_take(&r, sub, &created);
+    CHECK(created && fresh == 0 && r.count == 1);
+    reuse_submitted(&r, fresh, sub++);
+    reuse_free(&r);
+}
+
+static void test_allocator_spill_tier() {
+    CHECK(allocator_spill_tier(0) == -1);
+    CHECK(allocator_spill_tier(1) == -1);
+    CHECK(allocator_spill_tier(ALLOCATOR_PRIMARY_MAX_SEGMENTS - 1) == -1);
+    CHECK(allocator_spill_tier(ALLOCATOR_PRIMARY_MAX_SEGMENTS) == 0);
+    CHECK(allocator_spill_tier(ALLOCATOR_PRIMARY_MAX_SEGMENTS + 1) == 0);
+    CHECK(allocator_spill_tier(ALLOCATOR_SPILL0_MAX_SEGMENTS - 1) == 0);
+    CHECK(allocator_spill_tier(ALLOCATOR_SPILL0_MAX_SEGMENTS) == 1);
+    CHECK(allocator_spill_tier(ALLOCATOR_SPILL0_MAX_SEGMENTS + 1) == 1);
+    CHECK(allocator_spill_tier(100) == 1);
+
+    // Failure policy: only plain OOM may degrade a split recording to the primary (logged and
+    // sticky until the next allocator Reset); device removal and other failures stay explicit.
+    CHECK(allocator_spill_may_degrade(E_OUTOFMEMORY));
+    CHECK(!allocator_spill_may_degrade(DXGI_ERROR_DEVICE_REMOVED));
+    CHECK(!allocator_spill_may_degrade(E_INVALIDARG));
+    CHECK(!allocator_spill_may_degrade(S_OK));
+
+    // Tier choice across degraded/reset vs normal: by successful-segment ordinal normally; the
+    // primary at every ordinal while degradation is sticky; a successful Reset clears both the
+    // sticky flag and the count, returning to the normal primary range before tiers resume.
+    CHECK(allocator_segment_tier(0, false) == -1);
+    CHECK(allocator_segment_tier(ALLOCATOR_PRIMARY_MAX_SEGMENTS - 1, false) == -1);
+    CHECK(allocator_segment_tier(ALLOCATOR_PRIMARY_MAX_SEGMENTS, false) == 0);
+    CHECK(allocator_segment_tier(ALLOCATOR_SPILL0_MAX_SEGMENTS - 1, false) == 0);
+    CHECK(allocator_segment_tier(ALLOCATOR_SPILL0_MAX_SEGMENTS, false) == 1);
+    CHECK(allocator_segment_tier(100, false) == 1);
+    CHECK(allocator_segment_tier(ALLOCATOR_PRIMARY_MAX_SEGMENTS, true) == -1);
+    CHECK(allocator_segment_tier(ALLOCATOR_SPILL0_MAX_SEGMENTS, true) == -1);
+    CHECK(allocator_segment_tier(100, true) == -1);
+    CHECK(allocator_segment_tier(0, false) == -1); // post-reset state: cleared flag, cleared count
+}
+
+static void test_list_pool_trim_criteria() {
+    CHECK(list_pool_trim_keep(0) == 6);
+    CHECK(list_pool_trim_keep(2) == 6);
+    CHECK(list_pool_trim_keep(3) == 7);
+    CHECK(list_pool_trim_keep(20) == 24);
+
+    const u64 grow = 100000;
+    CHECK(!list_pool_trim_due(grow - 1, grow, 0, 10)); // clock skew guard
+    CHECK(!list_pool_trim_due(grow + POOL_TRIM_GRACE_MS - 1, grow, 0, 10)); // grace not elapsed
+    CHECK(list_pool_trim_due(grow + POOL_TRIM_GRACE_MS, grow, 0, 10));      // idle long enough
+    CHECK(!list_pool_trim_due(grow + POOL_TRIM_GRACE_MS, grow, 0, POOL_TRIM_MIN_KEEP)); // at/below keep
+    CHECK(!list_pool_trim_due(grow + POOL_TRIM_GRACE_MS, grow, grow + POOL_TRIM_GRACE_MS - 1000, 10)); // step gate
+    CHECK(list_pool_trim_due(grow + POOL_TRIM_GRACE_MS + POOL_TRIM_STEP_MS, grow, grow + POOL_TRIM_GRACE_MS, 10));
+}
+
+static void test_list_tail_trim() {
+    ListTailTrimState s = {};
+    for (u32 i = 0; i < LIST_TAIL_TRIM_WINDOW - 1; i++) {
+        u32 segs = (i == 0) ? 3u : ((i == 2) ? 2u : 1u);
+        CHECK(list_tail_trim_on_reset(&s, segs) == 0);
+    }
+    CHECK(list_tail_trim_on_reset(&s, 1) == 3);
+    CHECK(s.window_peak == 0 && s.resets == 0);
+
+    // Next calm window of 1-segment recordings trims tail down to 1.
+    for (u32 i = 0; i < LIST_TAIL_TRIM_WINDOW - 1; i++)
+        CHECK(list_tail_trim_on_reset(&s, 1) == 0);
+    CHECK(list_tail_trim_on_reset(&s, 1) == 1);
+
+    // Zero-segment recordings still clamp keep >= 1 (segment 0 is never trimmed).
+    for (u32 i = 0; i < LIST_TAIL_TRIM_WINDOW - 1; i++)
+        CHECK(list_tail_trim_on_reset(&s, 0) == 0);
+    CHECK(list_tail_trim_on_reset(&s, 0) == 1);
+}
+
 void test_submission() {
     test_reuse_order();
+    test_reuse_drop_oldest();
     test_ring_space();
     test_ring_shrink();
     test_backlog_order();
     test_backlog_holds_deferred();
     test_upload_heap_attempts();
     test_backlog_upload_gate();
+    test_allocator_spill_tier();
+    test_list_tail_trim();
+    test_list_pool_trim_criteria();
 }

@@ -780,7 +780,7 @@ static HRESULT begin_segment(ConsoleCommandList* self, u32 index) {
         self->segments = grown;
         self->segment_capacity = capacity;
     }
-    ID3D12CommandAllocator* desktop_alloc = console_allocator_desktop(self->allocator);
+    ID3D12CommandAllocator* desktop_alloc = console_allocator_next_segment(self->allocator);
     if (!desktop_alloc)
         return E_OUTOFMEMORY;
     ListSegment& seg = self->segments[index];
@@ -792,13 +792,18 @@ static HRESULT begin_segment(ConsoleCommandList* self, u32 index) {
         gpu_retire(seg.list);
         seg.list = nullptr;
         seg.captured = false;
+        if (index > 0 && self->live_tail_lists)
+            self->live_tail_lists--;
     }
     if (seg.list) {
         hr = seg.list->Reset(desktop_alloc, nullptr);
     } else {
         hr = self->device->CreateCommandList(0, self->type, desktop_alloc, nullptr, IID_PPV_ARGS(&seg.list));
-        if (SUCCEEDED(hr))
+        if (SUCCEEDED(hr)) {
             gpu_set_name(seg.list, "title list %p part %u", (void*)self, index);
+            if (index > 0)
+                self->live_tail_lists++;
+        }
     }
     if (SUCCEEDED(hr)) {
         gpu_dred_reset_list(seg.list);
@@ -812,6 +817,7 @@ static HRESULT begin_segment(ConsoleCommandList* self, u32 index) {
     seg.closed = false;
     self->desktop = seg.list;
     self->segment_count = index + 1;
+    console_allocator_segment_recorded(self->allocator); // only successful segments count
     return S_OK;
 }
 
@@ -1005,6 +1011,33 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
                 if (self->segments[i].list) {
                     to_retire[n++] = self->segments[i].list;
                     self->segments[i].list = nullptr;
+                    self->segments[i].captured = false;
+                    if (n == ARRAY_COUNT(to_retire)) {
+                        gpu_retire_batch(to_retire, n);
+                        n = 0;
+                    }
+                }
+            }
+            if (n)
+                gpu_retire_batch(to_retire, n);
+            self->live_tail_lists = 0;
+            self->tail_trim = {};
+        }
+        self->held_back = false;
+        self->held_back_slot = GPU_NO_QUEUE;
+    }
+    if (self->live_tail_lists) {
+        u32 keep = list_tail_trim_on_reset(&self->tail_trim, self->segment_count);
+        if (keep && keep < self->segment_capacity) {
+            IUnknown* to_retire[16];
+            u32 n = 0;
+            for (u32 i = keep; i < self->segment_capacity; i++) {
+                if (self->segments[i].list) {
+                    to_retire[n++] = self->segments[i].list;
+                    self->segments[i].list = nullptr;
+                    self->segments[i].captured = false;
+                    if (self->live_tail_lists)
+                        self->live_tail_lists--;
                     if (n == ARRAY_COUNT(to_retire)) {
                         gpu_retire_batch(to_retire, n);
                         n = 0;
@@ -1014,8 +1047,8 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
             if (n)
                 gpu_retire_batch(to_retire, n);
         }
-        self->held_back = false;
-        self->held_back_slot = GPU_NO_QUEUE;
+        if (!self->live_tail_lists)
+            self->tail_trim = {};
     }
     // A new recording: desktop D3D12 lets it run while the last one still does.
     self->submitted_slot = GPU_NO_QUEUE;
