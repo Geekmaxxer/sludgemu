@@ -28,6 +28,7 @@
 #include "gpu/frame_dump.h"
 #include "gpu/gpu.h"
 #include "gpu/gpu_window.h"
+#include "gpu/rt_structures.h"
 #include "gpu/shader_programs.h"
 #include "hle/d3d12/barriers.h"
 #include "hle/d3d12/command_fixups.h"
@@ -917,8 +918,19 @@ bool list_split_deferred(ConsoleCommandList* self, DeferredDispatch* work) {
 
 // --- lifetime ----------------------------------------------------------------------------------------
 
+// Releases the pins the recording's built structures still hold (released ones are no-ops): a reset
+// discards the recording, a destroy its list, so neither may leave ranges pinned by a recording that
+// will never run.
+static void release_built_leases(ConsoleCommandList* self) {
+    for (u32 i = 0; i < self->built_structure_count; i++) {
+        rt_lease_release(&self->built_structures[i].lease);
+        rt_lease_release(&self->built_structures[i].source_lease);
+    }
+}
+
 static void list_destroy(void* object) {
     ConsoleCommandList* self = (ConsoleCommandList*)object;
+    release_built_leases(self);
     for (u32 k = 0; k < self->win_cache_count; k++) {
         if (self->win_cache[k].buffer) {
             gpu_retire(self->win_cache[k].buffer);
@@ -1015,6 +1027,7 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
         InterlockedIncrement(&g_root_view_epoch); // periodic safety refresh (mapping changes also bump epoch)
     memset(&self->state, 0, sizeof(self->state));
     self->table_count = 0;
+    release_built_leases(self);
     self->built_structure_count = 0;
     if (++self->table_seen_gen == 0) {
         memset(self->table_seen, 0, sizeof(self->table_seen));
@@ -1587,6 +1600,28 @@ static void WINAPI list_execute_bundle(ConsoleCommandList* self, ConsoleCommandL
     for (u32 t = 0; t < bundle->table_count; t++) {
         const ConsoleCommandList::TableUse& use = bundle->tables[t];
         list_note_table(self, use.heap, use.first, use.count, use.desktop_first);
+    }
+    // Its acceleration structures likewise: this parent takes its own references on their leases and
+    // notes its own entries (their top-level views stay the bundle's: recorded on its desktop list),
+    // so the ranges stay held while either list may replay the recording — the bundle's reset
+    // releases only the bundle's references (and retires its captured segment instance into the
+    // parents' refs above), never a parent's. The notes are indispensable (the bundle is recorded
+    // naming the ranges), hence FATAL on OOM like Array growth itself.
+    for (u32 b = 0; b < bundle->built_structure_count; b++) {
+        const ConsoleCommandList::BuiltStructure& bs = bundle->built_structures[b];
+        ConsoleCommandList::BuiltStructure copy = {bs.address, bs.location, bs.nodes, 0, bs.top,
+                                                   bs.lease, bs.source_lease};
+        rt_lease_acquire(&copy.lease);
+        rt_lease_acquire(&copy.source_lease);
+        if (self->built_structure_count == self->built_structure_capacity) {
+            u32 capacity = self->built_structure_capacity ? self->built_structure_capacity * 2 : 16;
+            void* grown = realloc(self->built_structures, capacity * sizeof(*self->built_structures));
+            if (!grown)
+                FATAL("out of memory noting a bundle's acceleration structures");
+            self->built_structures = (ConsoleCommandList::BuiltStructure*)grown;
+            self->built_structure_capacity = capacity;
+        }
+        self->built_structures[self->built_structure_count++] = copy;
     }
     apply_state(self);
 }

@@ -9,6 +9,7 @@
 #include "common/log.h"
 #include "core/memory.h"
 #include "gpu/gpu_window.h"
+#include "gpu/rt_structures.h"
 #include "test.h"
 
 int g_failures = 0;
@@ -1210,8 +1211,12 @@ static void test_runs_and_remaps() {
     CHECK(block.base == base + 8 * PAGE && block.size == 4 * PAGE && block.host == mem_physical_ptr(run[4]));
 
     // Separately mapped views whose frames continue the sequence form one block; a view whose
-    // frames don't starts a new one.
+    // frames don't starts a new one. Mapping a frame also mapped elsewhere (an alias) notifies only
+    // the alias's address: listeners such as the acceleration-structure one must not hear about the
+    // address that keeps showing the frame.
+    notified = g_notifications;
     CHECK(mem_map_physical(base + 12 * PAGE, 2, &run[0]));
+    CHECK(g_notifications == notified + 1 && g_last_notified == base + 12 * PAGE);
     CHECK(mem_map_physical(base + 14 * PAGE, 1, &run[2]));
     mem_prepare(base + 12 * PAGE, 3 * PAGE);
     CHECK(mem_backing_block(base + 14 * PAGE, &block));
@@ -2487,6 +2492,102 @@ static void test_gpu_window_merge_grow() {
     CHECK(lo == 0 && hi == top);
 }
 
+static void test_rt_structures_reclaim() {
+    const u64 B = MiB(64);
+    CHECK(rt_block_is_empty(1, 0, B, B));
+    CHECK(!rt_block_is_empty(0, 0, B, B));
+    CHECK(!rt_block_is_empty(2, 0, B, B));
+    CHECK(!rt_block_is_empty(1, 256, B - 256, B));
+    CHECK(!rt_block_is_empty(1, 0, B - 256, B));
+
+    // 0 empty blocks: nothing reclaimed.
+    u32 spares = 0;
+    CHECK(!rt_block_should_reclaim(true, false, &spares, RT_EMPTY_BLOCK_SPARES));
+    CHECK(!rt_block_should_reclaim(false, true, &spares, RT_EMPTY_BLOCK_SPARES));
+    CHECK(spares == 0);
+
+    // 1 live empty block: kept as spare.
+    spares = 0;
+    CHECK(!rt_block_should_reclaim(true, true, &spares, RT_EMPTY_BLOCK_SPARES));
+    CHECK(spares == 1);
+
+    // 3 live empty blocks interspersed with occupied and vacated slots: lowest live empty kept, next 2
+    // reclaimed.
+    spares = 0;
+    CHECK(!rt_block_should_reclaim(true, false, &spares, RT_EMPTY_BLOCK_SPARES));
+    CHECK(!rt_block_should_reclaim(false, false, &spares, RT_EMPTY_BLOCK_SPARES));
+    CHECK(!rt_block_should_reclaim(true, true, &spares, RT_EMPTY_BLOCK_SPARES));
+    CHECK(spares == 1);
+    CHECK(!rt_block_should_reclaim(false, true, &spares, RT_EMPTY_BLOCK_SPARES));
+    CHECK(rt_block_should_reclaim(true, true, &spares, RT_EMPTY_BLOCK_SPARES));
+    CHECK(rt_block_should_reclaim(true, true, &spares, RT_EMPTY_BLOCK_SPARES));
+    CHECK(spares == 1);
+
+    // No spares kept: the first live empty block already goes.
+    spares = 0;
+    CHECK(rt_block_should_reclaim(true, true, &spares, 0));
+    CHECK(spares == 0);
+
+    // The overlap decisions the mapping listener and the same-address reuse in rt_structure_target make
+    // (rt_structures.h): a structure is dropped only for a real overlap with the changed span, and a
+    // resized structure stays reusable only while it reaches no neighbour.
+    CHECK(rt_structure_end(0x1000, 0x400) == 0x1400);
+    CHECK(rt_structure_end(0x1000, 0) == 0x1000);
+    CHECK(rt_structure_end(~0ull - 0xFF, 0x100) == ~0ull); // saturated, never wrapped below the start
+    CHECK(rt_structure_overlaps_range(0x1000, 0x400, 0x1200, 0x1300)); // inside
+    CHECK(rt_structure_overlaps_range(0x1000, 0x400, 0x0800, 0x2000)); // containing
+    CHECK(rt_structure_overlaps_range(0x1000, 0x400, 0x13FF, 0x1400)); // last byte
+    CHECK(!rt_structure_overlaps_range(0x1000, 0x400, 0x1400, 0x1500)); // adjacent after: no overlap
+    CHECK(!rt_structure_overlaps_range(0x1000, 0x400, 0x0C00, 0x1000)); // adjacent before: no overlap
+    CHECK(!rt_structure_overlaps_range(0x1000, 0, 0x1000, 0x1400)); // empty structure range, edge-aligned
+    CHECK(!rt_structure_overlaps_range(0x1200, 0, 0x1000, 0x1400)); // empty structure range, interior
+    CHECK(!rt_structure_overlaps_range(0x1000, 0x400, 0x1200, 0x1200)); // empty change range, interior
+    // A resize from 0x1000 by 0x400 to exactly the neighbour at 0x1400 still fits; one byte over drops it
+    // (and the neighbour) through the new-structure path instead of keeping a range over both.
+    CHECK(!rt_structure_overlaps_range(0x1400, 0x400, 0x1000, rt_structure_end(0x1000, 0x400)));
+    CHECK(rt_structure_overlaps_range(0x1400, 0x400, 0x1000, rt_structure_end(0x1000, 0x401)));
+
+    // Lease pool lifecycle (the header helpers rt_structures.cpp runs under its lock): generations
+    // start at 1 so the zero token {} is invalid by construction and can never release slot 0's
+    // occupant — the note_dropped({}, {}) case — and a slot recycles only once retired at zero refs.
+    CHECK(!rt_lease_valid(RtLease{}));
+    CHECK(!rt_lease_valid(rt_lease_none()));
+    Array<RtLeaseEntry> pool;
+    Array<u32> free_slots;
+    u32 a = rt_lease_pool_alloc(pool, free_slots);
+    RtLease ta = rt_lease_pool_issue(pool, a);
+    RtLease tb = rt_lease_pool_issue(pool, a); // dest + source refs on the one slot
+    CHECK(a == 0 && ta.index == a && ta.gen == 1 && rt_lease_valid(ta));
+    CHECK(rt_lease_pool_pinned(pool, ta));
+    rt_lease_pool_drop(pool, ta);
+    CHECK(pool[a].state == RT_LEASE_DROPPED);
+    rt_lease_pool_retire(pool, free_slots, ta); // refs outstanding: not recycled yet
+    CHECK(pool[a].state == RT_LEASE_RETIRED && free_slots.count == 0);
+    CHECK(rt_lease_pool_release(pool, free_slots, &ta)); // 2 -> 1
+    CHECK(!rt_lease_valid(ta) && free_slots.count == 0);
+    CHECK(rt_lease_pool_release(pool, free_slots, &tb)); // 1 -> 0 at retired: recycled
+    CHECK(free_slots.count == 1);
+    u32 a2 = rt_lease_pool_alloc(pool, free_slots); // same slot, next generation
+    RtLease tc = rt_lease_pool_issue(pool, a2);
+    CHECK(a2 == a && tc.gen == 2 && rt_lease_valid(tc));
+    RtLease stale = {a, 1};
+    CHECK(!rt_lease_pool_release(pool, free_slots, &stale)); // recycled slot rejects the old token
+    CHECK(pool[a].refs == 1); // the new occupant is untouched
+    RtLease zero = {};
+    RtLease none = rt_lease_none();
+    CHECK(!rt_lease_pool_release(pool, free_slots, &zero));
+    CHECK(!rt_lease_pool_release(pool, free_slots, &none));
+    CHECK(pool[a].refs == 1);
+    RtLease bundle_copy = tc; // a bundle-inheriting parent's own reference
+    rt_lease_pool_acquire(pool, bundle_copy);
+    CHECK(pool[a].refs == 2);
+    CHECK(rt_lease_pool_release(pool, free_slots, &bundle_copy));
+    CHECK(rt_lease_pool_release(pool, free_slots, &tc)); // 0 refs but still live: not recycled
+    CHECK(pool[a].refs == 0 && free_slots.count == 0);
+    pool.release();
+    free_slots.release();
+}
+
 static void test_committed_bitmap_and_ranges() {
     mem_add_write_listener(on_write);
     MemAddressLimits limits = {};
@@ -3445,6 +3546,7 @@ int main(int argc, char** argv) {
     test_gpu_window_granule();
     test_committed_span();
     test_gpu_window_merge_grow();
+    test_rt_structures_reclaim();
     test_nonmonotonic_frame_watch();
     test_backing_host_ptr();
     test_frame_aliases_many();

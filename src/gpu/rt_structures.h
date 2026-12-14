@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/array.h"
 #include "gpu/gpu.h"
 
 // Desktop acceleration structures for the title's (hle/d3d12/bvh_builder.cpp). The console builder writes
@@ -11,8 +12,189 @@
 // Title shaders find the desktop structures through the address directory (gpu/address_directory.h): lifted
 // ray queries look top-level ones up by title address, and the instance pass below bottom-level ones.
 //
+// A bottom-level structure is also dropped when the memory mapping its title memory changes under it (see
+// rt_structures_init): the instance pass names bottom-level structures from the directory's bottom table,
+// which is uploaded before the submission that runs it, so a top-level build submitted afterwards leaves
+// its instances out instead of reading the old location. Top-level
+// structures are not dropped that way: their table entries change only in queue order on the lists that
+// build them (gpu_directory_record_structure), and a top-level build bakes the desktop locations and node
+// addresses of the bottom-level structures it instances. Already-submitted work naming a dropped bottom
+// through a live top still reads its old memory safely — that memory is reused only once the GPU is done
+// with the work submitted until the drop was retired (rt_structures_submitted) — and, as on console (where
+// tracing resolves a bottom-level structure by its title address at trace time), the title traces a
+// top-level structure only while the title memory of the bottom-level ones it instances is still mapped.
+//
 // Desktop structures are suballocated from large buffers of video memory; memory a dropped structure held
 // is reused once the GPU is done with the work submitted until it was dropped.
+
+// Registers the memory-mapping listener that drops bottom-level structures whose title memory is unmapped
+// or remapped. Called at device creation, before any structure can be targeted (structures are only made
+// through lists of that device): registering there, rather than lazily on first use, keeps publication of
+// the listener ahead of every insert it must not miss. Safe to call more than once.
+void rt_structures_init();
+
+// The end of [address, address + bytes), saturated: an overflowing range ends at the top of the address
+// space instead of wrapping below its start.
+inline u64 rt_structure_end(u64 address, u64 bytes) {
+    u64 end = address + bytes;
+    return end < address ? ~0ull : end;
+}
+
+// Whether [address, address + bytes) overlaps [lo, hi). Adjacent ranges (one's end the other's start) and
+// empty ranges on either side overlap nothing, even strictly inside the other range.
+inline bool rt_structure_overlaps_range(u64 address, u64 bytes, u64 lo, u64 hi) {
+    return bytes && lo < hi && address < hi && lo < rt_structure_end(address, bytes);
+}
+
+// Number of empty 64 MiB RT blocks kept warm per heap before releasing additional empty blocks.
+#define RT_EMPTY_BLOCK_SPARES 1u
+
+// Whether a block's free list covers the entire block (no live, dropped, or retiring suballocations).
+inline bool rt_block_is_empty(u32 free_count, u64 free0_offset, u64 free0_bytes, u64 block_bytes) {
+    return free_count == 1 && free0_offset == 0 && free0_bytes == block_bytes;
+}
+
+// Decides whether a block at scan index (ascending) should be reclaimed, keeping `max_spares` lowest-index
+// live empty blocks warm. Updates `*spares_kept`.
+inline bool rt_block_should_reclaim(bool live, bool empty, u32* spares_kept, u32 max_spares) {
+    if (!live || !empty)
+        return false;
+    if (*spares_kept < max_spares) {
+        (*spares_kept)++;
+        return false;
+    }
+    return true;
+}
+
+// A recorded list's hold on one structure's desktop memory (destination from rt_structure_target, copy/
+// update source from rt_structure_find): a token naming the structure's slot in a stable pool inside
+// rt_structures.cpp, with the generation that slot's current occupant was allocated at. The pool entry
+// carries one refcount shared by the structure's ranges (desktop and stand-in nodes) and by every list
+// that recorded a reference to it: while the count is nonzero the ranges are not retired or reused,
+// however the structure was dropped meanwhile — a mapping change on another thread, or an unrelated
+// submission draining drops, must not hand the memory to a newer structure while a recording that named
+// its old desktop address may still run. Releasing at submission would not suffice: a replay then
+// re-pins a range that may already have been recycled. So a lease is taken at target/find time, kept in
+// the recording's BuiltStructure across submissions and replays, and released only when the recording
+// is reset or destroyed; the drain after that release takes its retire point then, which covers any
+// backlog reservation the recording's submissions already made. A parent list executing a bundle takes
+// its own additional references on the bundle's leases (rt_lease_acquire) and releases them at its own
+// reset, so the ranges stay held while either may replay. Generations start at 1 and only rise, so the
+// zero-token value {} is invalid by construction alongside rt_lease_none().
+struct RtLease {
+    u32 index;
+    u32 gen;
+};
+
+inline RtLease rt_lease_none() {
+    return {~0u, 0};
+}
+inline bool rt_lease_valid(RtLease lease) {
+    return lease.index != ~0u && lease.gen != 0;
+}
+
+// Adds a reference for a copied lease (a bundle-inheriting parent's copy), if it still names the
+// occupant it was taken on. rt_lease_release drops one reference and clears the token to
+// rt_lease_none(); releasing a stale or empty token does nothing. A lease is moved by copying it and
+// not releasing the copy.
+void rt_lease_acquire(RtLease* lease);
+void rt_lease_release(RtLease* lease);
+
+// The lease pool's entries and transitions (rt_structures.cpp owns the arrays and the lock; these are
+// the operations it and the tests share): a slot is live while its structure is in the table, dropped
+// once removed, retired once its ranges drained, and recycled (generation bumped, free-listed) only
+// once retired with no references left, so a stale token never matches a newer occupant.
+enum RtLeaseState : u8 { RT_LEASE_FREE, RT_LEASE_LIVE, RT_LEASE_DROPPED, RT_LEASE_RETIRED };
+struct RtLeaseEntry {
+    volatile long refs; // recorded lists' references (destinations and copy/update sources)
+    u32 gen;
+    RtLeaseState state;
+};
+
+inline RtLeaseEntry* rt_lease_pool_entry(Array<RtLeaseEntry>& pool, RtLease lease) {
+    if (!rt_lease_valid(lease) || lease.index >= pool.count)
+        return nullptr;
+    RtLeaseEntry& e = pool[lease.index];
+    return e.state != RT_LEASE_FREE && e.gen == lease.gen ? &e : nullptr;
+}
+
+// Recycles slot `index`: generation bumped first, so no outstanding token matches it again.
+inline void rt_lease_pool_free_slot(Array<RtLeaseEntry>& pool, Array<u32>& free_slots, u32 index) {
+    RtLeaseEntry& e = pool[index];
+    e.state = RT_LEASE_FREE;
+    e.refs = 0;
+    e.gen++;
+    free_slots.push(index);
+}
+
+inline void rt_lease_pool_maybe_free(Array<RtLeaseEntry>& pool, Array<u32>& free_slots, u32 index) {
+    RtLeaseEntry& e = pool[index];
+    if (e.state == RT_LEASE_RETIRED && !e.refs)
+        rt_lease_pool_free_slot(pool, free_slots, index);
+}
+
+// A slot for a new structure, live and unreferenced; generations start at 1 (fresh slots) and rise.
+inline u32 rt_lease_pool_alloc(Array<RtLeaseEntry>& pool, Array<u32>& free_slots) {
+    u32 index;
+    RtLeaseEntry* e;
+    if (free_slots.count) {
+        index = free_slots.pop();
+        e = &pool[index];
+    } else {
+        index = pool.count;
+        e = pool.grow(1);
+        memset(e, 0, sizeof(*e));
+        e->gen++;
+    }
+    e->refs = 0;
+    e->state = RT_LEASE_LIVE;
+    return index;
+}
+
+// Issues a token for slot `index` with one more reference (atomic: find issues under the shared lock).
+inline RtLease rt_lease_pool_issue(Array<RtLeaseEntry>& pool, u32 index) {
+    RtLeaseEntry& e = pool[index];
+    InterlockedIncrement(&e.refs);
+    return {index, e.gen};
+}
+
+// One more reference on the token's entry, if it is still the occupant it names.
+inline void rt_lease_pool_acquire(Array<RtLeaseEntry>& pool, RtLease lease) {
+    if (RtLeaseEntry* e = rt_lease_pool_entry(pool, lease))
+        InterlockedIncrement(&e->refs);
+}
+
+// Drops one reference and clears the token; frees the slot at zero once retired. False if stale.
+inline bool rt_lease_pool_release(Array<RtLeaseEntry>& pool, Array<u32>& free_slots, RtLease* lease) {
+    RtLeaseEntry* e = rt_lease_pool_entry(pool, *lease);
+    *lease = rt_lease_none();
+    if (!e)
+        return false;
+    if (e->refs > 0)
+        InterlockedDecrement(&e->refs);
+    rt_lease_pool_maybe_free(pool, free_slots, (u32)(e - pool.data));
+    return true;
+}
+
+// Its structure was removed from the table: ranges now defer to the refcount at drain time.
+inline void rt_lease_pool_drop(Array<RtLeaseEntry>& pool, RtLease lease) {
+    if (RtLeaseEntry* e = rt_lease_pool_entry(pool, lease))
+        e->state = RT_LEASE_DROPPED;
+}
+
+// Its ranges drained into retiring: recyclable as soon as the refcount reaches zero.
+inline void rt_lease_pool_retire(Array<RtLeaseEntry>& pool, Array<u32>& free_slots, RtLease lease) {
+    if (RtLeaseEntry* e = rt_lease_pool_entry(pool, lease)) {
+        e->state = RT_LEASE_RETIRED;
+        rt_lease_pool_maybe_free(pool, free_slots, (u32)(e - pool.data));
+    }
+}
+
+// Whether any recording still references the token's structure.
+inline bool rt_lease_pool_pinned(const Array<RtLeaseEntry>& pool, RtLease lease) {
+    return lease.index != ~0u && lease.gen && lease.index < pool.count &&
+           pool[lease.index].gen == lease.gen && pool[lease.index].refs > 0;
+}
 
 // A bottom-level structure's stand-in nodes (SHADER_RT_NODE_BYTES in shader/translate.h): memory of their
 // own, which passes write at `desktop` and title code reads at title GPU address `title`.
@@ -38,18 +220,33 @@ struct RtDroppedTops {
 // the top-level one's in `list`'s queue order (into `*dropped`; a top-level structure the new one replaces
 // at the same address keeps its entry until the build or copy names the new one there). The new one is in
 // no table yet (see gpu_directory_record_structure, gpu_directory_set_bottom). `*nodes` gets none (logged)
-// if there is no room for them. False (logged) without memory.
+// if there is no room for them. `*lease` (may be null) gets the new or kept structure's ranges, leased:
+// the caller keeps it with the recording until it is reset or destroyed (see RtLease). False (logged)
+// without memory, leaving `*lease` empty (rt_lease_none()).
 bool rt_structure_target(ID3D12GraphicsCommandList2* list, u64 address, u64 title_bytes, u64 capacity,
-                         bool top, u64 node_bytes, u64* location, RtNodes* nodes, RtDroppedTops* dropped);
+                         bool top, u64 node_bytes, u64* location, RtNodes* nodes, RtDroppedTops* dropped,
+                         RtLease* lease);
+
+// Publishes the bottom-level structure `address` at `location` with its stand-in nodes at title address
+// `nodes` in the directory's bottom table (gpu_directory_set_bottom), under the structures lock: false
+// (publishing nothing) if that structure was dropped since it was targeted — its title memory unmapped or
+// remapped under the recording in flight, or replaced by a newer build. Without the check, a list recorded
+// before the drop would re-publish a dead location at submission, naming memory already on its way to
+// reuse. Lock order is the structures lock before the directory lock, as everywhere else here.
+bool rt_structure_publish_bottom(u64 address, u64 location, u64 nodes);
 
 // The queues were given the recordings that dropped structures so far: their memory is reused once the GPU
-// is done with it. Called after submitting lists that build or copy structures.
+// is done with it. Called after every queue submission, built structures or not, so structures a mapping
+// change dropped while only traces were submitted still retire (and empty blocks are still reclaimed)
+// instead of stalling until the next build; cheap (one atomic read) while nothing dropped or retiring is
+// pending. Ranges a recording still leases (RtLease) stay in `dropped` until it is reset or destroyed.
 void rt_structures_submitted();
 
 // The desktop structure of title structure `address`: its location, capacity, title memory, level and
-// (`nodes` may be null) stand-in nodes; false if it has none.
+// (`nodes` may be null) stand-in nodes; false if it has none. `*lease` (may be null) gets its ranges,
+// pinned as in rt_structure_target — a copy or update recorded from the returned location reads them.
 bool rt_structure_find(u64 address, u64* location, u64* capacity, u64* title_bytes, bool* top,
-                       RtNodes* nodes);
+                       RtNodes* nodes, RtLease* lease);
 
 // Records the copy of `count` instance descriptions at desktop address `src` (title memory) to `dst` (16-byte
 // aligned unordered access memory), bottom-level structures named by desktop address, and their stand-in

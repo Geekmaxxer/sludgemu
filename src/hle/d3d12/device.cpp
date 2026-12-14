@@ -9,6 +9,7 @@
 #include "common/log.h"
 #include "gpu/address_directory.h"
 #include "gpu/gpu.h"
+#include "gpu/rt_structures.h"
 #include "hle/d3d12/barriers.h"
 #include "hle/d3d12/console_iids.h"
 #include "hle/d3d12/d3d12_objects.h"
@@ -367,6 +368,7 @@ HRESULT console_create_device(void* adapter, const ConsoleDeviceParams* params, 
         gpu_window_init();
         gpu_directory_init(); // before the first heap, which takes its views
         gpu_page_tables_init();
+        rt_structures_init();
         texture_sync_init();
         target_tiles_init();
         console_resource_init();

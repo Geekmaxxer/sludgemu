@@ -894,11 +894,14 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
                             "d3d12", "DescMirror");
         }
         // Bottom-level structures the list builds: instances name them from its submission on (the table is
-        // uploaded before it runs). The list itself names top-level ones (see BuiltStructure).
+        // uploaded before it runs). The list itself names top-level ones (see BuiltStructure). A structure
+        // dropped since it was targeted was unmapped under the recording in flight: publishing nothing is
+        // what its entry must keep saying (rt_structure_publish_bottom). Their leases stay held across
+        // submissions and replays until the list is reset (see RtLease in rt_structures.h).
         for (u32 s = 0; s < list->built_structure_count; s++) {
             const ConsoleCommandList::BuiltStructure& bs = list->built_structures[s];
             if (!bs.top)
-                gpu_directory_set_bottom(bs.address, bs.location, bs.nodes);
+                rt_structure_publish_bottom(bs.address, bs.location, bs.nodes);
         }
         u32 write_cursor = 0; // the list's first target texture write not handed on yet
         for (u32 s = 0; s < list->segment_count; s++) {
@@ -961,10 +964,8 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
     last = flush(self, &b, last);
     u64 submission = last ? last : submit(self, 0, nullptr, GPU_NO_QUEUE, 0, 0);
     bool held_back = self->backlog.count != 0;
-    bool built = false;
     for (UINT i = 0; i < count; i++) {
         if (lists[i]) {
-            built |= lists[i]->built_structure_count != 0;
             // Views top-level entries named before the list changed them: free of work submitted until now.
             for (u32 s = 0; s < lists[i]->built_structure_count; s++) {
                 ConsoleCommandList::BuiltStructure& bs = lists[i]->built_structures[s];
@@ -991,8 +992,10 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
         }
     }
     ReleaseSRWLockExclusive(&self->lock);
-    if (built)
-        rt_structures_submitted(); // structures the lists dropped: after the work given now
+    // Structures the lists — or a mapping change since — dropped: after the work given now. Every
+    // submission, built structures or not, so drops retire during trace-only stretches too instead of
+    // stalling until the next build; a no-op atomic read when nothing is waiting.
+    rt_structures_submitted();
     if (exec_t0 && target_prelude_ticks)
         prof_record(PROF_TARGET_PRELUDE, prof_qpc_to_us(target_prelude_ticks), 0, "d3d12", "TargetPrelude");
     if (gpu_options().serialize)
