@@ -196,28 +196,23 @@ static IrVal write_miss_active(IrTranslator& x, bool whole_wave_call) {
     return ti_exec_cond(x);
 }
 
-// Per-lane predicate for election ballots: this lane's own bit of EXEC half `exec_reg` (the
-// uniform EXEC != 0 test ballots every lane alike and would elect an inactive lane 0).
+// Per-lane predicate for election: read_only and this lane's EXEC mask (`SRC_EXEC_LO`/`SRC_EXEC_HI`
+// hold per-lane 0 / 0xFFFFFFFF masks, as ti_exec_cond tests).
 static IrVal write_miss_lane_pred(IrTranslator& x, IrVal read_only, u32 exec_reg) {
-    IrVal lane = x.t.wave_lanes > 32 ? x.band(x.lane, x.k(31)) : x.lane;
-    IrVal bit = x.band(ti_sgpr(x, exec_reg), x.shl(x.k(1), lane));
-    return x.land(read_only, x.ne(bit, x.k(0)));
+    return x.land(read_only, x.ne(ti_sgpr(x, exec_reg), x.k(0)));
 }
 
-// The lane that notes: the first ACTIVE lane (ballot of read_only and its own EXEC bit), never an
-// inactive lane 0. Whole-wave hoists in exact wave64 elect across both halves (the low half
-// first); per-half notes elect within their half, as do mesh subwaves (ti_ballot_for is
-// subwave-aware).
-static IrVal write_miss_first_active(IrTranslator& x, IrVal read_only, IrVal active,
-                                     bool whole_wave_call) {
+// The lane that notes: the first ACTIVE lane (read_only and active in EXEC), never an inactive
+// lane 0. Whole-wave hoists in 2-lane-per-thread wave64 elect one thread where either half is
+// active; per-half, native wave64, wave32, and mesh subwaves elect within their wave/subwave.
+static IrVal write_miss_first_active(IrTranslator& x, IrVal read_only, IrVal active, bool whole_wave_call) {
+    (void)active;
     if (whole_wave_call && x.t.exact && x.t.lanes == 2 && x.subwave_base == IR_NONE) {
-        IrVal lo = ti_ballot_for(x, write_miss_lane_pred(x, read_only, SRC_EXEC_LO));
-        IrVal hi = ti_ballot_for(x, write_miss_lane_pred(x, read_only, SRC_EXEC_HI));
-        return x.lor(ti_first_in_ballot(x, lo),
-                     x.land(x.eq(lo, x.k(0)), ti_first_in_ballot(x, hi)));
+        IrVal p0 = write_miss_lane_pred(x, read_only, SRC_EXEC_LO);
+        IrVal p1 = write_miss_lane_pred(x, read_only, SRC_EXEC_HI);
+        return ti_first_active_lane(x, x.lor(p0, p1));
     }
-    return ti_first_active_lane(
-        x, write_miss_lane_pred(x, read_only, SRC_EXEC_LO + lane_mask_part(x.t)));
+    return ti_first_active_lane(x, write_miss_lane_pred(x, read_only, SRC_EXEC_LO + lane_mask_part(x.t)));
 }
 
 // Before a store or atomic (at code offset `site`) through the heap buffer descriptor in `reg`: where the
@@ -254,9 +249,16 @@ static void note_read_only_store(IrTranslator& x, u32 reg, u32 site, bool whole_
         }
     }
     IrVal read_only = x.ne(x.band(shadow_kind_dword(x, reg), x.k(SHADER_SHADOW_READ_ONLY)), x.k(0));
+    IrVal any = ti_wave_any(x, x.land(read_only, active));
+    ti_flush_lazy_vgprs(x);
+    IrBlock hit = ir_block(x.m), first = ir_block(x.m), owned = ir_block(x.m), join = ir_block(x.m);
+    ir_cbr(x.m, any, hit, join);
+    ir_seal(x.m, hit);
+    ir_set_block(x.m, hit);
+    // `any` is wave-uniform (or subwave-uniform under mesh_subwave), so every lane of the
+    // wave/subwave enters `hit` together; electing inside `hit` keeps WavePrefixBitCount
+    // (`v_mbcnt`) off the common read-write store path.
     IrVal elected = write_miss_first_active(x, read_only, active, whole_wave_call);
-    ti_begin_guard(x, ti_wave_any(x, x.land(read_only, active)));
-    IrBlock first = ir_block(x.m), owned = ir_block(x.m), join = ir_block(x.m);
     ir_cbr(x.m, elected, first, join);
     ir_seal(x.m, first);
     ir_set_block(x.m, first);
@@ -279,7 +281,6 @@ static void note_read_only_store(IrTranslator& x, u32 reg, u32 site, bool whole_
     ir_br(x.m, join);
     ir_seal(x.m, join);
     ir_set_block(x.m, join);
-    ti_end_guard(x);
 }
 
 // Every cube view is a cube array on desktop (see k_texture_types in translate_memory.cpp); read-write views

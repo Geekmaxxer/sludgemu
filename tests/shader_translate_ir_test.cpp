@@ -497,11 +497,12 @@ static const u32 k_mul_zero[] = {
 };
 
 static bool translate_with(IrModule* ir, const u32* code, u32 size, const ShaderInfo& info, bool stub_memory,
-                           IrShaderDesc* desc, TranslatedShader* out, Text* dump, bool precise = false) {
+                           IrShaderDesc* desc, TranslatedShader* out, Text* dump, bool precise = false,
+                           ShaderTarget target = {32, 32}) {
     IrTranslateOptions options = {};
     options.stub_memory = stub_memory;
     options.precise = precise;
-    bool ok = shader_translate_ir(code, size, info, {32, 32}, ir, desc, out, &options);
+    bool ok = shader_translate_ir(code, size, info, target, ir, desc, out, &options);
     if (!ok)
         return false;
     char error[256];
@@ -1429,6 +1430,15 @@ static void test_write_miss_hoist_and_dedup(IrModule* ir, IrShaderDesc& desc, Tr
     CHECK(count(dump, "atomicCompareExchange") == 3 && count(dump, "atomicBinOp") == 1 &&
           out.uses_miss_record);
     check_dxil("write_miss_exec_lo_zero");
+
+    // 7. Native wave64 ({32, 64}) with constant EXEC_LO=0 elects via WavePrefixBitCount rather than
+    // splitting a two-half ballot (which aliases lane 0/32 and triggers an RDNA 4 SCC miscompile).
+    ShaderTarget w64_target = {32, 64};
+    CHECK(translate_with(ir, k_exec_lo_zero, sizeof(k_exec_lo_zero), w64, false, &desc, &out, &dump, false,
+                         w64_target));
+    CHECK(count(dump, "atomicCompareExchange") == 3 && count(dump, "atomicBinOp") == 1 &&
+          count(dump, "waveIsFirstLane") == 0 && count(dump, "wavePrefixOp") == 1 && out.uses_miss_record);
+    check_dxil("write_miss_exec_lo_zero_native_w64");
 
     if (validator)
         validator->Release();

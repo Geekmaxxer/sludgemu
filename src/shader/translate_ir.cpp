@@ -185,18 +185,21 @@ IrVal ti_first_in_ballot(IrTranslator& x, IrVal bits) {
     return x.land(bit, x.eq(below, x.k(0)));
 }
 
-// The first active lane for a per-lane predicate `cond`: in native wave64 (one ballot spanning
-// two extracts) the low half's first lane wins and the high half elects only on an empty low
-// ballot -- a per-half ballot alone would elect lane 0 and lane 32 alike (two notes per wave).
+// The first active lane for a per-lane predicate `cond` (one lane per desktop wave, or one per
+// 32-lane subwave in mesh_subwave mode). Outside mesh_subwave, `cond && WavePrefixBitCount(cond) == 0`
+// elects the single lowest active lane regardless of wave size (32 or 64, compute or graphics);
+// this avoids aliasing lanes 0..31 with 32..63 via `(lane & 31)` and avoids an AMD RDNA 4 (amdxc64)
+// miscompilation where `icmp eq i32 extract(WaveActiveBallot, 0), 0` reuses the 64-bit `s_and_b64`
+// SCC (`(lo | hi) != 0`), dropping notes whenever the low half is empty and the high half is active.
 IrVal ti_first_active_lane(IrTranslator& x, IrVal cond) {
-    if (x.t.wave_lanes > 32 && x.subwave_base == IR_NONE && !(x.t.exact && x.t.lanes == 2)) {
-        IrVal mask = x.mask_of(cond);
-        IrVal lo = ti_mask_bits(x, mask, 0);
-        IrVal hi = ti_mask_bits(x, mask, 1);
-        return x.lor(ti_first_in_ballot(x, lo),
-                     x.land(x.eq(lo, x.k(0)), ti_first_in_ballot(x, hi)));
-    }
-    return ti_first_in_ballot(x, ti_ballot_for(x, cond));
+    u64 c;
+    if (ir_const_value(x.m, cond, &c) && !c)
+        return x.kbool(false);
+    if (!outside_guard(x, "first active lane"))
+        return x.kbool(false);
+    if (x.subwave_base != IR_NONE)
+        return ti_first_in_ballot(x, ti_ballot_for(x, cond));
+    return x.land(cond, x.eq(x.dx(DXOP_WavePrefixBitCount, IR_VOID, cond), x.k(0)));
 }
 
 IrVal ti_read_lane(IrTranslator& x, IrVal value, IrVal lane) {
@@ -1549,10 +1552,7 @@ static void emit_note_loop_cap(IrTranslator& x, IrVal cap_site, IrVal cap_info, 
                                bool has_compares) {
     IrModule* m = x.m;
     IrBlock first = ir_block(m), owned = ir_block(m), join = ir_block(m);
-    IrVal lane = x.t.wave_lanes > 32 ? x.band(x.lane, x.k(31)) : x.lane;
-    IrVal pred = x.ne(x.band(ti_sgpr(x, SRC_EXEC_LO + lane_mask_part(x.t)), x.shl(x.k(1), lane)),
-                      x.k(0));
-    ir_cbr(m, ti_first_active_lane(x, pred), first, join);
+    ir_cbr(m, ti_first_active_lane(x, ti_exec_cond(x)), first, join);
     ir_seal(m, first);
     ir_set_block(m, first);
     IrVal handle = ti_directory_misses(x);
