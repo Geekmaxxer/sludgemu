@@ -32,6 +32,9 @@
 // Set in ViewKey::view when `resource` is permanent for the process lifetime (page-table segment buffer)
 // and `keeper == 0`: skips AddRef/Release/gpu_retire_batch refcount bouncing across cores.
 #define VIEW_KEY_PERMANENT_RES 0x80000000u
+// Set in ViewKey::view when a buffer ViewRecord pins a page-table segment range (see gpu_page_tables_segment_pin).
+#define VIEW_KEY_PT_PINNED     0x40000000u
+#define VIEW_KEY_FLAG_MASK     (VIEW_KEY_PERMANENT_RES | VIEW_KEY_PT_PINNED)
 
 // What a key's description is.
 enum ViewKeyKind : u32 {

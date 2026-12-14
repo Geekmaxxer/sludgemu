@@ -865,7 +865,8 @@ void console_descriptor_write_cbv(const DescriptorSlot& slot, u64 cbv_addr, u64 
 // drops any prior record, and updates slot.visible_cpu/shadow/native directly without using ViewRecords.
 void console_descriptor_write_native_buffer(const DescriptorSlot& slot, u64 q0, u64 q1,
                                             const GpuAddress* pretranslated = nullptr,
-                                            u32 pretranslated_gen = 0);
+                                            u32 pretranslated_gen = 0,
+                                            bool pretranslated_is_pt = false);
 
 // Before publishing `count` descriptors copied from `src` to `dest` (console slots already copied): the
 // copies take references to the records their markers name (skipping refcount churn on same-record slots),

@@ -21,8 +21,10 @@ bool view_target_info(u64 console_handle, TargetViewInfo* out);
 struct GpuAddress;
 
 // Writes the desktop view of a console constant buffer at a desktop CPU handle (a raw unordered access view,
-// see BufferViewPlan).
-void write_constant_buffer_view(u64 address, u64 size, D3D12_CPU_DESCRIPTOR_HANDLE dest);
+// see BufferViewPlan). When `pin_view` is true, pins the page-table range if backed by page tables; if
+// `out_is_pt` is non-null, reports whether a live page-table view was written.
+void write_constant_buffer_view(u64 address, u64 size, D3D12_CPU_DESCRIPTOR_HANDLE dest,
+                                bool pin_view = false, bool* out_is_pt = nullptr);
 // Same as write_constant_buffer_view, using a live translated GpuAddress covering [address, address + size).
 void write_constant_buffer_view_translated(u64 address, u64 size, const GpuAddress& translated,
                                            D3D12_CPU_DESCRIPTOR_HANDLE dest);
@@ -32,12 +34,18 @@ bool write_raw_buffer_view_translated(u64 address, u64 bytes, const GpuAddress& 
                                       D3D12_CPU_DESCRIPTOR_HANDLE dest);
 // Translates [address, address + bytes) for `access` (preferring windows if `reads_window`) and writes a
 // raw unordered access view at `dest`; returns true if a live (non-null) view was written.
+// When `pin_view` is true, pins the page-table range if backed by page tables; if `out_is_pt` is non-null,
+// reports whether a live page-table view was written.
 bool write_raw_buffer_view(u64 address, u64 bytes, GpuAccess access, bool reads_window,
-                           D3D12_CPU_DESCRIPTOR_HANDLE dest);
+                           D3D12_CPU_DESCRIPTOR_HANDLE dest, bool pin_view = false,
+                           bool* out_is_pt = nullptr);
 // Builds a ViewKey for a native 16-byte buffer descriptor (q0, q1) so console_descriptor_cpu_handle can
 // materialize a CPU-only ViewRecord on demand (e.g. for ClearUnorderedAccessView*). If `*leased_out` is
-// non-null, the caller must Release() it after the ViewRecord takes its own reference.
-void native_buffer_view_key(u64 q0, u64 q1, ViewKey* key, ID3D12Resource** leased_out);
+// non-null, the caller must Release() it after the ViewRecord takes its own reference. If `pt_base_out`
+// and `pt_bytes_out` are non-null and non-zero on return, the caller must unpin them via
+// gpu_page_tables_view_unpin() after the ViewRecord takes its own segment pin.
+void native_buffer_view_key(u64 q0, u64 q1, ViewKey* key, ID3D12Resource** leased_out,
+                            u64* pt_base_out = nullptr, u64* pt_bytes_out = nullptr);
 // Writes the desktop view a view key describes (see view_records.h) at a desktop CPU handle.
 void write_record_view(const ViewKey& key, D3D12_CPU_DESCRIPTOR_HANDLE dest);
 // Writes a null view for a desktop heap of `type` at a desktop CPU handle: in resource heaps of `kind` (a

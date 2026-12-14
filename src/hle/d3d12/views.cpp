@@ -83,7 +83,7 @@ static void texture_view_key(const DescriptorSlot& slot, ShadowViewKind kind, u3
 void write_record_view(const ViewKey& key, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
     ID3D12Device13* device = gpu_device();
     ID3D12Resource* resource = (ID3D12Resource*)key.resource;
-    switch (key.view & ~VIEW_KEY_PERMANENT_RES) {
+    switch (key.view & ~VIEW_KEY_FLAG_MASK) {
     case VIEW_KEY_SRV: {
         D3D12_SHADER_RESOURCE_VIEW_DESC d;
         memcpy(&d, key.desc, sizeof(d));
@@ -284,6 +284,10 @@ struct BufferView {
     bool buffer_leased; // buffer_view() captured the caller's own reference on a private window buffer:
                         // released by write_buffer_view / after record registration (the record holds its
                         // own reference, see hold_payload)
+    bool is_pt;         // backed by a page-table segment (out_page_table from gpu_translate)
+    bool pt_pinned;     // buffer_view() acquired a temporary page-table view pin over [pt_base, pt_base+pt_bytes)
+    u64 pt_base;
+    u64 pt_bytes;
 };
 
 static bool fill_raw_buffer_view(u64 base, u64 offset, u64 bytes, BufferView* v) {
@@ -334,7 +338,8 @@ static BufferView buffer_view_from_address(u64 base, u64 bytes, u32 element_byte
 }
 
 static BufferView buffer_view(u64 buffer_address, u64 first_element, u32 num_elements, DXGI_FORMAT format,
-                              u32 structure_stride, bool raw, GpuAccess access, bool reads_window = false) {
+                              u32 structure_stride, bool raw, GpuAccess access, bool reads_window = false,
+                              bool pin_view = false) {
     u64 sub_t0 = prof_enabled() ? prof_now_qpc() : 0;
     BufferView v = {};
     v.raw = raw || structure_stride != 0;
@@ -357,14 +362,26 @@ static BufferView buffer_view(u64 buffer_address, u64 first_element, u32 num_ele
     // A raw view reaches no further than the most bytes a buffer view holds (raw_view_range cuts it there):
     // the rest isn't translated, so that a longer range (an unbounded one) still gets the part it can show.
     const u64 raw_reach = 4ull << D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP;
+    u64 translate_bytes = v.raw && bytes > raw_reach ? raw_reach : bytes;
     GpuAddress a;
-    if (!gpu_translate(base, v.raw && bytes > raw_reach ? raw_reach : bytes, access, &a, nullptr, false,
-                       reads_window)) {
+    bool is_pt = false;
+    bool pt_pinned = false;
+    if (!gpu_translate(base, translate_bytes, access, &a, &is_pt, false, reads_window, pin_view,
+                       &pt_pinned)) {
         if (sub_t0)
             prof_add_view_sub(1, prof_now_qpc() - sub_t0);
         return v;
     }
     v = buffer_view_from_address(base, bytes, element_bytes, format, num_elements, v.raw, a);
+    if (v.buffer)
+        v.is_pt = is_pt;
+    if (v.buffer && pt_pinned) {
+        v.pt_pinned = true;
+        v.pt_base = base;
+        v.pt_bytes = translate_bytes;
+    } else if (pt_pinned) {
+        gpu_page_tables_view_unpin(base, translate_bytes);
+    }
     if (sub_t0)
         prof_add_view_sub(1, prof_now_qpc() - sub_t0);
     return v;
@@ -381,11 +398,12 @@ static ID3D12Resource* buffer_view_key(const BufferView& v, ShadowViewKind kind,
     u64 first = v.buffer ? v.first_element : 0;
     u32 count = v.buffer ? v.element_count : 0;
     u32 perm_flag = (v.buffer && v.permanent) ? VIEW_KEY_PERMANENT_RES : 0u;
+    u32 pt_flag = (v.buffer && v.pt_pinned) ? VIEW_KEY_PT_PINNED : 0u;
     key->resource = (u64)v.buffer;
     if (kind == SHADOW_VIEW_SRV) {
         static_assert(sizeof(D3D12_SHADER_RESOURCE_VIEW_DESC) <= VIEW_KEY_DESC_BYTES,
                       "view key holds SRV desc");
-        key->view = VIEW_KEY_SRV | perm_flag;
+        key->view = VIEW_KEY_SRV | perm_flag | pt_flag;
         D3D12_SHADER_RESOURCE_VIEW_DESC* d = (D3D12_SHADER_RESOURCE_VIEW_DESC*)key->desc;
         d->Format = format;
         d->ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
@@ -396,7 +414,7 @@ static ID3D12Resource* buffer_view_key(const BufferView& v, ShadowViewKind kind,
         return v.buffer;
     }
     static_assert(sizeof(D3D12_UNORDERED_ACCESS_VIEW_DESC) <= VIEW_KEY_DESC_BYTES, "view key holds UAV desc");
-    key->view = VIEW_KEY_UAV | perm_flag;
+    key->view = VIEW_KEY_UAV | perm_flag | pt_flag;
     D3D12_UNORDERED_ACCESS_VIEW_DESC* d = (D3D12_UNORDERED_ACCESS_VIEW_DESC*)key->desc;
     d->Format = format;
     d->ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
@@ -860,12 +878,13 @@ static bool try_write_native_buffer(const DescriptorSlot& slot, u64 address, u64
     bool reads_window = kind == NATIVE_BUF_KIND_SRV_WIN;
     GpuAddress translated = {};
     bool have_translated = false;
+    bool pre_is_pt = false;
     u32 pre_gen = 0;
     if (base && translate_bytes) {
         pre_gen = gpu_window_generation();
         u64 sub_t0 = prof_enabled() ? prof_now_qpc() : 0;
         have_translated =
-            gpu_translate(base, translate_bytes, access, &translated, nullptr, false, reads_window);
+            gpu_translate(base, translate_bytes, access, &translated, &pre_is_pt, false, reads_window);
         if (sub_t0)
             prof_add_view_sub(1, prof_now_qpc() - sub_t0);
         if (!have_translated) {
@@ -881,7 +900,8 @@ static bool try_write_native_buffer(const DescriptorSlot& slot, u64 address, u64
     u32 encoded_stride = raw ? 0u : stride;
     u64 q0 = base | ((u64)encoded_stride << 48);
     u64 q1 = records | ((u64)native_buffer_make_tag(q0, (u32)records, kind) << 32);
-    console_descriptor_write_native_buffer(slot, q0, q1, have_translated ? &translated : nullptr, pre_gen);
+    console_descriptor_write_native_buffer(slot, q0, q1, have_translated ? &translated : nullptr, pre_gen,
+                                           pre_is_pt);
     return true;
 }
 
@@ -911,7 +931,7 @@ static void write_title_buffer_srv(const DescriptorSlot& slot, u64 address,
         v.raw = raw || stride != 0;
     } else {
         v = buffer_view(address, d.Buffer.FirstElement, d.Buffer.NumElements, d.Format,
-                        desktop_structure_stride(d.Format, stride, raw), raw, GPU_READ, reads_window);
+                        desktop_structure_stride(d.Format, stride, raw), raw, GPU_READ, reads_window, true);
     }
     ViewKey key;
     ID3D12Resource* desktop = buffer_view_key(v, plan.kind, &key);
@@ -923,6 +943,8 @@ static void write_title_buffer_srv(const DescriptorSlot& slot, u64 address,
     finish_buffer_write(slot, plan, bits, marker, &key);
     if (v.buffer_leased && v.buffer)
         v.buffer->Release(); // the record holds its own reference (hold_payload)
+    if (v.pt_pinned)
+        gpu_page_tables_view_unpin(v.pt_base, v.pt_bytes); // the record holds its own pin (hold_payload)
 }
 
 // An unordered access view the title made of buffer memory at `address`, with its counter at
@@ -951,7 +973,7 @@ static void write_title_buffer_uav(const DescriptorSlot& slot, u64 address,
         v.raw = raw || stride != 0;
     } else {
         v = buffer_view(address, d.Buffer.FirstElement, d.Buffer.NumElements, d.Format,
-                        desktop_structure_stride(d.Format, stride, raw), raw, GPU_WRITE);
+                        desktop_structure_stride(d.Format, stride, raw), raw, GPU_WRITE, false, true);
     }
     ViewKey key;
     ID3D12Resource* desktop = buffer_view_key(v, plan.kind, &key);
@@ -963,6 +985,8 @@ static void write_title_buffer_uav(const DescriptorSlot& slot, u64 address,
     finish_buffer_write(slot, plan, bits, marker, &key);
     if (v.buffer_leased && v.buffer)
         v.buffer->Release(); // the record holds its own reference (hold_payload)
+    if (v.pt_pinned)
+        gpu_page_tables_view_unpin(v.pt_base, v.pt_bytes); // the record holds its own pin (hold_payload)
 }
 
 static bool is_buffer(void* resource) {
@@ -972,12 +996,18 @@ static bool is_buffer(void* resource) {
 // Constant buffers become raw buffer views, unordered access views as every buffer view (see BufferViewPlan):
 // translated shaders read them as such, which also spares them desktop's 256-byte alignment for constant
 // buffer views. No buffer (address 0) reads as zeros.
-void write_constant_buffer_view(u64 address, u64 size, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+void write_constant_buffer_view(u64 address, u64 size, D3D12_CPU_DESCRIPTOR_HANDLE dest,
+                                bool pin_view, bool* out_is_pt) {
+    if (out_is_pt)
+        *out_is_pt = false;
     BufferView v = {};
     v.raw = true;
     if (address && size && size / 4 <= 0xFFFFFFFFu)
-        v = buffer_view(address, 0, (u32)(size / 4), DXGI_FORMAT_UNKNOWN, 0, true, GPU_READ);
+        v = buffer_view(address, 0, (u32)(size / 4), DXGI_FORMAT_UNKNOWN, 0, true, GPU_READ, false,
+                        pin_view);
     write_buffer_view(v, buffer_view_plan(SHADOW_VIEW_SRV, false, false).kind, dest);
+    if (out_is_pt)
+        *out_is_pt = v.buffer != nullptr && v.is_pt;
 }
 
 void write_constant_buffer_view_translated(u64 address, u64 size, const GpuAddress& translated,
@@ -1015,15 +1045,21 @@ bool write_raw_buffer_view_translated(u64 address, u64 bytes, const GpuAddress& 
 }
 
 bool write_raw_buffer_view(u64 address, u64 bytes, GpuAccess access, bool reads_window,
-                           D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+                           D3D12_CPU_DESCRIPTOR_HANDLE dest, bool pin_view, bool* out_is_pt) {
+    if (out_is_pt)
+        *out_is_pt = false;
     BufferView v = {};
     v.raw = true;
+    bool is_pt = false;
+    bool pt_pinned = false;
+    u64 translate_bytes = 0;
     if (address && bytes) {
         const u64 raw_reach = 4ull << D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP;
+        translate_bytes = bytes > raw_reach ? raw_reach : bytes;
         GpuAddress a;
         u64 sub_t0 = prof_enabled() ? prof_now_qpc() : 0;
-        bool ok = gpu_translate(address, bytes > raw_reach ? raw_reach : bytes, access, &a, nullptr, true,
-                                reads_window);
+        bool ok = gpu_translate(address, translate_bytes, access, &a, &is_pt, true, reads_window,
+                                pin_view, &pt_pinned);
         if (sub_t0)
             prof_add_view_sub(1, prof_now_qpc() - sub_t0);
         if (ok) {
@@ -1042,11 +1078,18 @@ bool write_raw_buffer_view(u64 address, u64 bytes, GpuAccess access, bool reads_
         }
     }
     bool viewed = v.buffer != nullptr;
+    if (!viewed && pt_pinned) {
+        gpu_page_tables_view_unpin(address, translate_bytes);
+        pt_pinned = false;
+    }
     write_buffer_view(v, SHADOW_VIEW_UAV, dest, true);
+    if (out_is_pt)
+        *out_is_pt = viewed && is_pt;
     return viewed;
 }
 
-void native_buffer_view_key(u64 q0, u64 q1, ViewKey* key, ID3D12Resource** leased_out) {
+void native_buffer_view_key(u64 q0, u64 q1, ViewKey* key, ID3D12Resource** leased_out, u64* pt_base_out,
+                            u64* pt_bytes_out) {
     u64 base = q0 & NATIVE_CBV_ADDRESS_MASK;
     u32 stride = (u32)(q0 >> 48) & 0x3FFFu;
     u32 records = (u32)q1;
@@ -1058,7 +1101,8 @@ void native_buffer_view_key(u64 q0, u64 q1, ViewKey* key, ID3D12Resource** lease
     bool reads_window = kind == NATIVE_BUF_KIND_SRV_WIN;
     BufferViewPlan plan =
         title_buffer_plan(is_uav ? SHADOW_VIEW_UAV : SHADOW_VIEW_SRV, DXGI_FORMAT_UNKNOWN, stride, raw);
-    BufferView v = buffer_view(base, 0, num_elems, DXGI_FORMAT_UNKNOWN, stride, raw, access, reads_window);
+    BufferView v = buffer_view(base, 0, num_elems, DXGI_FORMAT_UNKNOWN, stride, raw, access, reads_window,
+                               pt_base_out != nullptr && pt_bytes_out != nullptr);
     ID3D12Resource* desktop = buffer_view_key(v, plan.kind, key);
     u32 bits[4];
     buffer_descriptor_bits(base, 0, num_elems, DXGI_FORMAT_UNKNOWN, stride, raw, desktop != nullptr, bits);
@@ -1067,6 +1111,10 @@ void native_buffer_view_key(u64 q0, u64 q1, ViewKey* key, ID3D12Resource** lease
                      ((u32)D3D12_SRV_DIMENSION_BUFFER << DESCRIPTOR_MARKER_DIMENSION_SHIFT);
     memcpy(key->bits, bits, 4 * sizeof(u32));
     *leased_out = (v.buffer_leased && v.buffer) ? v.buffer : nullptr;
+    if (pt_base_out)
+        *pt_base_out = v.pt_pinned ? v.pt_base : 0;
+    if (pt_bytes_out)
+        *pt_bytes_out = v.pt_pinned ? v.pt_bytes : 0;
 }
 
 // Titles copy descriptor memory to build tables, and a copy must keep the view as it was then, even

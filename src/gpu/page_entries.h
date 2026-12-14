@@ -31,11 +31,14 @@
 // that views writing the page are served as it is (the title made it GPU read-only: they read it).
 // PARTIAL_WRITE marks a writable tile whose GPU write views cover only a subset of its 4 KiB host sub-pages,
 // so subsequent GPU writes check whether they widen the unit's write sub-page mask.
-#define PT_ENTRY_PREFER_WINDOW 0x3FFFFFFCu
-#define PT_ENTRY_WINDOW        0x3FFFFFFDu
-#define PT_ENTRY_EMPTY         0x3FFFFFFEu
-#define PT_ENTRY_STALE         0x3FFFFFFFu
-#define PT_ENTRY_VALUE         0x3FFFFFFFu
+// ROUTE_PIN marks pages routed for raw 64-bit GPU pointers (gpu_page_tables_route), which have no explicit
+// view lifetime and stay armed across unmap/remap cycles.
+#define PT_ENTRY_PREFER_WINDOW 0x1FFFFFFCu
+#define PT_ENTRY_WINDOW        0x1FFFFFFDu
+#define PT_ENTRY_EMPTY         0x1FFFFFFEu
+#define PT_ENTRY_STALE         0x1FFFFFFFu
+#define PT_ENTRY_VALUE         0x1FFFFFFFu
+#define PT_ENTRY_ROUTE_PIN     0x20000000u
 #define PT_ENTRY_PARTIAL_WRITE 0x40000000u
 #define PT_ENTRY_WRITABLE      0x80000000u
 
@@ -120,3 +123,54 @@ u32 page_diff(const u32* now, const u32* before, PageRun* runs);
 // Like page_diff, restricted to the 4 KiB host sub-pages whose bit is set in `mask_4k` (bit h = bytes
 // [h * 4096, (h + 1) * 4096)). Adjacent runs across contiguous selected sub-pages are coalesced.
 u32 page_diff_masked(const u32* now, const u32* before, u16 mask_4k, PageRun* runs);
+
+// Hierarchical 3-level view-pin counters per 4 GiB segment:
+//   l0: per 64 KiB page (PT_SEGMENT_PAGES = 65535 entries)
+//   l1: per 1 MiB chunk (16 pages, 4096 entries)
+//   l2: per 16 MiB super-chunk (256 pages, 256 entries)
+// Exact per-page coverage with at most 92 atomic updates for any span up to 512 MiB.
+#define PT_VIEW_REF_L1_SHIFT 4
+#define PT_VIEW_REF_L1_PAGES (1u << PT_VIEW_REF_L1_SHIFT)
+#define PT_VIEW_REF_L1_COUNT ((PT_SEGMENT_PAGES + PT_VIEW_REF_L1_PAGES - 1) >> PT_VIEW_REF_L1_SHIFT)
+#define PT_VIEW_REF_L2_SHIFT 8
+#define PT_VIEW_REF_L2_PAGES (1u << PT_VIEW_REF_L2_SHIFT)
+#define PT_VIEW_REF_L2_COUNT ((PT_SEGMENT_PAGES + PT_VIEW_REF_L2_PAGES - 1) >> PT_VIEW_REF_L2_SHIFT)
+
+// Decomposes inclusive page range [first, last] (last < PT_SEGMENT_PAGES) into exact non-overlapping
+// aligned blocks across l0/l1/l2, invoking `fn(level, index)` for each block.
+template <typename Fn> inline void pt_view_ref_walk(u32 first, u32 last, Fn&& fn) {
+    u32 p = first;
+    while (p <= last) {
+        u32 rem = last - p + 1;
+        if ((p & (PT_VIEW_REF_L2_PAGES - 1)) == 0 && rem >= PT_VIEW_REF_L2_PAGES) {
+            fn(2u, p >> PT_VIEW_REF_L2_SHIFT);
+            p += PT_VIEW_REF_L2_PAGES;
+        } else if ((p & (PT_VIEW_REF_L1_PAGES - 1)) == 0 && rem >= PT_VIEW_REF_L1_PAGES) {
+            fn(1u, p >> PT_VIEW_REF_L1_SHIFT);
+            p += PT_VIEW_REF_L1_PAGES;
+        } else {
+            fn(0u, p);
+            p += 1;
+        }
+    }
+}
+
+// Whether two valid single-segment title ranges cover the exact same inclusive 64 KiB page span.
+inline bool pt_same_page_span(u64 base_a, u64 bytes_a, u64 base_b, u64 bytes_b) {
+    if (!base_a || !bytes_a || !base_b || !bytes_b)
+        return false;
+    u64 seg_a = base_a >> PT_SEGMENT_SHIFT;
+    u64 seg_b = base_b >> PT_SEGMENT_SHIFT;
+    if (seg_a != seg_b || seg_a >= PT_MAX_SEGMENTS)
+        return false;
+    u64 seg_base = seg_a << PT_SEGMENT_SHIFT;
+    if (base_a + bytes_a < base_a || base_a + bytes_a > seg_base + PT_SEGMENT_SIZE)
+        return false;
+    if (base_b + bytes_b < base_b || base_b + bytes_b > seg_base + PT_SEGMENT_SIZE)
+        return false;
+    u32 first_a = (u32)((base_a - seg_base) >> PT_PAGE_SHIFT);
+    u32 last_a = (u32)((base_a + bytes_a - 1 - seg_base) >> PT_PAGE_SHIFT);
+    u32 first_b = (u32)((base_b - seg_base) >> PT_PAGE_SHIFT);
+    u32 last_b = (u32)((base_b + bytes_b - 1 - seg_base) >> PT_PAGE_SHIFT);
+    return first_a == first_b && last_a == last_b;
+}

@@ -198,11 +198,18 @@ struct HotRegion {
     bool is_frame;
 };
 
+struct SegmentViewRefs {
+    volatile LONG l0[PT_SEGMENT_PAGES];
+    volatile LONG l1[PT_VIEW_REF_L1_COUNT];
+    volatile LONG l2[PT_VIEW_REF_L2_COUNT];
+};
+
 static struct {
     SRWLOCK lock;
     SRWLOCK download_lock;
     bool live;
     Segment segments[PT_MAX_SEGMENTS];
+    SegmentViewRefs* view_refs[PT_MAX_SEGMENTS]; // hierarchical live persistent buffer view pins (lock-free atomic)
     PageEntries entries; // of every segment, counting the entries mapping each tile
     Unit* frames; // by frame ID
     u32 frame_count;
@@ -643,7 +650,9 @@ static bool create_segment(u32 index) {
     ID3D12Resource* buffer = nullptr;
     HRESULT hr = gpu_device()->CreateReservedResource2(&desc, D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr, 0,
                                                        nullptr, IID_PPV_ARGS(&buffer));
-    if (FAILED(hr) || !page_entries_add_segment(&g_pt.entries, index)) {
+    SegmentViewRefs* refs = (SegmentViewRefs*)calloc(1, sizeof(SegmentViewRefs));
+    if (FAILED(hr) || !refs || !page_entries_add_segment(&g_pt.entries, index)) {
+        free(refs);
         if (buffer)
             buffer->Release();
         if (!gpu_device_lost(hr))
@@ -653,8 +662,9 @@ static bool create_segment(u32 index) {
     }
     gpu_set_name(buffer, "page table segment 0x%llx", (u64)index << PT_SEGMENT_SHIFT);
     Segment& s = g_pt.segments[index];
+    g_pt.view_refs[index] = refs;
     s.desktop_address = buffer->GetGPUVirtualAddress();
-    // Published last (after entries and desktop_address): lock-free fast path reads s.buffer first.
+    // Published last (after entries, view_refs, and desktop_address): lock-free fast path reads s.buffer first.
     InterlockedExchangePointer((void* volatile*)&s.buffer, buffer);
     return true;
 }
@@ -674,25 +684,45 @@ static void set_entry(u32 index, u32 page, u32 entry) {
     directory_mark(page_address(index, page));
     u32 old = page_entries_set(&g_pt.entries, index, page, entry);
     u32 value = entry & PT_ENTRY_VALUE, old_value = old & PT_ENTRY_VALUE;
-    if (value == old_value && old)
+    if (value == old_value && (old != 0) == (entry != 0))
         return;
-    if (value == PT_ENTRY_EMPTY && !pt_entry_mapped(old) && old_value != PT_ENTRY_STALE)
+    bool unmapped = (value == 0 || value == PT_ENTRY_EMPTY);
+    if (unmapped && !pt_entry_mapped(old) && old_value != PT_ENTRY_STALE)
         return; // nothing was mapped there
-    g_pt.maps.push({index, page, value == PT_ENTRY_EMPTY ? GPU_NO_TILE : value - 1});
+    g_pt.maps.push({index, page, unmapped ? GPU_NO_TILE : value - 1});
+}
+
+static void view_refs_add(SegmentViewRefs* vr, u32 seg_index, u32 first, u32 last, LONG delta) {
+    pt_view_ref_walk(first, last, [&](u32 level, u32 idx) {
+        volatile LONG* slot = level == 2 ? &vr->l2[idx] : (level == 1 ? &vr->l1[idx] : &vr->l0[idx]);
+        LONG prev = InterlockedExchangeAdd(slot, delta);
+        if (delta < 0 && prev + delta < 0)
+            LOG_E_ONCE("gpu", "page table view_refs underflow at segment %u level %u idx %u", seg_index,
+                       level, idx);
+    });
+}
+
+static inline bool view_refs_is_pinned(const SegmentViewRefs* vr, u32 page) {
+    return vr->l0[page] > 0 || vr->l1[page >> PT_VIEW_REF_L1_SHIFT] > 0 ||
+           vr->l2[page >> PT_VIEW_REF_L2_SHIFT] > 0;
 }
 
 // Resolves segment page `page`: maps it to the tile of what backs it now (giving that a tile), or unmaps
 // it. False if the address isn't graphics memory. Page tables lock held exclusively.
 static bool resolve_page(u32 index, u32 page, bool writable, u32 route_reason = ROUTE_OTHER, u64 req_va = 0,
-                         u64 req_size = 0) {
+                         u64 req_size = 0, bool route_pin = false) {
     u64 va = ((u64)index << PT_SEGMENT_SHIFT) + ((u64)page << MEM_PAGE_SHIFT);
     MemRange range;
     if (!mem_query_range((const void*)va, &range) || !(range.flags & MEM_RANGE_GPU))
         return false;
+    u32 cur_entry = page_entry(&g_pt.entries, index, page);
+    u32 pin_bit = (route_pin || (cur_entry & PT_ENTRY_ROUTE_PIN)) ? PT_ENTRY_ROUTE_PIN : 0;
     u64 key = 0;
     Unit* u = unit_at(va, range, true, &key);
-    // Unmapped pages keep how the GPU uses them: memory mapped there later is written by the same views.
-    u32 empty = PT_ENTRY_EMPTY | (writable ? PT_ENTRY_WRITABLE : 0);
+    // Unmapped pages keep how the GPU uses them while a persistent view or address-directory route references
+    // them; unreferenced pages freed via ROUTE_STALE return to unrouted (0) so recycled streaming VAs are not
+    // eagerly re-tiled on subsequent texture mappings.
+    u32 empty = PT_ENTRY_EMPTY | (writable ? PT_ENTRY_WRITABLE : 0) | pin_bit;
     // GPU work can't write what the title made GPU read-only (on the console the write faults): views
     // declaring writes there are served for reading, and the unit isn't made writable through this page,
     // so its tile is never taken and copied back for them. The entry still says the views write the page
@@ -702,6 +732,10 @@ static bool resolve_page(u32 index, u32 page, bool writable, u32 route_reason = 
     if (read_only)
         g_pt.counters.clipped++;
     if (!u) {
+        if (route_reason == ROUTE_STALE && !pin_bit && !view_refs_is_pinned(g_pt.view_refs[index], page)) {
+            set_entry(index, page, 0);
+            return true;
+        }
         set_entry(index, page, empty);
         return true;
     }
@@ -739,7 +773,7 @@ static bool resolve_page(u32 index, u32 page, bool writable, u32 route_reason = 
     bool partial = (u->flags & UNIT_WRITABLE) && !read_only && u->write_4k != 0xFFFFu;
     set_entry(index, page,
               (u->tile + 1) | (write_served ? PT_ENTRY_WRITABLE : 0) |
-                  (partial ? PT_ENTRY_PARTIAL_WRITE : 0));
+                  (partial ? PT_ENTRY_PARTIAL_WRITE : 0) | pin_bit);
     return true;
 }
 
@@ -880,18 +914,84 @@ static bool prefers_window(u64 address, u64 size) {
 }
 
 static bool translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, bool* out_page_table,
-                      bool reads_window, bool escape_window);
+                      bool reads_window, bool escape_window, bool pin_view = false,
+                      bool* out_pt_pinned = nullptr, bool route_pin = false);
 
 bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, bool* out_page_table,
-                   bool escape_window, bool reads_window) {
-    return translate(address, size, access, out, out_page_table, reads_window, escape_window);
+                   bool escape_window, bool reads_window, bool pin_view, bool* out_pt_pinned) {
+    return translate(address, size, access, out, out_page_table, reads_window, escape_window, pin_view,
+                     out_pt_pinned, false);
+}
+
+void gpu_page_tables_view_unpin(u64 address, u64 size) {
+    if (!g_pt.live)
+        return;
+    size = size ? size : 1;
+    u64 index = address >> PT_SEGMENT_SHIFT;
+    u64 segment_base = index << PT_SEGMENT_SHIFT;
+    if (index >= PT_MAX_SEGMENTS || address + size < address ||
+        address + size > segment_base + PT_SEGMENT_SIZE)
+        return;
+    if (!*(ID3D12Resource* const volatile*)&g_pt.segments[index].buffer)
+        return;
+    u32 first = (u32)((address - segment_base) >> MEM_PAGE_SHIFT);
+    u32 last = (u32)((address + size - 1 - segment_base) >> MEM_PAGE_SHIFT);
+    view_refs_add(g_pt.view_refs[index], (u32)index, first, last, -1);
+}
+
+bool gpu_page_tables_try_pin(u64 address, u64 size, GpuAccess access) {
+    if (!g_pt.live)
+        return false;
+    size = size ? size : 1;
+    u64 index = address >> PT_SEGMENT_SHIFT;
+    u64 segment_base = index << PT_SEGMENT_SHIFT;
+    if (index >= PT_MAX_SEGMENTS || address + size < address ||
+        address + size > segment_base + PT_SEGMENT_SIZE)
+        return false;
+    if (!*(ID3D12Resource* const volatile*)&g_pt.segments[index].buffer)
+        return false;
+    SegmentViewRefs* vr = g_pt.view_refs[index];
+    u32 first = (u32)((address - segment_base) >> MEM_PAGE_SHIFT);
+    u32 last = (u32)((address + size - 1 - segment_base) >> MEM_PAGE_SHIFT);
+    view_refs_add(vr, (u32)index, first, last, 1);
+    const volatile u32* entries = g_pt.entries.segments[index];
+    for (u32 p = first; p <= last; p++) {
+        if (!page_ready_fast(entries[p], access)) {
+            view_refs_add(vr, (u32)index, first, last, -1);
+            return false;
+        }
+    }
+    return true;
+}
+
+void gpu_page_tables_segment_pin(ID3D12Resource* segment_buffer, u64 offset, u64 size, bool add) {
+    if (!g_pt.live || !segment_buffer || !size || offset >= PT_SEGMENT_SIZE)
+        return;
+    u32 index = PT_MAX_SEGMENTS;
+    for (u32 i = 0; i < PT_MAX_SEGMENTS; i++) {
+        if (*(ID3D12Resource* const volatile*)&g_pt.segments[i].buffer == segment_buffer) {
+            index = i;
+            break;
+        }
+    }
+    if (index >= PT_MAX_SEGMENTS)
+        return;
+    u64 end = offset + size;
+    if (end < offset || end > PT_SEGMENT_SIZE)
+        end = PT_SEGMENT_SIZE;
+    u32 first = (u32)(offset >> MEM_PAGE_SHIFT);
+    u32 last = (u32)((end - 1) >> MEM_PAGE_SHIFT);
+    view_refs_add(g_pt.view_refs[index], index, first, last, add ? 1 : -1);
 }
 
 // `reads_window`: memory the CPU uses is windowed for reads too (see gpu_page_tables_route).
 static bool translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, bool* out_page_table,
-                      bool reads_window, bool escape_window) {
+                      bool reads_window, bool escape_window, bool pin_view, bool* out_pt_pinned,
+                      bool route_pin) {
     if (out_page_table)
         *out_page_table = false;
+    if (out_pt_pinned)
+        *out_pt_pinned = false;
     size = size ? size : 1;
     u64 index = address >> PT_SEGMENT_SHIFT;
     u64 segment_base = index << PT_SEGMENT_SHIFT;
@@ -909,20 +1009,41 @@ static bool translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, 
         const volatile u32* entries = g_pt.entries.segments[index];
         for (u32 p = first; (ready || windowed) && p <= last; p++) {
             u32 entry = entries[p];
-            ready = ready && page_ready_fast(entry, access);
+            ready = ready && page_ready_fast(entry, access) && (!route_pin || (entry & PT_ENTRY_ROUTE_PIN));
             windowed = windowed && (entry & PT_ENTRY_VALUE) == PT_ENTRY_WINDOW;
         }
     }
     if (ready) {
-        u64 offset = address - segment_base;
-        out->buffer = seg_buf;
-        out->offset = offset;
-        out->desktop_address = s.desktop_address + offset;
-        out->available = PT_SEGMENT_SIZE - offset;
-        out->permanent = true;
-        if (out_page_table)
-            *out_page_table = true;
-        return true;
+        bool fast_ok = true;
+        if (pin_view) {
+            SegmentViewRefs* vr = g_pt.view_refs[index];
+            view_refs_add(vr, (u32)index, first, last, 1);
+            // Dekker barrier against stale_page clearing an unreferenced PT_ENTRY_EMPTY to 0:
+            // re-read entries after the full atomic barrier; roll back and take g_pt.lock on any change.
+            const volatile u32* entries = g_pt.entries.segments[index];
+            for (u32 p = first; p <= last; p++) {
+                u32 entry = entries[p];
+                if (!page_ready_fast(entry, access) || (route_pin && !(entry & PT_ENTRY_ROUTE_PIN))) {
+                    fast_ok = false;
+                    break;
+                }
+            }
+            if (!fast_ok)
+                view_refs_add(vr, (u32)index, first, last, -1);
+            else if (out_pt_pinned)
+                *out_pt_pinned = true;
+        }
+        if (fast_ok) {
+            u64 offset = address - segment_base;
+            out->buffer = seg_buf;
+            out->offset = offset;
+            out->desktop_address = s.desktop_address + offset;
+            out->available = PT_SEGMENT_SIZE - offset;
+            out->permanent = true;
+            if (out_page_table)
+                *out_page_table = true;
+            return true;
+        }
     }
     if (windowed) {
         // Escaped mode: the exact window returned is marked escaped atomically (incl. first creation);
@@ -1022,25 +1143,38 @@ static bool translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, 
     }
     for (u32 p = first; ok && p <= last; p++) {
         u32 entry = page_entry(&g_pt.entries, (u32)index, p);
-        if (page_ready_fast(entry, access))
+        if (page_ready_fast(entry, access)) {
+            if (route_pin && !(entry & PT_ENTRY_ROUTE_PIN))
+                page_entries_set(&g_pt.entries, (u32)index, p, entry | PT_ENTRY_ROUTE_PIN);
             continue;
+        }
         if (page_ready(entry, access)) {
             u32 tile = pt_entry_tile(entry);
             u64 key = tile != GPU_NO_TILE ? g_pt.tile_owner[tile] : 0;
             Unit* u = key ? unit_of(key) : nullptr;
+            u32 pin_bit = (route_pin || (entry & PT_ENTRY_ROUTE_PIN)) ? PT_ENTRY_ROUTE_PIN : 0;
             if (u) {
                 u64 pva = segment_base + ((u64)p << MEM_PAGE_SHIFT);
                 mark_writable(u, key, subpage_mask_4k(pva, address, size));
                 if (u->write_4k == 0xFFFFu)
-                    set_entry((u32)index, p, (u->tile + 1) | PT_ENTRY_WRITABLE);
+                    set_entry((u32)index, p, (u->tile + 1) | PT_ENTRY_WRITABLE | pin_bit);
+                else if (pin_bit && !(entry & PT_ENTRY_ROUTE_PIN))
+                    page_entries_set(&g_pt.entries, (u32)index, p, entry | PT_ENTRY_ROUTE_PIN);
+            } else if (pin_bit && !(entry & PT_ENTRY_ROUTE_PIN)) {
+                page_entries_set(&g_pt.entries, (u32)index, p, entry | PT_ENTRY_ROUTE_PIN);
             }
             continue;
         }
-        ok = resolve_page((u32)index, p, access == GPU_WRITE, route_reason, address, size);
+        ok = resolve_page((u32)index, p, access == GPU_WRITE, route_reason, address, size, route_pin);
         if (!ok)
             bad_va = segment_base + ((u64)p << MEM_PAGE_SHIFT);
     }
     if (ok) {
+        if (pin_view) {
+            view_refs_add(g_pt.view_refs[index], (u32)index, first, last, 1);
+            if (out_pt_pinned)
+                *out_pt_pinned = true;
+        }
         fill_address((u32)index, address, out);
         if (out_page_table)
             *out_page_table = true;
@@ -1414,7 +1548,17 @@ static void stale_page(void* context, u32 index, u32 page) {
         directory_mark(page_address(index, page));
         return;
     }
-    if (value != PT_ENTRY_EMPTY) {
+    if (value == PT_ENTRY_EMPTY) {
+        if (!(entry & PT_ENTRY_ROUTE_PIN)) {
+            // Dekker store-load barrier paired with translate()'s lock-free pin_view increment:
+            // clear entry to 0 first, then check view_refs. If a live view pinned it concurrently,
+            // restore PT_ENTRY_STALE and resolve at the next flush.
+            page_entries_set(&g_pt.entries, index, page, 0);
+            MemoryBarrier();
+            if (!view_refs_is_pinned(g_pt.view_refs[index], page))
+                return;
+        }
+    } else {
         u64 key = g_pt.tile_owner[value - 1];
         Unit* u = key ? unit_of(key) : nullptr;
         if (u && u->va >= r->base && u->va < r->base + r->size) {
@@ -1427,7 +1571,8 @@ static void stale_page(void* context, u32 index, u32 page) {
         }
     }
     // The unit keeps its tile until the flush: resolved again then, the page may show it again.
-    page_entries_set(&g_pt.entries, index, page, PT_ENTRY_STALE | (entry & PT_ENTRY_WRITABLE));
+    page_entries_set(&g_pt.entries, index, page,
+                     PT_ENTRY_STALE | (entry & (PT_ENTRY_WRITABLE | PT_ENTRY_ROUTE_PIN)));
     g_pt.stale.push({index, page});
 }
 
@@ -1442,7 +1587,8 @@ static void drop_tile_visit(void* context, u32 index, u32 page) {
     u32 entry = page_entry(&g_pt.entries, index, page);
     if (pt_entry_tile(entry) != tile)
         return;
-    page_entries_set(&g_pt.entries, index, page, PT_ENTRY_STALE | (entry & PT_ENTRY_WRITABLE));
+    page_entries_set(&g_pt.entries, index, page,
+                     PT_ENTRY_STALE | (entry & (PT_ENTRY_WRITABLE | PT_ENTRY_ROUTE_PIN)));
     g_pt.stale.push({index, page});
 }
 
@@ -2396,8 +2542,13 @@ static void flush_locked() {
         const StalePage& p = g_pt.stale.items[i];
         u32 entry = page_entry(&g_pt.entries, p.segment, p.page);
         if ((entry & PT_ENTRY_VALUE) == PT_ENTRY_STALE &&
-            !resolve_page(p.segment, p.page, (entry & PT_ENTRY_WRITABLE) != 0, ROUTE_STALE))
-            set_entry(p.segment, p.page, PT_ENTRY_EMPTY); // no longer graphics memory
+            !resolve_page(p.segment, p.page, (entry & PT_ENTRY_WRITABLE) != 0, ROUTE_STALE)) {
+            // No longer graphics memory: clear back to unrouted unless a live view or route pin holds it.
+            if (!(entry & PT_ENTRY_ROUTE_PIN) && !view_refs_is_pinned(g_pt.view_refs[p.segment], p.page))
+                set_entry(p.segment, p.page, 0);
+            else
+                set_entry(p.segment, p.page, PT_ENTRY_EMPTY | (entry & PT_ENTRY_ROUTE_PIN));
+        }
     }
     g_pt.stale.count = 0;
     // With stale pages resolved again, what nothing maps any more is known: a frame the title moved since
@@ -2738,7 +2889,7 @@ bool gpu_page_tables_route(u64 address) {
     // Programs reach these pages through addresses they build, which may also write them: windowed as for
     // writes. Probe only: the leased private reference (if any) is released unread.
     bool ok = translate(ALIGN_DOWN(address, MEM_PAGE_SIZE), MEM_PAGE_SIZE, GPU_READ, &out, nullptr, true,
-                        false);
+                        false, false, nullptr, true);
     if (ok && !out.permanent && out.buffer)
         out.buffer->Release();
     return ok;
@@ -2995,7 +3146,8 @@ static void protection_stale_page(void*, u32 index, u32 page) {
     u32 value = entry & PT_ENTRY_VALUE;
     if (!(entry & PT_ENTRY_WRITABLE) || value == PT_ENTRY_STALE || value == PT_ENTRY_WINDOW)
         return;
-    page_entries_set(&g_pt.entries, index, page, PT_ENTRY_STALE | PT_ENTRY_WRITABLE);
+    page_entries_set(&g_pt.entries, index, page,
+                     PT_ENTRY_STALE | PT_ENTRY_WRITABLE | (entry & PT_ENTRY_ROUTE_PIN));
     g_pt.stale.push({index, page});
 }
 
