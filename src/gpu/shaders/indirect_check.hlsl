@@ -10,7 +10,7 @@
 //
 // One thread per record.
 
-#define ROOT_SIGNATURE "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+#define ROOT_SIGNATURE "RootConstants(num32BitConstants=8, b0), SRV(t0), SRV(t1), SRV(t2), UAV(u0), UAV(u1)"
 
 // Kinds, as IndirectCheckKind in gpu/indirect_check.h.
 #define KIND_DRAW_INDEXED  0
@@ -30,39 +30,45 @@
 // leftover data like any other record outside the limits.
 #define MAX_WIDE_GROUPS (1u << 20)
 
-struct Params {
+// CheckRow in gpu/indirect_check.cpp; the offsets are bytes from where the views start.
+struct Check {
     uint kind;
-    uint stride;      // bytes from one source record to the next
+    uint stride; // bytes from one source record to the next
     uint max_count;
-    uint has_count;   // t1 holds the record count
     uint index_limit; // indexed draws: indices in the bound index buffer
-    uint count_out;   // where the record count goes in `dst` (bytes)
+    uint records;     // the first record in `src`
+    uint count;       // the record count in `count_src`, NO_COUNT for max_count records
+    uint copies;      // the first copy in `dst`
+    uint first;       // cs_batch: the record the row's group starts at
 };
 
-ConstantBuffer<Params> p : register(b0);
-ByteAddressBuffer src : register(t0);       // the first record
-ByteAddressBuffer count_src : register(t1); // the record count (when has_count)
-RWByteAddressBuffer dst : register(u0);     // records of 20 (indexed draws), 16 (draws) or 12 bytes, then the count
-RWByteAddressBuffer zeroed : register(u1);  // records zeroed, a dword per kind
+#define NO_COUNT 0xffffffff
+
+ConstantBuffer<Check> one : register(b0);      // cs_main: the check
+ByteAddressBuffer src : register(t0);          // the title's records
+ByteAddressBuffer count_src : register(t1);    // the title's record counts
+StructuredBuffer<Check> checks : register(t2); // cs_batch: a row per group
+// Records of 20 (indexed draws), 16 (draws) or 12 bytes, then the count.
+RWByteAddressBuffer dst : register(u0);
+RWByteAddressBuffer zeroed : register(u1); // records zeroed, a dword per kind
 
 // Instances past what keeps the draw at most MAX_DRAWN vertices (of `count` per instance) are left out.
 uint clamp_instances(uint count, uint instances) {
     return count == 0 || instances <= MAX_DRAWN / count ? instances : MAX_DRAWN / count;
 }
 
-[RootSignature(ROOT_SIGNATURE)]
-[numthreads(64, 1, 1)]
-void cs_main(uint3 id : SV_DispatchThreadID) {
-    uint i = id.x;
+void check(Check p, uint i) {
+    uint bytes = p.kind == KIND_DRAW_INDEXED ? 20 : p.kind == KIND_DRAW ? 16 : 12;
     uint count = p.max_count;
-    if (p.has_count) {
-        count = min(count_src.Load(0), count);
+    if (p.count != NO_COUNT) {
+        count = min(count_src.Load(p.count), count);
         if (i == 0)
-            dst.Store(p.count_out, count);
+            dst.Store(p.copies + p.max_count * bytes, count);
     }
     if (i >= count)
         return;
-    uint at = i * p.stride;
+    uint at = p.records + i * p.stride;
+    uint to = p.copies + i * bytes;
     if (p.kind == KIND_DRAW_INDEXED) {
         // Index count, instance count, first index, base vertex; first instance.
         uint4 r = src.Load4(at);
@@ -80,8 +86,8 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
             r.y = clamp_instances(r.x, r.y);
             zeroed.InterlockedAdd(KIND_DRAW_INDEXED * 4, 1);
         }
-        dst.Store4(i * 20, r);
-        dst.Store(i * 20 + 16, first_instance);
+        dst.Store4(to, r);
+        dst.Store(to + 16, first_instance);
         return;
     }
     if (p.kind == KIND_DRAW) {
@@ -97,7 +103,7 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
             r.y = clamp_instances(r.x, r.y);
             zeroed.InterlockedAdd(KIND_DRAW * 4, 1);
         }
-        dst.Store4(i * 16, r);
+        dst.Store4(to, r);
         return;
     }
     uint3 g = src.Load3(at);
@@ -106,7 +112,7 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
     if (p.kind == KIND_DISPATCH_MESH)
         g.yz = uint2(1, 1);
     if (g.x == 0 || g.y == 0 || g.z == 0) {
-        dst.Store3(i * 12, uint3(0, 0, 0));
+        dst.Store3(to, uint3(0, 0, 0));
         return;
     }
     bool outside = max(g.x, max(g.y, g.z)) > MAX_GROUPS_PER_DIMENSION;
@@ -124,5 +130,18 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
         g = uint3(0, 0, 0);
         zeroed.InterlockedAdd(p.kind * 4, 1);
     }
-    dst.Store3(i * 12, g);
+    dst.Store3(to, g);
+}
+
+[RootSignature(ROOT_SIGNATURE)]
+[numthreads(64, 1, 1)]
+void cs_main(uint3 id : SV_DispatchThreadID) {
+    check(one, id.x);
+}
+
+[RootSignature(ROOT_SIGNATURE)]
+[numthreads(64, 1, 1)]
+void cs_batch(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
+    Check c = checks[group.x];
+    check(c, c.first + thread);
 }

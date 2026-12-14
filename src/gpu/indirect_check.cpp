@@ -1,45 +1,40 @@
 #include "gpu/indirect_check.h"
 
-#include <stddef.h>
 #include <string.h>
 
 #include <dxgi1_6.h>
 
 #include "common/log.h"
+#include "shaders/indirect_check_batch_cs.h"
+#include "shaders/indirect_check_batch_wide_cs.h"
 #include "shaders/indirect_check_cs.h"
 #include "shaders/indirect_check_wide_cs.h"
 
-// The shader's parameters (Params in shaders/indirect_check.hlsl), as root constants.
-struct CheckParams {
+// A check as the shader reads it (Check in shaders/indirect_check.hlsl): root constants, or a table's row.
+struct CheckRow {
     u32 kind;
     u32 stride;
     u32 max_count;
-    u32 has_count;
     u32 index_limit;
-    u32 count_out;
+    u32 records; // bytes from where the pass binds each buffer
+    u32 count;   // NO_COUNT: max_count records
+    u32 copies;
+    u32 first;
 };
+static_assert(sizeof(CheckRow) == INDIRECT_CHECK_BATCH_ROW, "batch row layout");
+static_assert(sizeof(D3D12_DISPATCH_ARGUMENTS) <= INDIRECT_CHECK_BATCH_HEADER, "batch table layout");
 
-#define ROOT_PARAMS      0
+#define NO_COUNT 0xFFFFFFFFu
+
+#define ROOT_CHECK       0
 #define ROOT_RECORDS     1
 #define ROOT_COUNT       2
-#define ROOT_DESTINATION 3
-#define ROOT_ZEROED      4
+#define ROOT_TABLE       3
+#define ROOT_DESTINATION 4
+#define ROOT_ZEROED      5
 
-// An entry of a batch table (INDIRECT_CHECK_BATCH_ENTRY bytes): the arguments of the pass's command
-// signature, in its order (root parameters in increasing order, as command signatures require; the
-// root view addresses land 8-byte aligned), then the dispatch.
-struct BatchEntry {
-    CheckParams params; // ROOT_PARAMS
-    u64 records;        // ROOT_RECORDS
-    u64 count;          // ROOT_COUNT
-    u64 destination;    // ROOT_DESTINATION
-    u32 groups[3];
-    u32 unused;
-};
-static_assert(offsetof(BatchEntry, records) == sizeof(CheckParams) && sizeof(CheckParams) % 8 == 0,
-              "batch entry layout");
-static_assert(sizeof(BatchEntry) == INDIRECT_CHECK_BATCH_ENTRY, "batch entry layout");
-static_assert(INDIRECT_CHECK_BATCH_HEADER % 8 == 0, "batch entries keep 8-byte aligned addresses");
+// Bytes of a buffer the rows of a batch reach, from half as much before what its first check reads.
+#define BATCH_WINDOW (1ull << 31)
 
 // How often (at most) the batching line is logged, and only when checks were recorded since.
 #define STATS_INTERVAL_MS 10000
@@ -53,8 +48,8 @@ static_assert(INDIRECT_CHECK_BATCH_HEADER % 8 == 0, "batch entries keep 8-byte a
 static struct {
     ID3D12RootSignature* signature;
     ID3D12PipelineState* pipeline;
+    ID3D12PipelineState* batch_pipeline;
     ID3D12CommandSignature* batch_signature; // null: every check is a pass of its own
-    bool compute_batching;                   // batched checks safe on D3D12_COMMAND_LIST_TYPE_COMPUTE
     bool wide;                               // gpu_indirect_check_wide_dispatch
     ID3D12Resource* counters;                // a dword per kind, written by the shader's atomics
     u64 counters_address;
@@ -153,36 +148,26 @@ bool gpu_indirect_check_init(ID3D12Device* device) {
         gpu_indirect_check_shutdown();
         return false;
     }
-    // The batch pass: an ExecuteIndirect of dispatches, each setting the check's root arguments first.
-    D3D12_INDIRECT_ARGUMENT_DESC arguments[5] = {};
-    arguments[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
-    arguments[0].Constant.RootParameterIndex = ROOT_PARAMS;
-    arguments[0].Constant.DestOffsetIn32BitValues = 0;
-    arguments[0].Constant.Num32BitValuesToSet = sizeof(CheckParams) / 4;
-    arguments[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW;
-    arguments[1].ShaderResourceView.RootParameterIndex = ROOT_RECORDS;
-    arguments[2].Type = D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW;
-    arguments[2].ShaderResourceView.RootParameterIndex = ROOT_COUNT;
-    arguments[3].Type = D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW;
-    arguments[3].UnorderedAccessView.RootParameterIndex = ROOT_DESTINATION;
-    arguments[4].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC bd = {};
+    bd.pRootSignature = g.signature;
+    bd.CS = {k_indirect_check_batch_cs, sizeof(k_indirect_check_batch_cs)};
+    if (wide)
+        bd.CS = {k_indirect_check_batch_wide_cs, sizeof(k_indirect_check_batch_wide_cs)};
+    hr = device->CreateComputePipelineState(&bd, IID_PPV_ARGS(&g.batch_pipeline));
+    D3D12_INDIRECT_ARGUMENT_DESC argument = {};
+    argument.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
     D3D12_COMMAND_SIGNATURE_DESC sd = {};
-    sd.ByteStride = INDIRECT_CHECK_BATCH_ENTRY;
-    sd.NumArgumentDescs = ARRAY_COUNT(arguments);
-    sd.pArgumentDescs = arguments;
-    hr = device->CreateCommandSignature(&sd, g.signature, IID_PPV_ARGS(&g.batch_signature));
+    sd.ByteStride = sizeof(D3D12_DISPATCH_ARGUMENTS);
+    sd.NumArgumentDescs = 1;
+    sd.pArgumentDescs = &argument;
+    if (SUCCEEDED(hr))
+        hr = device->CreateCommandSignature(&sd, nullptr, IID_PPV_ARGS(&g.batch_signature));
     if (FAILED(hr)) {
-        LOG_W("gpu",
-              "cannot make the batched indirect record check signature (0x%08lx); every check is "
-              "a pass of its own",
+        LOG_W("gpu", "cannot make the batched indirect record check (0x%08lx); every check is a pass of its "
+              "own",
               (unsigned long)hr);
         g.batch_signature = nullptr;
     }
-    // On AMD RDNA 4 (captured via RGD on RX 9060 XT, Adrenalin 26.11.2, 0x887a0006 with no page fault),
-    // PAL's multi-argument ExecuteIndirect command generator followed by the batch barrier before
-    // DispatchIndirect hangs async compute queues. Keep compute queues on per-call checks on AMD while
-    // keeping direct queues batched on all vendors and compute queues batched on non-AMD vendors.
-    g.compute_batching = g.batch_signature != nullptr && vendor != VENDOR_AMD;
     g.counters_address = g.counters->GetGPUVirtualAddress();
     g.copies = (const volatile u32*)mapped;
     g.next_report = 0;
@@ -198,6 +183,8 @@ void gpu_indirect_check_shutdown() {
         g.counters->Release();
     if (g.batch_signature)
         g.batch_signature->Release();
+    if (g.batch_pipeline)
+        g.batch_pipeline->Release();
     if (g.pipeline)
         g.pipeline->Release();
     if (g.signature)
@@ -219,31 +206,24 @@ u64 gpu_indirect_check_bytes(IndirectCheckKind kind, u32 max_count) {
     return (u64)max_count * gpu_indirect_check_record_bytes(kind) + 4;
 }
 
-static CheckParams check_params(const IndirectCheck& c) {
-    CheckParams p;
-    p.kind = c.kind;
-    p.stride = c.stride;
-    p.max_count = c.max_count;
-    p.has_count = c.count != 0;
-    p.index_limit = c.index_limit;
-    p.count_out = c.max_count * gpu_indirect_check_record_bytes(c.kind);
-    return p;
+static CheckRow check_row(const IndirectCheck& c) {
+    return {c.kind, c.stride, c.max_count, c.index_limit, 0, c.count ? 0 : NO_COUNT, 0, 0};
 }
 
 bool gpu_indirect_check(ID3D12GraphicsCommandList7* list, const IndirectCheck& c) {
     if (!g.pipeline || !c.max_count || c.max_count > INDIRECT_CHECK_MAX_RECORDS)
         return false;
-    CheckParams p = check_params(c);
+    CheckRow row = check_row(c);
     InterlockedIncrement(&g.per_call);
     list->SetComputeRootSignature(g.signature);
     list->SetPipelineState(g.pipeline);
-    list->SetComputeRoot32BitConstants(ROOT_PARAMS, sizeof(p) / 4, &p, 0);
+    list->SetComputeRoot32BitConstants(ROOT_CHECK, sizeof(row) / 4, &row, 0);
     list->SetComputeRootShaderResourceView(ROOT_RECORDS, c.records);
     list->SetComputeRootShaderResourceView(ROOT_COUNT, c.count ? c.count : c.records); // unread without one
     list->SetComputeRootUnorderedAccessView(ROOT_DESTINATION,
                                             c.destination->GetGPUVirtualAddress() + c.offset);
     list->SetComputeRootUnorderedAccessView(ROOT_ZEROED, g.counters_address);
-    list->Dispatch((c.max_count + 63) / 64, 1, 1);
+    list->Dispatch(gpu_indirect_check_batch_rows(c), 1, 1);
     buffer_barrier(list, c.destination, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
                    D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT);
@@ -254,48 +234,75 @@ bool gpu_indirect_check_batching() {
     return g.batch_signature != nullptr;
 }
 
-bool gpu_indirect_check_compute_batching() {
-    return g.compute_batching;
+u32 gpu_indirect_check_batch_rows(const IndirectCheck& c) {
+    return (c.max_count + 63) / 64;
 }
 
-bool gpu_indirect_check_batch_put(u8* table, u32 index, const IndirectCheck& c) {
-    if (!g.pipeline || !c.max_count || c.max_count > INDIRECT_CHECK_MAX_RECORDS ||
-        index >= INDIRECT_CHECK_BATCH_MAX)
-        return false;
-    BatchEntry e;
-    e.records = c.records;
-    e.count = c.count ? c.count : c.records; // unread without one
-    e.destination = c.destination->GetGPUVirtualAddress() + c.offset;
-    e.params = check_params(c);
-    e.groups[0] = (c.max_count + 63) / 64;
-    e.groups[1] = 1;
-    e.groups[2] = 1;
-    e.unused = 0;
-    // Built whole, then copied: the table is write-combined memory, never read back.
-    memcpy(table + INDIRECT_CHECK_BATCH_HEADER + (u64)index * INDIRECT_CHECK_BATCH_ENTRY, &e, sizeof(e));
-    u32 count = index + 1;
-    memcpy(table, &count, 4);
+// Where a batch binds `buffer`, whose `address` its first check reads.
+static u64 batch_base(ID3D12Resource* buffer, u64 address) {
+    u64 start = buffer->GetGPUVirtualAddress();
+    return address - start > BATCH_WINDOW / 2 ? address - BATCH_WINDOW / 2 : start;
+}
+
+static bool in_window(u64 base, u64 address, u64 bytes) {
+    return address >= base && address - base + bytes <= BATCH_WINDOW;
+}
+
+bool gpu_indirect_check_batch_takes(const IndirectCheckBatch& b, const IndirectCheck& c) {
+    return b.table && c.max_count && gpu_indirect_check_batch_rows(c) <= b.capacity - b.rows &&
+           c.destination == b.destination && c.records_buffer == b.records_buffer &&
+           in_window(b.records_base, c.records, (u64)c.max_count * c.stride) &&
+           in_window(0, c.offset, gpu_indirect_check_bytes(c.kind, c.max_count)) &&
+           (!c.count || (c.count_buffer == b.count_buffer && in_window(b.count_base, c.count, 4)));
+}
+
+void gpu_indirect_check_batch_put(IndirectCheckBatch* b, const IndirectCheck& c) {
+    CheckRow row = check_row(c);
+    row.records = (u32)(c.records - b->records_base);
+    if (c.count)
+        row.count = (u32)(c.count - b->count_base);
+    row.copies = (u32)c.offset;
+    for (u32 n = gpu_indirect_check_batch_rows(c); n; n--) {
+        memcpy(b->table + INDIRECT_CHECK_BATCH_HEADER + (u64)b->rows++ * sizeof(row), &row, sizeof(row));
+        row.first += 64;
+    }
+    D3D12_DISPATCH_ARGUMENTS groups = {b->rows, 1, 1};
+    memcpy(b->table, &groups, sizeof(groups));
     InterlockedIncrement(&g.batched);
-    return true;
 }
 
-bool gpu_indirect_check_batch_begin(ID3D12GraphicsCommandList7* list, ID3D12Resource* table, u64 offset,
-                                    u32 capacity) {
-    if (!g.batch_signature || !capacity || capacity > INDIRECT_CHECK_BATCH_MAX)
+bool gpu_indirect_check_batch_begin(ID3D12GraphicsCommandList7* list, IndirectCheckBatch* b, u8* cpu,
+                                    ID3D12Resource* table, u64 offset, u32 capacity,
+                                    const IndirectCheck& c) {
+    if (!g.batch_signature)
         return false;
+    // Without a count, the batch takes counts in the records' buffer.
+    ID3D12Resource* count_buffer = c.count ? c.count_buffer : c.records_buffer;
+    IndirectCheckBatch opened = {cpu,
+                                 0,
+                                 capacity,
+                                 c.records_buffer,
+                                 count_buffer,
+                                 c.destination,
+                                 batch_base(c.records_buffer, c.records),
+                                 batch_base(count_buffer, c.count ? c.count : c.records)};
+    if (!gpu_indirect_check_batch_takes(opened, c))
+        return false;
+    *b = opened;
+    gpu_indirect_check_batch_put(b, c);
     InterlockedIncrement(&g.batches);
     list->SetComputeRootSignature(g.signature);
-    list->SetPipelineState(g.pipeline);
+    list->SetPipelineState(g.batch_pipeline);
+    list->SetComputeRootShaderResourceView(ROOT_RECORDS, b->records_base);
+    list->SetComputeRootShaderResourceView(ROOT_COUNT, b->count_base);
+    list->SetComputeRootShaderResourceView(ROOT_TABLE, table->GetGPUVirtualAddress() + offset +
+                                                           INDIRECT_CHECK_BATCH_HEADER);
+    list->SetComputeRootUnorderedAccessView(ROOT_DESTINATION, b->destination->GetGPUVirtualAddress());
     list->SetComputeRootUnorderedAccessView(ROOT_ZEROED, g.counters_address);
-    list->ExecuteIndirect(g.batch_signature, capacity, table, offset + INDIRECT_CHECK_BATCH_HEADER, table,
-                          offset);
-    // The batch's copies are spread over the allocator's scratch buffers: one global barrier covers them
-    // all (and only orders our compute writes before indirect argument reads, as the per-call one does).
-    D3D12_GLOBAL_BARRIER b = {D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
-                              D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT};
-    D3D12_BARRIER_GROUP group = {D3D12_BARRIER_TYPE_GLOBAL, 1};
-    group.pGlobalBarriers = &b;
-    list->Barrier(1, &group);
+    list->ExecuteIndirect(g.batch_signature, 1, table, offset, nullptr, 0);
+    buffer_barrier(list, b->destination, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                   D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+                   D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT);
     return true;
 }
 

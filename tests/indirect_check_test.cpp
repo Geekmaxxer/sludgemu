@@ -268,9 +268,11 @@ static u32 run(IndirectTest& t, IndirectCheckKind kind, const u32* records, u32 
 
     IndirectCheck c;
     c.kind = kind;
+    c.records_buffer = t.title;
     c.records = base;
     c.stride = stride;
     c.max_count = max_count;
+    c.count_buffer = t.title;
     c.count = count == ~0u ? 0 : base + count_at;
     c.index_limit = INDEX_COUNT;
     c.destination = t.scratch;
@@ -363,6 +365,8 @@ static void expect_batched(IndirectTest& t) {
     memcpy(t.mapped + 256, b, sizeof(b));
     memcpy(t.mapped + 512, c, sizeof(c));
     memcpy(t.mapped + 768, d, sizeof(d));
+    const u32 last[] = {5, 1, 1}; // the last of 70 records, the others empty: 5 groups
+    memcpy(t.mapped + 1024 + 69 * 12, last, sizeof(last));
     u32 count_at = RECORDS_BYTES - 256;
     u32 one = 1;
     memcpy(t.mapped + count_at, &one, 4);
@@ -384,6 +388,7 @@ static void expect_batched(IndirectTest& t) {
         {INDIRECT_CHECK_DISPATCH, 0, 12, 2, false, 256},
         {INDIRECT_CHECK_DISPATCH, 256, 12, 2, true, 1024},
         {INDIRECT_CHECK_DISPATCH, 512, 12, 1, false, 2048},
+        {INDIRECT_CHECK_DISPATCH, 1024, 12, 70, false, 3200},
         {INDIRECT_CHECK_DRAW, 768, 16, 2, false, 3072},
     };
     IndirectCheckStats stats_before, stats_after;
@@ -422,33 +427,50 @@ static void expect_batched(IndirectTest& t) {
     // The first entry goes in before the pass is recorded, the others after (as later ExecuteIndirects
     // put theirs), all before the list runs.
     IndirectCheck checks[ARRAY_COUNT(cases)];
-    bool put = true;
     for (u32 i = 0; i < ARRAY_COUNT(cases); i++) {
         IndirectCheck& k = checks[i];
         k.kind = cases[i].kind;
+        k.records_buffer = t.title;
         k.records = base + cases[i].at;
         k.stride = cases[i].stride;
         k.max_count = cases[i].max_count;
+        k.count_buffer = t.title;
         k.count = cases[i].counted ? base + count_at : 0;
         k.index_limit = INDEX_COUNT;
         k.destination = t.scratch;
         k.offset = cases[i].offset;
     }
-    put = gpu_indirect_check_batch_put(t.table_mapped, 0, checks[0]);
-    bool begun = put && gpu_indirect_check_batch_begin(t.list, t.table, 0, 16);
+    const u64 table_at = 96; // not at the start, as from an allocator's chunk
+    IndirectCheckBatch batch = {};
+    CHECK(!gpu_indirect_check_batch_takes(batch, checks[0]));
+    bool begun = gpu_indirect_check_batch_begin(t.list, &batch, t.table_mapped + table_at, t.table, table_at,
+                                                16, checks[0]);
     CHECK(begun);
-    for (u32 i = 1; i < ARRAY_COUNT(cases); i++)
-        put = gpu_indirect_check_batch_put(t.table_mapped, i, checks[i]) && put;
-    CHECK(put);
-    u32 entries;
-    memcpy(&entries, t.table_mapped, 4);
-    CHECK(entries == ARRAY_COUNT(cases));
+    for (u32 i = 1; begun && i < ARRAY_COUNT(cases); i++) {
+        bool takes = gpu_indirect_check_batch_takes(batch, checks[i]);
+        CHECK(takes);
+        if (takes)
+            gpu_indirect_check_batch_put(&batch, checks[i]);
+    }
+    // What the pass can't reach goes in a batch of its own.
+    IndirectCheck other = checks[0];
+    other.destination = t.counter;
+    CHECK(!gpu_indirect_check_batch_takes(batch, other));
+    other = checks[0];
+    other.records_buffer = t.records;
+    CHECK(!gpu_indirect_check_batch_takes(batch, other));
+    other = checks[0];
+    other.max_count = 16 * 64;
+    CHECK(!gpu_indirect_check_batch_takes(batch, other));
+    u32 groups_put;
+    memcpy(&groups_put, t.table_mapped + table_at, 4);
+    CHECK(groups_put == 6); // a group per 64 records
 
     if (begun) {
         t.list->SetComputeRootSignature(t.signature);
         t.list->SetPipelineState(t.compute);
         t.list->SetComputeRootUnorderedAccessView(0, t.counter->GetGPUVirtualAddress());
-        for (u32 i = 0; i < 3; i++) {
+        for (u32 i = 0; i < 4; i++) {
             const Case& k = cases[i];
             u64 count_out = k.offset + (u64)k.max_count * gpu_indirect_check_record_bytes(k.kind);
             t.list->ExecuteIndirect(dispatch, k.max_count, t.scratch, k.offset,
@@ -465,7 +487,7 @@ static void expect_batched(IndirectTest& t) {
         D3D12_CPU_DESCRIPTOR_HANDLE dsv = t.dsv_heap->GetCPUDescriptorHandleForHeapStart();
         t.list->OMSetRenderTargets(0, nullptr, FALSE, &dsv);
         t.list->BeginQuery(t.stats, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
-        t.list->ExecuteIndirect(draw, cases[3].max_count, t.scratch, cases[3].offset, nullptr, 0);
+        t.list->ExecuteIndirect(draw, cases[4].max_count, t.scratch, cases[4].offset, nullptr, 0);
         t.list->EndQuery(t.stats, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
     }
     buffer_barrier(t.list, t.counter, D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
@@ -484,11 +506,11 @@ static void expect_batched(IndirectTest& t) {
     D3D12_QUERY_DATA_PIPELINE_STATISTICS q;
     memcpy(&q, (const u8*)t.read + 64, sizeof(q));
     u32 groups = t.read[0];
-    if (groups != 6 + 1 || q.IAVertices != 100 || delta[INDIRECT_CHECK_DISPATCH] != 2 ||
+    if (groups != 6 + 1 + 5 || q.IAVertices != 100 || delta[INDIRECT_CHECK_DISPATCH] != 2 ||
         delta[INDIRECT_CHECK_DRAW] != 1 || delta[INDIRECT_CHECK_DRAW_INDEXED] != 0 ||
         delta[INDIRECT_CHECK_DISPATCH_MESH] != 0) {
         printf(
-            "FAIL indirect check: batch ran %u groups (expected 7) and %llu vertices (expected 100), zeroed "
+            "FAIL indirect check: batch ran %u groups (expected 12) and %llu vertices (expected 100), zeroed "
             "%u dispatches (expected 2) and %u draws (expected 1)\n",
             groups, (unsigned long long)q.IAVertices, delta[INDIRECT_CHECK_DISPATCH],
             delta[INDIRECT_CHECK_DRAW]);
@@ -595,7 +617,7 @@ void test_indirect_check() {
         expect(t, "mesh dispatches", INDIRECT_CHECK_DISPATCH_MESH, meshes, 7, 12, 7, ~0u, 5 + 0x38f4 + 3 + 65535, 1);
     }
 
-    // Batched checks need the batch pass's signature, which every desktop device with ExecuteIndirect makes.
+    // Every desktop device makes the batch pass's pipeline and command signature.
     CHECK(gpu_indirect_check_batching());
     if (gpu_indirect_check_batching())
         expect_batched(t);

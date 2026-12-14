@@ -7,6 +7,7 @@
 #include "gpu/gpu_ring.h"
 #include "gpu/graphics_pipeline.h"
 #include "gpu/gpu_window.h"
+#include "gpu/indirect_check.h"
 #include "gpu/list_pool.h"
 #include "gpu/rt_structures.h"
 #include "gpu/tile_pool.h"
@@ -404,14 +405,10 @@ struct ConsoleCommandList {
         u32 index;
     } open_occlusion[8];
     u32 open_occlusion_count;
-    // The open batch of indirect record checks (list_execute_indirect, gpu/indirect_check.h): its table in
-    // the allocator's upload memory (null: none open), the entries put and what fits. Ended wherever later
-    // work could change what indirect records hold (list_end_indirect_batch).
-    struct IndirectBatch {
-        u8* table;
-        u32 count;
-        u32 capacity;
-    } indirect_batch;
+    // The open batch of indirect record checks (list_execute_indirect, gpu/indirect_check.h): its table is in
+    // the allocator's upload memory. Ended wherever later work could change what indirect records hold
+    // (list_end_indirect_batch).
+    IndirectCheckBatch indirect_batch;
     // With frame dumps enabled (gpu/frame_dump.h): the names of the title's open debug events (of the four
     // outermost levels) and how deep they nest; snapshots are labelled with the innermost name kept.
     char dump_events[4][48];
