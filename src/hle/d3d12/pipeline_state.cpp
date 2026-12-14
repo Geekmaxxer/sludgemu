@@ -1375,14 +1375,16 @@ static u32 compile_priority(void* context, u64* rank) {
     return w->urgent || w->variant->wanted ? COMPILE_WANTED : COMPILE_AHEAD;
 }
 
-static bool is_small_urgent_graphics(const ConsolePipelineState* pso, bool urgent) {
-    if (pso->compute || !urgent)
-        return false;
-    u64 dxil_bytes = 0;
+static u64 programs_dxil_bytes(const ConsolePipelineState* pso) {
+    u64 bytes = 0;
     for (u32 i = 0; i < 2; i++)
         if (pso->programs[i])
-            dxil_bytes += pso->programs[i]->binary.dxil_size;
-    return dxil_bytes <= 64u * 1024u;
+            bytes += pso->programs[i]->binary.dxil_size;
+    return bytes;
+}
+
+static bool is_small_urgent_graphics(const ConsolePipelineState* pso, bool urgent) {
+    return !pso->compute && urgent && programs_dxil_bytes(pso) <= 64u * 1024u;
 }
 
 static volatile long g_store_slow_streak = 0;
@@ -1519,6 +1521,7 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
                                             bool urgent) {
     CompileWant want = {v, urgent};
     u64 key = store_key(pso, v->outputs, serialized);
+    u64 reserve = pipeline_compile_reserve(pso->compute, programs_dxil_bytes(pso));
     for (u32 attempt = 0;; attempt++) {
         // A pipeline the store keeps is made from its blob in milliseconds, without the compiler's memory:
         // it doesn't queue behind compiles for admission. Small actively-drawn graphics pipelines (e.g.
@@ -1533,7 +1536,7 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
         if (admitted) {
             u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
             ProfActivityGuard act("PipelineAdmission", key);
-            pipeline_compile_begin(compile_priority, &want);
+            pipeline_compile_begin(reserve, compile_priority, &want);
             if (t0)
                 prof_record(PROF_PSO_ADMISSION, prof_qpc_to_us(prof_now_qpc() - t0), key, "wait",
                             "PipelineAdmission");
@@ -1571,7 +1574,7 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
                                iso_status == WARM_LOST || iso_status == WARM_FAILED ||
                                iso_status == WARM_BAD_SIGNATURE)) {
                 if (admitted)
-                    pipeline_compile_end();
+                    pipeline_compile_end(reserve);
                 LOG_W("d3d12",
                       "isolated compile of compute pipeline %016llx (program %016llx, %u KiB DXIL) %s after "
                       "%u ms; marking bad for this driver",
@@ -1589,7 +1592,7 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
                 return nullptr;
             } else if (ran && iso_status == WARM_LATER) {
                 if (admitted)
-                    pipeline_compile_end();
+                    pipeline_compile_end(reserve);
                 LOG_W("d3d12",
                       "isolated compile of compute pipeline %016llx (program %016llx, %u KiB DXIL) %s; "
                       "skipping for now",
@@ -1598,7 +1601,7 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
                 return nullptr;
             } else if (pso->programs[0]->binary.dxil_size >= ISOLATED_COMPUTE_HARD_MAX) {
                 if (admitted)
-                    pipeline_compile_end();
+                    pipeline_compile_end(reserve);
                 LOG_W("d3d12",
                       "refusing in-process compile of %u KiB compute pipeline %016llx (program %016llx): "
                       "isolated helper %s",
@@ -1670,7 +1673,7 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
         else if (desktop && serialized)
             note_graphics_pipeline(pso, v->outputs, serialized, driver_ms);
         if (admitted)
-            pipeline_compile_end();
+            pipeline_compile_end(reserve);
         if (desktop || hr != E_OUTOFMEMORY || FAILED(g_device->GetDeviceRemovedReason()))
             return desktop;
         bool final = attempt == PIPELINE_COMPILE_OOM_RETRIES;
