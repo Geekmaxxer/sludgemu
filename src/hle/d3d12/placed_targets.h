@@ -75,3 +75,38 @@ bool placed_copy_compatible(const D3D12_RESOURCE_DESC1& written, u32 written_swi
 // mips from `view_first_mip` on, `view_mips` of them, and `view_slices` slices. ~0u if it doesn't hold it.
 u32 placed_copy_subresource(u32 subresource, u32 mips, u32 slices, u32 view_first_mip, u32 view_mips,
                             u32 view_slices);
+
+// The facts about an existing materialized texture (`existing_first_mip < wanted_first_mip`) that
+// the coarser-mip reuse decision below needs, snapshotted by the caller (see resource.cpp) only
+// after the desktop texture has actually been made and published, never predicted under
+// g_placed.lock.
+struct PlacedCoarserReuse {
+    bool placed_view;
+    bool reserved;
+    bool target;
+    u32 slot_count;
+    u32 depth_or_array;
+    u64 gpu_address;
+    u64 sync_size;
+    u64 tile_size;
+};
+
+// Whether an existing read-only texture may be reused for a coarser-mip placed view.
+//
+// A title-owned texture that materialized as reserved (`!placed_view && reserved`) only maps VRAM
+// tiles for currently resident title pages and unmaps demoted fine mips automatically in
+// texture_sync, so reusing it for a coarser-mip view (via a relative MostDetailedMip) pins no
+// unmapped fine-mip tiles and avoids duplicating multi-MiB reserved textures. Any other texture
+// (including view-owned `placed_view` textures and whole title textures whose reserved creation
+// fell back) is only reused for a coarser mip when it is already materialized as a small
+// (<= 64 KiB tile-pool-slotted), single-slice texture confined to a single 64 KiB physical page,
+// so demoted fine-mip tiles or whole multi-MiB textures aren't pinned.
+inline bool placed_texture_reusable_for_coarser_mip(const PlacedCoarserReuse& c) {
+    if (!c.placed_view && !c.target && c.reserved)
+        return true;
+    if (c.reserved || c.target || !c.slot_count || c.depth_or_array > 1)
+        return false;
+    if (!c.sync_size || c.sync_size > c.tile_size)
+        return false;
+    return ((c.gpu_address ^ (c.gpu_address + c.sync_size - 1)) >> 16) == 0;
+}

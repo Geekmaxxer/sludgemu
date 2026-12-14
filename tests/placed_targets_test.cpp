@@ -383,6 +383,58 @@ static void test_placed_copies() {
     CHECK(placed_copy_subresource(4, 5, 1, 0, 3, 1) == ~0u);         // past the held mips
 }
 
+static void test_placed_coarser_mip_reuse() {
+    const u64 tile = 65536;
+    // A title-owned texture that actually materialized as reserved is reusable for a coarser-mip view
+    // even when multi-MiB, multi-slice, or spanning 64 KiB pages: its tiles follow title residency.
+    // (Snapshots exist only for materialized textures; unmaterialized candidates are gated by the
+    // caller -- see coarser_mip_candidate/verify_coarser_reuse in resource.cpp.)
+    CHECK(placed_texture_reusable_for_coarser_mip({.reserved = true, .depth_or_array = 6,
+                                                   .gpu_address = 0x208200000ull, .sync_size = 11 << 20,
+                                                   .tile_size = tile}));
+    // A whole-texture fallback (reserved creation failed, hence not reserved and unslotted) and
+    // targets are rejected: the predicate decides on actuals, never predictions.
+    CHECK(!placed_texture_reusable_for_coarser_mip(
+        {.gpu_address = 0x208200000ull, .sync_size = 4 << 20, .tile_size = tile}));
+    CHECK(!placed_texture_reusable_for_coarser_mip({.reserved = true, .target = true, .tile_size = tile}));
+    // Small single-page slotted title textures remain reusable via the slotted path.
+    CHECK(placed_texture_reusable_for_coarser_mip({.slot_count = 4, .depth_or_array = 1,
+                                                   .gpu_address = 0x10001000ull, .sync_size = 16384,
+                                                   .tile_size = tile}));
+
+    // View-owned textures (placed_view) must NOT reuse reserved, target, unslotted, multi-slice,
+    // empty, >64 KiB, or cross-page textures.
+    CHECK(!placed_texture_reusable_for_coarser_mip({.placed_view = true, .reserved = true, .depth_or_array = 1,
+                                                    .gpu_address = 0x208200000ull, .sync_size = 11 << 20,
+                                                    .tile_size = tile}));
+    CHECK(!placed_texture_reusable_for_coarser_mip({.placed_view = true, .target = true, .slot_count = 4,
+                                                    .depth_or_array = 1, .gpu_address = 0x10001000ull,
+                                                    .sync_size = 16384, .tile_size = tile}));
+    CHECK(!placed_texture_reusable_for_coarser_mip({.placed_view = true, .depth_or_array = 1,
+                                                    .gpu_address = 0x10001000ull, .sync_size = 16384,
+                                                    .tile_size = tile}));
+    CHECK(!placed_texture_reusable_for_coarser_mip({.placed_view = true, .slot_count = 4, .depth_or_array = 2,
+                                                    .gpu_address = 0x10001000ull, .sync_size = 16384,
+                                                    .tile_size = tile}));
+    CHECK(!placed_texture_reusable_for_coarser_mip({.placed_view = true, .slot_count = 4, .depth_or_array = 1,
+                                                    .gpu_address = 0x10001000ull, .sync_size = 0,
+                                                    .tile_size = tile}));
+    CHECK(!placed_texture_reusable_for_coarser_mip({.placed_view = true, .slot_count = 16, .depth_or_array = 1,
+                                                    .gpu_address = 0x10000000ull, .sync_size = tile + 4096,
+                                                    .tile_size = tile}));
+    CHECK(!placed_texture_reusable_for_coarser_mip({.placed_view = true, .slot_count = 2, .depth_or_array = 1,
+                                                    .gpu_address = 0x1000F000ull, .sync_size = 8192,
+                                                    .tile_size = tile}));
+
+    // View-owned small single-page slotted textures remain reusable.
+    CHECK(placed_texture_reusable_for_coarser_mip({.placed_view = true, .slot_count = 4, .depth_or_array = 1,
+                                                   .gpu_address = 0x10001000ull, .sync_size = 16384,
+                                                   .tile_size = tile}));
+    CHECK(placed_texture_reusable_for_coarser_mip({.placed_view = true, .slot_count = 16, .depth_or_array = 1,
+                                                   .gpu_address = 0x10000000ull, .sync_size = tile,
+                                                   .tile_size = tile}));
+}
+
 void test_placed_targets() {
     test_cast_families();
     test_cast_lists();
@@ -390,4 +442,5 @@ void test_placed_targets() {
     test_depth_targets();
     test_srgb_uav_formats();
     test_placed_copies();
+    test_placed_coarser_mip_reuse();
 }

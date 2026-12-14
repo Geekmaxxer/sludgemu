@@ -147,7 +147,7 @@ static bool reserved_texture_supported(const D3D12_RESOURCE_DESC1& desc) {
 // Textures following the title's mappings get reserved desktop textures (see texture_sync): their
 // tiles get VRAM only where the title mapped memory. nullptr where that can't be.
 static ID3D12Resource* create_reserved_texture(ConsoleResource* r, const D3D12_RESOURCE_DESC1& desc,
-                                               D3D12_BARRIER_LAYOUT layout) {
+                                               D3D12_BARRIER_LAYOUT layout, bool whole_fallback) {
     if (!texture_sync_tiles(r->desc) || !reserved_texture_supported(desc))
         return nullptr;
     D3D12_RESOURCE_DESC reserved = desc0_from_desc1(desc);
@@ -156,12 +156,21 @@ static ID3D12Resource* create_reserved_texture(ConsoleResource* r, const D3D12_R
     HRESULT hr = gpu_device()->CreateReservedResource2(&reserved, layout, nullptr, nullptr, 0, nullptr,
                                                        IID_PPV_ARGS(&texture));
     if (FAILED(hr)) {
-        if (!gpu_device_lost(hr))
+        // gpu_device_lost reports a removal, so it runs on the restricted path too; only the
+        // diagnostic differs (a restricted probe leaves the texture unmade, and may retry).
+        bool lost = gpu_device_lost(hr);
+        if (!lost && whole_fallback)
             LOG_W("d3d12",
                   "cannot create a reserved texture for 0x%llx (dim %d, %llux%ux%u, mips %u, format %d): "
                   "0x%08lx; making a whole one",
                   r->gpu_address, r->desc.Dimension, r->desc.Width, r->desc.Height, r->desc.DepthOrArraySize,
                   r->desc.MipLevels, r->desc.Format, (unsigned long)hr);
+        else if (!lost)
+            LOG_W_ONCE("d3d12",
+                       "cannot create a reserved texture for 0x%llx (dim %d, %llux%ux%u, mips %u, format %d): "
+                       "0x%08lx; leaving it unmade",
+                       r->gpu_address, r->desc.Dimension, r->desc.Width, r->desc.Height,
+                       r->desc.DepthOrArraySize, r->desc.MipLevels, r->desc.Format, (unsigned long)hr);
         return nullptr;
     }
     r->reserved = true;
@@ -531,7 +540,10 @@ static ID3D12Resource* create_target_texture(ConsoleResource* r, const D3D12_RES
     return texture;
 }
 
-static ID3D12Resource* create_texture(ConsoleResource* r) {
+// Creates the desktop texture for `r`. With allow_whole, falls back small -> reserved -> target ->
+// whole; without it, only the small/reserved attempts run and nullptr means no tiled texture could be
+// made (nothing is published and no fallback state is left behind, see materialize_texture).
+static ID3D12Resource* create_texture(ConsoleResource* r, bool allow_whole) {
     D3D12_RESOURCE_DESC1 desc = desktop_texture_desc(r->desc, r->first_mip);
     if (desc.Format == DXGI_FORMAT_UNKNOWN) {
         LOG_E("d3d12", "texture at 0x%llx has format %d, which desktop D3D12 has no equivalent for",
@@ -555,7 +567,9 @@ static ID3D12Resource* create_texture(ConsoleResource* r) {
                                                                : r->initial_layout);
     texture = create_small_texture(r, desc, layout);
     if (!texture)
-        texture = create_reserved_texture(r, desc, layout);
+        texture = create_reserved_texture(r, desc, layout, allow_whole);
+    if (!texture && !allow_whole)
+        return nullptr;
     if (!texture)
         texture = create_target_texture(r, desc, layout, clear);
     if (texture) {
@@ -602,6 +616,28 @@ static ID3D12Resource* create_texture(ConsoleResource* r) {
     gpu_set_name(texture, "%s at 0x%llx (dim %d, %llux%ux%u, format %d)",
                  r->placed_view ? "texture of placed memory" : "texture", r->gpu_address, r->desc.Dimension,
                  r->desc.Width, r->desc.Height, r->desc.DepthOrArraySize, r->desc.Format);
+    return texture;
+}
+
+// The desktop texture of `r`, made under r->lock on first use: the one publication point for
+// ConsoleResource::texture. The fast path's volatile read plus _ReadBarrier pairs with the
+// InterlockedExchangePointer publish (a full barrier) so facts set before publication (reserved,
+// target, slots) are visible to whoever sees the texture. With allow_whole=false only the
+// small/reserved attempts run and failure publishes nothing (reserved/slots are set only on
+// success), so a restricted probe leaves `r` clean for its ordinary materialization.
+static ID3D12Resource* materialize_texture(ConsoleResource* r, bool allow_whole) {
+    ID3D12Resource* texture = *(ID3D12Resource* volatile*)&r->texture;
+    _ReadBarrier();
+    if (texture)
+        return texture;
+    AcquireSRWLockExclusive(&r->lock);
+    texture = r->texture;
+    if (!texture) {
+        texture = create_texture(r, allow_whole);
+        if (texture)
+            InterlockedExchangePointer((PVOID volatile*)&r->texture, texture);
+    }
+    ReleaseSRWLockExclusive(&r->lock);
     return texture;
 }
 
@@ -834,17 +870,7 @@ ID3D12Resource* console_resource_desktop(ConsoleResource* r, u64* offset, GpuAcc
         return a.buffer;
     }
     *offset = 0;
-    ID3D12Resource* texture = *(ID3D12Resource* volatile*)&r->texture;
-    if (texture)
-        return texture;
-    AcquireSRWLockExclusive(&r->lock);
-    texture = r->texture;
-    if (!texture) {
-        texture = create_texture(r);
-        InterlockedExchangePointer((PVOID volatile*)&r->texture, texture);
-    }
-    ReleaseSRWLockExclusive(&r->lock);
-    return texture;
+    return materialize_texture(r, true);
 }
 
 static void resource_destroy(void* object) {
@@ -1530,23 +1556,54 @@ static u32 placed_first_mip(const D3D12_RESOURCE_DESC1& desc, u32 wanted) {
     return k;
 }
 
-// Only reuse a finer-mip placed texture for a coarser view when it is already materialized as a
-// small (<= 64 KiB tile-pool-slotted), single-slice texture confined to a single 64 KiB physical page.
-// Reusing a reserved texture for a coarser mip pins its multi-MiB fine-mip VRAM tiles and write
-// watches after the title demotes and recycles those fine-mip pages.
-static bool small_reusable_for_coarser_mip(const ConsoleResource* r) {
-    if (!*(ID3D12Resource* const volatile*)&r->texture)
+// Snapshots the reuse facts of a materialized `r` (callers read the published texture first):
+// reserved, target and slots are set once before publication and never change afterwards, and
+// sync_size is texture_sync's lock-free mirror, set at registration.
+static PlacedCoarserReuse coarser_reuse_snapshot(const ConsoleResource* r) {
+    PlacedCoarserReuse c = {};
+    c.placed_view = r->placed_view;
+    c.reserved = r->reserved;
+    c.target = r->target != nullptr;
+    c.slot_count = r->slots.count;
+    c.depth_or_array = r->desc.DepthOrArraySize;
+    c.gpu_address = r->gpu_address;
+    c.sync_size = r->sync_size;
+    c.tile_size = GPU_TILE_SIZE;
+    return c;
+}
+
+// Whether a finer-mip texture may be reused for a coarser-mip view, as far as g_placed.lock allows
+// deciding it. Called under the lock, so it reads only construction-published facts (desc, first_mip,
+// placed_view, gpu_address) plus the published texture pointer: no driver query
+// (reserved_texture_supported) and no unpublished desktop facts. An already-materialized texture
+// (view-owned or title-owned alike) is decided by its actual backing here. An unmaterialized one is
+// only a candidate on the initial shared search (allow_unmaterialized), when it is a title texture
+// that could take reserved sync tiles -- texture_sync_tiles is a pure function of the description
+// (and the tile queue's existence) -- and verify_coarser_reuse then decides it on the actuals.
+static bool coarser_mip_candidate(const ConsoleResource* r, bool allow_unmaterialized) {
+    bool has_tex = *(ID3D12Resource* const volatile*)&r->texture != nullptr;
+    _ReadBarrier();
+    if (has_tex)
+        return placed_texture_reusable_for_coarser_mip(coarser_reuse_snapshot(r));
+    return allow_unmaterialized && !r->placed_view && texture_sync_tiles(r->desc);
+}
+
+// Decides coarser-mip reuse of an unmaterialized candidate `r` (reference held) after materializing
+// it outside g_placed.lock with only the small/reserved attempts (materialize_texture). Had
+// reserved creation failed, nothing is published and this rejects without ever making the whole
+// texture the prediction-only check would have pinned; the caller then takes the ordinary fresh
+// miss path. The candidate's first_mip stays strictly below the wanted one, so texture_srv's
+// relative MostDetailedMip adjustment (wanted - r->first_mip) cannot underflow.
+static bool verify_coarser_reuse(ConsoleResource* r, u32 wanted_first_mip) {
+    if (r->first_mip >= wanted_first_mip)
         return false;
-    if (r->reserved || r->target || !r->slots.count || r->desc.DepthOrArraySize > 1)
+    if (!materialize_texture(r, false))
         return false;
-    u64 sz = r->sync_size;
-    if (!sz || sz > GPU_TILE_SIZE)
-        return false;
-    return ((r->gpu_address ^ (r->gpu_address + sz - 1)) >> 16) == 0;
+    return placed_texture_reusable_for_coarser_mip(coarser_reuse_snapshot(r));
 }
 
 static ConsoleResource* find_placed_locked(u64 gpu_address, const D3D12_RESOURCE_DESC1& desc, u32 first_mip,
-                                           u32* desc_swizzle, bool* have_swizzle,
+                                           u32* desc_swizzle, bool* have_swizzle, bool allow_unmaterialized,
                                            ConsoleResource** to_release, u32 release_cap, u32* rel_n) {
     *rel_n = 0;
     if (!g_placed.buckets)
@@ -1569,7 +1626,7 @@ static ConsoleResource* find_placed_locked(u64 gpu_address, const D3D12_RESOURCE
                     to_release[(*rel_n)++] = best;
                 return r;
             }
-        } else if (r->first_mip < first_mip && small_reusable_for_coarser_mip(r)) {
+        } else if (r->first_mip < first_mip && coarser_mip_candidate(r, allow_unmaterialized)) {
             if ((!best || r->first_mip > best->first_mip) && (!best || *rel_n < release_cap) &&
                 console_try_add_ref(r)) {
                 if (best)
@@ -1599,11 +1656,18 @@ ConsoleResource* console_placed_texture(u64 gpu_address, const D3D12_RESOURCE_DE
     ConsoleResource* to_release[8];
     u32 rel_n = 0;
     AcquireSRWLockShared(&g_placed.lock);
-    ConsoleResource* best = find_placed_locked(gpu_address, desc, first_mip, &desc_swizzle, &have_swizzle,
+    ConsoleResource* best = find_placed_locked(gpu_address, desc, first_mip, &desc_swizzle, &have_swizzle, true,
                                                to_release, ARRAY_COUNT(to_release), &rel_n);
     ReleaseSRWLockShared(&g_placed.lock);
     for (u32 i = 0; i < rel_n; i++)
         console_release(to_release[i]);
+    if (best && best->first_mip != first_mip && !verify_coarser_reuse(best, first_mip)) {
+        // The unmaterialized candidate did not materialize as a reusable tiled texture (its
+        // reserved creation failed or made a backing the predicate rejects): release it and take
+        // the ordinary fresh miss path below.
+        console_release(best);
+        best = nullptr;
+    }
     if (best) {
         // A new view may follow new contents in the memory, unless GPU copies wrote the texture: its
         // memory holds what was there before them (texture_sync_host_written).
@@ -1628,8 +1692,11 @@ ConsoleResource* console_placed_texture(u64 gpu_address, const D3D12_RESOURCE_DE
         new_resource(gpu_address, &desc, heap, D3D12_HEAP_FLAG_NONE, D3D12_BARRIER_LAYOUT_COMMON, nullptr,
                      first_mip, true, info.SizeInBytes, desc_swizzle);
 
+    // Double-check under the exclusive lock, atomically with listing `fresh` (so two misses cannot
+    // both list): only exact matches and already-published safe backing count here
+    // (allow_unmaterialized=false) -- nothing is materialized under this lock.
     AcquireSRWLockExclusive(&g_placed.lock);
-    best = find_placed_locked(gpu_address, desc, first_mip, &desc_swizzle, &have_swizzle, to_release,
+    best = find_placed_locked(gpu_address, desc, first_mip, &desc_swizzle, &have_swizzle, false, to_release,
                               ARRAY_COUNT(to_release), &rel_n);
     if (best) {
         ReleaseSRWLockExclusive(&g_placed.lock);
