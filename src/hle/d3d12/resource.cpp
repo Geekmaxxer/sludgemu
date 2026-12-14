@@ -1530,19 +1530,14 @@ static u32 placed_first_mip(const D3D12_RESOURCE_DESC1& desc, u32 wanted) {
     return k;
 }
 
-// Only reuse a finer-mip placed texture for a coarser view when it is already materialized as a
-// small (<= 64 KiB tile-pool-slotted), single-slice texture confined to a single 64 KiB physical page.
-// Reusing a reserved texture for a coarser mip pins its multi-MiB fine-mip VRAM tiles and write
-// watches after the title demotes and recycles those fine-mip pages.
-static bool small_reusable_for_coarser_mip(const ConsoleResource* r) {
-    if (!*(ID3D12Resource* const volatile*)&r->texture)
-        return false;
-    if (r->reserved || r->target || !r->slots.count || r->desc.DepthOrArraySize > 1)
-        return false;
-    u64 sz = r->sync_size;
-    if (!sz || sz > GPU_TILE_SIZE)
-        return false;
-    return ((r->gpu_address ^ (r->gpu_address + sz - 1)) >> 16) == 0;
+static bool reusable_for_coarser_mip(const ConsoleResource* r) {
+    bool has_tex = *(ID3D12Resource* const volatile*)&r->texture != nullptr;
+    _ReadBarrier();
+    bool tileable = !r->placed_view && !has_tex && texture_sync_tiles(r->desc) &&
+                    reserved_texture_supported(desktop_texture_desc(r->desc, r->first_mip));
+    return placed_texture_reusable_for_coarser_mip(r->placed_view, has_tex, r->reserved, tileable, r->target,
+                                                   r->slots.count, r->desc.DepthOrArraySize, r->gpu_address,
+                                                   r->sync_size, GPU_TILE_SIZE);
 }
 
 static ConsoleResource* find_placed_locked(u64 gpu_address, const D3D12_RESOURCE_DESC1& desc, u32 first_mip,
@@ -1569,7 +1564,7 @@ static ConsoleResource* find_placed_locked(u64 gpu_address, const D3D12_RESOURCE
                     to_release[(*rel_n)++] = best;
                 return r;
             }
-        } else if (r->first_mip < first_mip && small_reusable_for_coarser_mip(r)) {
+        } else if (r->first_mip < first_mip && reusable_for_coarser_mip(r)) {
             if ((!best || r->first_mip > best->first_mip) && (!best || *rel_n < release_cap) &&
                 console_try_add_ref(r)) {
                 if (best)

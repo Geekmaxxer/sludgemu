@@ -383,6 +383,51 @@ static void test_placed_copies() {
     CHECK(placed_copy_subresource(4, 5, 1, 0, 3, 1) == ~0u);         // past the held mips
 }
 
+static void test_placed_coarser_mip_reuse() {
+    const u64 tile = 65536;
+    // Title-owned tiled read-only textures (!placed_view, reserved or unmaterialized tileable) are
+    // reusable for coarser-mip views even when multi-MiB, multi-slice, or spanning 64 KiB pages.
+    CHECK(placed_texture_reusable_for_coarser_mip(false, true, true, false, false, 0, 1, 0x208200000ull,
+                                                  11 << 20, tile));
+    CHECK(placed_texture_reusable_for_coarser_mip(false, false, false, true, false, 0, 6, 0x20820F000ull,
+                                                  4 << 20, tile));
+    // Non-tiled whole title textures, unmaterialized non-tileable textures, and targets are rejected.
+    CHECK(!placed_texture_reusable_for_coarser_mip(false, true, false, false, false, 0, 1, 0x208200000ull,
+                                                   4 << 20, tile));
+    CHECK(!placed_texture_reusable_for_coarser_mip(false, false, false, false, false, 0, 1, 0x208200000ull,
+                                                   4 << 20, tile));
+    CHECK(!placed_texture_reusable_for_coarser_mip(false, true, true, false, true, 0, 1, 0x208200000ull,
+                                                   4 << 20, tile));
+    // Small single-page slotted title textures remain reusable via the slotted fast path.
+    CHECK(placed_texture_reusable_for_coarser_mip(false, true, false, false, false, 4, 1, 0x10001000ull,
+                                                  16384, tile));
+
+    // View-owned textures (placed_view) must NOT reuse reserved, target, unmaterialized, unslotted,
+    // multi-slice, empty, >64 KiB, or cross-page textures.
+    CHECK(!placed_texture_reusable_for_coarser_mip(true, true, true, true, false, 0, 1, 0x208200000ull,
+                                                   11 << 20, tile));
+    CHECK(!placed_texture_reusable_for_coarser_mip(true, true, false, false, true, 4, 1, 0x10001000ull, 16384,
+                                                   tile));
+    CHECK(!placed_texture_reusable_for_coarser_mip(true, false, false, true, false, 4, 1, 0x10001000ull,
+                                                   16384, tile));
+    CHECK(!placed_texture_reusable_for_coarser_mip(true, true, false, false, false, 0, 1, 0x10001000ull,
+                                                   16384, tile));
+    CHECK(!placed_texture_reusable_for_coarser_mip(true, true, false, false, false, 4, 2, 0x10001000ull,
+                                                   16384, tile));
+    CHECK(!placed_texture_reusable_for_coarser_mip(true, true, false, false, false, 4, 1, 0x10001000ull, 0,
+                                                   tile));
+    CHECK(!placed_texture_reusable_for_coarser_mip(true, true, false, false, false, 16, 1, 0x10000000ull,
+                                                   tile + 4096, tile));
+    CHECK(!placed_texture_reusable_for_coarser_mip(true, true, false, false, false, 2, 1, 0x1000F000ull, 8192,
+                                                   tile));
+
+    // View-owned small single-page slotted textures remain reusable.
+    CHECK(placed_texture_reusable_for_coarser_mip(true, true, false, false, false, 4, 1, 0x10001000ull, 16384,
+                                                  tile));
+    CHECK(placed_texture_reusable_for_coarser_mip(true, true, false, false, false, 16, 1, 0x10000000ull, tile,
+                                                  tile));
+}
+
 void test_placed_targets() {
     test_cast_families();
     test_cast_lists();
@@ -390,4 +435,5 @@ void test_placed_targets() {
     test_depth_targets();
     test_srgb_uav_formats();
     test_placed_copies();
+    test_placed_coarser_mip_reuse();
 }

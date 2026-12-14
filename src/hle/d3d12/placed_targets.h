@@ -75,3 +75,26 @@ bool placed_copy_compatible(const D3D12_RESOURCE_DESC1& written, u32 written_swi
 // mips from `view_first_mip` on, `view_mips` of them, and `view_slices` slices. ~0u if it doesn't hold it.
 u32 placed_copy_subresource(u32 subresource, u32 mips, u32 slices, u32 view_first_mip, u32 view_mips,
                             u32 view_slices);
+
+// Whether an existing read-only texture (`existing_first_mip < wanted_first_mip`) in `g_placed` may be
+// reused for a coarser-mip placed view.
+//
+// A title-owned tiled texture (`!placed_view`, reserved once materialized or tileable before first use)
+// only maps VRAM tiles for currently resident title pages and unmaps demoted fine mips automatically in
+// texture_sync, so reusing it for a coarser-mip view (via MostDetailedMip) pins no unmapped fine-mip
+// tiles and avoids duplicating multi-MiB reserved textures. Any other texture (including view-owned
+// `placed_view` textures and non-tiled title textures) is only reused for a coarser mip when it is
+// already materialized as a small (<= 64 KiB tile-pool-slotted), single-slice texture confined to a
+// single 64 KiB physical page, so demoted fine-mip tiles or whole multi-MiB textures aren't pinned.
+inline bool placed_texture_reusable_for_coarser_mip(bool placed_view, bool has_desktop_texture, bool reserved,
+                                                    bool tileable, bool target, u32 slot_count,
+                                                    u16 depth_or_array, u64 gpu_address, u64 sync_size,
+                                                    u64 tile_size) {
+    if (!placed_view && !target && (reserved || (!has_desktop_texture && tileable)))
+        return true;
+    if (!has_desktop_texture || reserved || target || !slot_count || depth_or_array > 1)
+        return false;
+    if (!sync_size || sync_size > tile_size)
+        return false;
+    return ((gpu_address ^ (gpu_address + sync_size - 1)) >> 16) == 0;
+}
