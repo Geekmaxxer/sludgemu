@@ -278,7 +278,8 @@ static void host_written_supersede_locked(u64 start, u64 end) {
 // Lossless live tile compaction (see compact_draining_tiles_locked): a batch selected on one
 // texture_sync_submit runs its copy later, once the handed point taken at selection is reached.
 #define COMPACT_MAX_TEXTURES 16u
-#define COMPACT_MAX_TILES    256u // TILE_BATCH: one full batch of tiles (a single group fills it alone)
+#define COMPACT_MAX_TILES    128u // pacing budget per batch on the 32 ms cadence
+#define COMPACT_BUF_TILES    256u // storage: a single group may exceed the pacing budget alone (== TILE_BATCH)
 #define COMPACT_CHECK_MS     250ull
 #define COMPACT_PACE_MS      32ull
 
@@ -366,13 +367,13 @@ static struct {
     volatile LONG64 compact_last_ms;
     volatile LONG64 compact_check_ms;
     volatile LONG compact_pending_active; // 1 while a selected batch awaits its point (under lock)
+    volatile LONG compact_pending_invalid; // a batch entry was removed since selection (see below)
     GpuRetirePoint compact_point;         // handed point at selection; immutable while active
     CompactedTex compact_batch[COMPACT_MAX_TEXTURES];
-    CompactMovedGroup compact_groups[COMPACT_MAX_TILES];
-    u32 compact_new_tiles[COMPACT_MAX_TILES];
-    u32 compact_old_tiles[COMPACT_MAX_TILES]; // snapshot at selection (validate + free after the remap)
+    CompactMovedGroup compact_groups[COMPACT_BUF_TILES];
+    u32 compact_new_tiles[COMPACT_BUF_TILES];
+    u32 compact_old_tiles[COMPACT_BUF_TILES]; // snapshot at selection (validate + free after the remap)
     u32 compact_batch_n;
-    u32 compact_moved_n;
     u32 compact_new_tiles_n;
     ID3D12GraphicsCommandList8* compact_pending_list; // recorded and closed, submitted at execution
     u32 compact_pending_entry;
@@ -1204,6 +1205,13 @@ void texture_sync_remove(ConsoleResource* r) {
             free(e->extents);
         }
         had_tiles = e->tiles != nullptr;
+        // A pending compaction batch naming this entry must never dereference its pooled storage
+        // afterwards (by execution time it may serve another texture): invalidate the batch here,
+        // while the entry is still live. Validation checks this before touching any entry, and the
+        // abort path needs only the stored groups/clones, never the entry.
+        for (u32 i = 0; i != g_sync.compact_batch_n; i++)
+            if (g_sync.compact_batch[i].entry == e)
+                InterlockedExchange(&g_sync.compact_pending_invalid, 1);
         tiled_entries_remove_locked(e);
         retire_tiles(r->texture, e->tiles);
         start = e->start;
@@ -2448,6 +2456,7 @@ static TextureTiles* make_tiles(const SyncEntry& e, ID3D12Resource* texture) {
 
 // Tile mapping changes of one texture, gathered into few UpdateTileMappings calls.
 #define TILE_BATCH 256
+static_assert(COMPACT_BUF_TILES == TILE_BATCH, "compaction buffers must hold one full tile batch");
 
 struct TileBatch {
     ID3D12Heap* heap; // the heap of every range; nullptr: unmapping
@@ -2942,11 +2951,21 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
 //   and either aborts the batch before its copy is submitted. Shader writes cannot reach these
 //   textures at all: texture_sync_tracks excludes ALLOW_RENDER_TARGET / ALLOW_DEPTH_STENCIL /
 //   ALLOW_UNORDERED_ACCESS textures, so they are sampled-only - the uploads (tile queue, ordered
-//   with the copy) and GPU copies (host_written) are the only writers there are.
+//   with the copy) and GPU copies (host_written) are the only writers there are. The copy flag is
+//   set at record time, synchronously in the copy intercept (all copy/resolve entry points, never
+//   reset), strictly before that copy's submission is counted: one counted before selection was
+//   flagged before it (excluded above), one recorded since is flagged by execution (aborts), and
+//   one recorded during execution blocks on g_sync.lock until the remap is counted, then waits for
+//   it like any future submission. No title graphics/copy write bypasses that flag (CopyTiles from
+//   the title is skipped outright; internal copies write targets, uploads or the swapchain only).
 // - Future work: submissions counted after the remap wait for the tile queue
 //   (gpu_queue_follow_tiles) and see the new tiles; work counted before it reads the old tiles, or
 //   the new ones once the copy (same queue, ordered before the remap) has landed: identical bytes
 //   either way, and never a torn tile, because the copy completes before the remap behind it.
+//   Readers handed after selection are covered the same way: every title queue follows the tile
+//   queue (registered so in command_queue), so their work passes a tile fence value either before
+//   the copy (old tiles, identical bytes) or after the remap (new tiles); the only queues that
+//   never follow it (tile, page-table, presenter) never sample these textures.
 // Cleanup: a batch that cannot run (a failed Close, a validation failure) unmaps its clones and
 // counts that unmapping before freeing a single new tile, never freeing tiles a clone still maps.
 
@@ -2981,10 +3000,10 @@ static void compact_group_copy_record(ID3D12GraphicsCommandList8* list, ID3D12Re
 
 static void compact_clear_pending() {
     g_sync.compact_batch_n = 0;
-    g_sync.compact_moved_n = 0;
     g_sync.compact_new_tiles_n = 0;
     g_sync.compact_pending_list = nullptr;
     g_sync.compact_pending_entry = 0;
+    InterlockedExchange(&g_sync.compact_pending_invalid, 0);
     InterlockedExchange(&g_sync.compact_pending_active, 0);
 }
 
@@ -3021,6 +3040,8 @@ static void compact_abort_pending() {
 // still listed in tiled_entries: a removed entry's pooled storage may already serve another texture.
 // Lock held.
 static bool compact_validate_pending() {
+    if (InterlockedCompareExchange(&g_sync.compact_pending_invalid, 0, 0))
+        return false; // a batch entry was removed since selection: don't touch its pooled storage
     for (u32 i = 0; i != g_sync.compact_batch_n; i++) {
         const CompactedTex& c = g_sync.compact_batch[i];
         SyncEntry* e = c.entry;
@@ -3123,7 +3144,7 @@ static u64 compact_draining_tiles_locked() {
         g_sync.compact_cursor = 0;
     bool stop_alloc = false;
     for (u32 scanned = 0;
-         scanned != count && batch_n != COMPACT_MAX_TEXTURES && new_tiles_n != COMPACT_MAX_TILES && !stop_alloc;
+         scanned != count && batch_n != COMPACT_MAX_TEXTURES && !(new_tiles_n >= COMPACT_MAX_TILES) && !stop_alloc;
          scanned++) {
         u32 idx = g_sync.compact_cursor;
         g_sync.compact_cursor = (idx + 1 != count) ? (idx + 1) : 0;
@@ -3146,7 +3167,7 @@ static u64 compact_draining_tiles_locked() {
             continue;
         u32 first_group = moved_n;
         u32 first_tile = new_tiles_n;
-        for (u32 g = 0; g != t->group_count && moved_n != COMPACT_MAX_TILES; g++) {
+        for (u32 g = 0; g != t->group_count && moved_n != COMPACT_BUF_TILES; g++) {
             const TileGroup& tg = t->groups[g];
             if (!tg.mapped || tg.unmap_pending || !gpu_tile_is_draining(t->tiles[tg.first]))
                 continue;
@@ -3158,8 +3179,11 @@ static u64 compact_draining_tiles_locked() {
                 LOG_W_ONCE("d3d12", "a packed tile group of %u tiles won't compact", tg.count);
                 continue;
             }
-            if (new_tiles_n + tg.count > COMPACT_MAX_TILES)
-                break; // deferred: a group this size still fills an empty batch on its own
+            // Pacing budget, except a group that starts an empty batch may fill the buffers alone:
+            // without that, a group larger than the budget could never move at all.
+            u32 limit = (new_tiles_n == 0) ? COMPACT_BUF_TILES : COMPACT_MAX_TILES;
+            if (new_tiles_n + tg.count > limit)
+                break; // deferred to a later batch (the cursor rounds back to this texture)
             if (!gpu_tiles_alloc_compact(tg.count, &g_sync.compact_new_tiles[new_tiles_n])) {
                 stop_alloc = true;
                 break;
@@ -3236,7 +3260,6 @@ static u64 compact_draining_tiles_locked() {
                                            moved_n - first_group};
     }
     g_sync.compact_batch_n = batch_n;
-    g_sync.compact_moved_n = moved_n;
     g_sync.compact_new_tiles_n = new_tiles_n;
     if (!batch_n) {
         // No list was begun (it begins only once a texture is ready to record), so nothing to close,
@@ -3254,6 +3277,7 @@ static u64 compact_draining_tiles_locked() {
     }
     g_sync.compact_pending_list = compact_list;
     g_sync.compact_pending_entry = compact_entry;
+    InterlockedExchange(&g_sync.compact_pending_invalid, 0);
     InterlockedExchange(&g_sync.compact_pending_active, 1);
     return 0;
 }
