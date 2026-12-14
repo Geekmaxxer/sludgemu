@@ -177,10 +177,11 @@ IrVal ti_read_lane(IrTranslator& x, IrVal value, IrVal lane) {
 }
 
 // Uniform-lane read (v_readfirstlane, v_readlane, ds_append/ds_consume): constant lanes stay WaveReadLaneAt,
-// while dynamic lanes under exact lanes use WaveActiveBitOr(lane_idx == lane ? value : 0) to avoid an AMD
-// RDNA 4 (amdxc64) compiler bug that hangs the GPU on dynamic-lane WaveReadLaneAt in multi-wave shaders with
-// groupshared atomics. Under mesh_subwave, both constant and dynamic lanes isolate each 32-lane subwave
-// via two WaveActiveBitOr reductions.
+// while dynamic lanes, which must be active, use WaveActiveBitOr(lane_idx == lane ? value : 0) to avoid two
+// bugs of AMD's RDNA 4 compiler (amdxc64) with dynamic-lane WaveReadLaneAt: it hangs the GPU in multi-wave
+// shaders with groupshared atomics, and the compiler itself crashes where the lane comes from a quad
+// operation (s_wqm), after which the process's next compiles may never return. Under mesh_subwave, both
+// constant and dynamic lanes isolate each 32-lane subwave via two WaveActiveBitOr reductions.
 IrVal ti_read_uniform_lane(IrTranslator& x, IrVal value, IrVal lane) {
     u64 c;
     if (ir_const_value(x.m, value, &c))
@@ -200,17 +201,14 @@ IrVal ti_read_uniform_lane(IrTranslator& x, IrVal value, IrVal lane) {
     }
     if (ir_const_value(x.m, lane, &c))
         return ti_read_lane(x, value, lane);
-    if (x.t.exact) {
-        if (value == x.lane)
-            return lane;
-        IrVal cached = wave_cached(x, TI_WAVE_LANE, value, lane);
-        if (cached)
-            return cached;
-        IrVal read = x.dx(DXOP_WaveActiveBit, IR_I32, x.sel(x.eq(x.lane, lane), value, x.k(0)), x.k(1));
-        wave_remember(x, TI_WAVE_LANE, value, read, lane);
-        return read;
-    }
-    return ti_read_lane(x, value, lane);
+    if (value == x.lane)
+        return lane;
+    IrVal cached = wave_cached(x, TI_WAVE_LANE, value, lane);
+    if (cached)
+        return cached;
+    IrVal read = x.dx(DXOP_WaveActiveBit, IR_I32, x.sel(x.eq(x.lane, lane), value, x.k(0)), x.k(1));
+    wave_remember(x, TI_WAVE_LANE, value, read, lane);
+    return read;
 }
 
 IrVal ti_lane_half(IrTranslator& x, IrVal lo, IrVal hi) {

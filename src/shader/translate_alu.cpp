@@ -1152,8 +1152,10 @@ static bool emit_readlane_wave64(Translator& t, const RdnaInst& in) {
     if (!constant_lane(t, in.src[1], &lane)) {
         // A lane found in a mask is one of the desktop wave (see the IR emitter's).
         if (in.src[1].kind == OPND_SGPR && sgpr_lane_index(t.tags, in.src[1].reg)) {
-            write_sgpr(t, in.dst[0], 0,
-                       fmt(t, "WaveReadLaneAt(%s, %s & (WaveGetLaneCount() - 1u))", u(t, in, 0), u(t, in, 1)));
+            write_sgpr(
+                t, in.dst[0], 0,
+                fmt(t, "WaveActiveBitOr(WaveGetLaneIndex() == (%s & (WaveGetLaneCount() - 1u)) ? %s : 0u)",
+                    u(t, in, 1), u(t, in, 0)));
             return true;
         }
         translator_fail(t, "%s of a lane chosen at run time in a wave64 program at 0x%x", rdna_op_name(in.op),
@@ -1331,6 +1333,10 @@ static bool emit_vector(Translator& t, const RdnaInst& in) {
         } else if (t.exact && (mesh_subwave(t) || !constant_lane(t, in.src[1], &lane))) {
             write_sgpr(t, in.dst[0], 0,
                        fmt(t, "read_uniform_lane(%s, %s & %uu)", u(t, in, 0), u(t, in, 1), t.wave_lanes - 1u));
+        } else if (!t.exact && in.src[1].kind == OPND_SGPR && sgpr_lane_index(t.tags, in.src[1].reg)) {
+            write_sgpr(t, in.dst[0], 0,
+                       fmt(t, "WaveActiveBitOr(WaveGetLaneIndex() == (%s & 31u) ? %s : 0u)", u(t, in, 1),
+                           u(t, in, 0)));
         } else {
             write_sgpr(t, in.dst[0], 0,
                        fmt(t, "WaveReadLaneAt(%s, %s & %uu)", u(t, in, 0), u(t, in, 1),
