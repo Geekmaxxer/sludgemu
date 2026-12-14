@@ -81,8 +81,13 @@ static struct {
     u64 bytes;
 } g_rt = {SRWLOCK_INIT};
 
-// Lock-free fast-path count of live entries in `g_rt.structures` (updated under `g_rt.lock` exclusive).
+// Lock-free fast-path count of live entries in `g_rt.structures` (updated under `g_rt.lock` exclusive,
+// before each release of it: an insert in flight has not published its count yet, which the mapping
+// listener's fast path must not mistake for "no structures" — see on_mapping_changed).
 static volatile long g_rt_struct_count = 0;
+// Entries in `g_rt.dropped` not yet retired (incremented in finish_drop under the exclusive lock, cleared
+// in rt_structures_submitted under it): lets every submission ask cheaply whether anything is waiting.
+static volatile long g_rt_dropped_count = 0;
 static volatile long g_rt_listener_registered = 0;
 
 // The passes preparing build inputs (shaders/rt_instances.hlsl, shaders/rt_indices.hlsl), made at first use.
@@ -323,10 +328,13 @@ static u32 lower_bound(u64 address) {
 static void finish_drop(u32 i) {
     const Structure& s = g_rt.structures[i];
     g_rt.dropped.push({HEAP_STRUCTURES, s.block, s.offset, s.capacity, s.own});
-    if (s.nodes.bytes)
+    InterlockedIncrement(&g_rt_dropped_count);
+    if (s.nodes.bytes) {
         g_rt.dropped.push({HEAP_NODES, s.node_block,
                            s.nodes.desktop - g_rt.blocks[HEAP_NODES][s.node_block].address, s.nodes.bytes,
                            nullptr});
+        InterlockedIncrement(&g_rt_dropped_count);
+    }
     memmove(&g_rt.structures[i], &g_rt.structures[i + 1],
             (g_rt.structures.count - i - 1) * sizeof(Structure));
     g_rt.structures.count--;
@@ -356,17 +364,38 @@ static void drop(u32 i, u64 address, bool top, ID3D12GraphicsCommandList2* list,
 
 // Drops bottom-level structures whose title memory was unmapped or remapped. Top-level structures are kept
 // for queue-ordered directory updates (their table entries are changed on command lists).
+//
+// The memory layer reports only spans whose frames actually changed — a no-op remap (the same frames
+// mapped again) notifies nothing, and an alias (a frame also mapped at another address) notifies only that
+// address — so every notification here is a real change under the structures overlapping it. Decommit is
+// not one: it notifies no listener (placeholder and section ranges ignore it outright in
+// hk_VirtualFree; plain ranges decommit without a mapping change), and a structure rebuilt over recommitted
+// memory goes through rt_structure_target as usual.
 static void on_mapping_changed(const u8* base, u64 size) {
-    if (!size || InterlockedCompareExchange(&g_rt_struct_count, 0, 0) == 0)
+    if (!size)
         return;
     u64 lo = (u64)(uintptr_t)base;
-    u64 hi = lo + size;
-    if (hi < lo)
-        hi = ~0ull;
-    // Fast shared-lock probe so non-RT remaps do not contend for exclusive access.
-    AcquireSRWLockShared(&g_rt.lock);
+    u64 hi = rt_structure_end(lo, size);
+    // Fast path when no structure is live. The lockless count alone cannot prove that: an insert in flight
+    // holds the lock exclusively and publishes the count only at its end, so a zero read may just mean
+    // "not published yet". A successful shared try-lock proves no insert is in flight (it needs the
+    // exclusive lock), and the count is then rechecked under it; if the try fails, the blocking probe
+    // below waits for the insert to publish and sees it.
+    bool probing = false;
+    if (InterlockedCompareExchange(&g_rt_struct_count, 0, 0) == 0 &&
+        TryAcquireSRWLockShared(&g_rt.lock)) {
+        if (!g_rt.structures.count) {
+            ReleaseSRWLockShared(&g_rt.lock);
+            return;
+        }
+        probing = true; // already holding the shared lock for the probe
+    }
+    if (!probing)
+        AcquireSRWLockShared(&g_rt.lock);
+    // Shared-lock probe so non-RT remaps do not contend for exclusive access.
     u32 i = lower_bound(lo);
-    if (i > 0 && g_rt.structures[i - 1].address + g_rt.structures[i - 1].title_bytes > lo)
+    if (i > 0 && rt_structure_overlaps_range(g_rt.structures[i - 1].address,
+                                             g_rt.structures[i - 1].title_bytes, lo, hi))
         i--;
     bool hit = false;
     while (i < g_rt.structures.count && g_rt.structures[i].address < hi) {
@@ -382,7 +411,8 @@ static void on_mapping_changed(const u8* base, u64 size) {
 
     AcquireSRWLockExclusive(&g_rt.lock);
     i = lower_bound(lo);
-    if (i > 0 && g_rt.structures[i - 1].address + g_rt.structures[i - 1].title_bytes > lo)
+    if (i > 0 && rt_structure_overlaps_range(g_rt.structures[i - 1].address,
+                                             g_rt.structures[i - 1].title_bytes, lo, hi))
         i--;
     while (i < g_rt.structures.count && g_rt.structures[i].address < hi) {
         if (g_rt.structures[i].top) {
@@ -395,6 +425,10 @@ static void on_mapping_changed(const u8* base, u64 size) {
     ReleaseSRWLockExclusive(&g_rt.lock);
 }
 
+// Registration is claimed before it is published, which is safe only because this runs at device creation
+// (rt_structures.h): no structure can be targeted until the device exists, so no insert can fall in the
+// window before the listener is in the memory layer's list — the window a lazy first-use registration
+// would open. Called from that one thread, as mem_add_mapping_listener requires.
 void rt_structures_init() {
     if (InterlockedCompareExchange(&g_rt_listener_registered, 1, 0) == 0)
         mem_add_mapping_listener(on_mapping_changed);
@@ -402,8 +436,8 @@ void rt_structures_init() {
 
 bool rt_structure_target(ID3D12GraphicsCommandList2* list, u64 address, u64 title_bytes, u64 capacity,
                          bool top, u64 node_bytes, u64* location, RtNodes* nodes, RtDroppedTops* dropped) {
-    if (!InterlockedCompareExchange(&g_rt_listener_registered, 0, 0))
-        rt_structures_init();
+    // No lazy listener registration here: rt_structures_init runs at device creation, before any list of
+    // the device can target a structure (see rt_structures.h).
     capacity = (capacity + ALIGNMENT - 1) & ~(u64)(ALIGNMENT - 1);
     if (!capacity)
         capacity = ALIGNMENT;
@@ -417,7 +451,16 @@ bool rt_structure_target(ID3D12GraphicsCommandList2* list, u64 address, u64 titl
     bool replaced_top = false; // a top-level structure at `address` dropped, whose entry still names it
     if (i < g_rt.structures.count) {
         Structure& s = g_rt.structures[i];
-        if (s.address == address && s.capacity >= capacity && s.top == top && s.nodes.bytes >= node_bytes) {
+        // Reuse resizes the kept structure in place, which is sound only while the resized range reaches
+        // no neighbour: title_bytes grown over the next structure would break the sorted, non-overlapping
+        // order both this scan and the mapping listener rely on. Growing into a neighbour instead falls
+        // through: the drops below take this structure and every one it covers, as for a new structure.
+        bool grows_over_next = i + 1 < g_rt.structures.count &&
+                               rt_structure_overlaps_range(g_rt.structures[i + 1].address,
+                                                         g_rt.structures[i + 1].title_bytes, address,
+                                                         rt_structure_end(address, title_bytes));
+        if (s.address == address && s.capacity >= capacity && s.top == top &&
+            s.nodes.bytes >= node_bytes && !grows_over_next) {
             s.title_bytes = title_bytes;
             *location = s.location;
             *nodes = s.nodes;
@@ -427,9 +470,12 @@ bool rt_structure_target(ID3D12GraphicsCommandList2* list, u64 address, u64 titl
         replaced_top = s.address == address && s.top && top;
     }
     // Structures over the title memory the new one takes.
-    if (i > 0 && g_rt.structures[i - 1].address + g_rt.structures[i - 1].title_bytes > address)
+    if (i > 0 &&
+        rt_structure_overlaps_range(g_rt.structures[i - 1].address, g_rt.structures[i - 1].title_bytes,
+                                    address, rt_structure_end(address, title_bytes)))
         drop(--i, address, top, list, dropped);
-    while (i < g_rt.structures.count && g_rt.structures[i].address < address + title_bytes)
+    while (i < g_rt.structures.count &&
+           g_rt.structures[i].address < rt_structure_end(address, title_bytes))
         drop(i, address, top, list, dropped);
     Structure s = {};
     s.address = address;
@@ -494,7 +540,28 @@ bool rt_structure_find(u64 address, u64* location, u64* capacity, u64* title_byt
     return found;
 }
 
+bool rt_structure_publish_bottom(u64 address, u64 location, u64 nodes) {
+    // The shared lock keeps the mapping listener (exclusive) from dropping the structure between the
+    // check and the publication; anything dropped before it is not published, and anything dropped after
+    // it clears the entry again under the exclusive lock. The directory lock is taken under the structures
+    // lock, as in rt_structure_target and the listener.
+    AcquireSRWLockShared(&g_rt.lock);
+    u32 i = lower_bound(address);
+    bool live = i < g_rt.structures.count && !g_rt.structures[i].top &&
+                g_rt.structures[i].address == address && g_rt.structures[i].location == location &&
+                g_rt.structures[i].nodes.title == nodes;
+    if (live)
+        gpu_directory_set_bottom(address, location, nodes);
+    ReleaseSRWLockShared(&g_rt.lock);
+    return live;
+}
+
 void rt_structures_submitted() {
+    // A drop in flight (finish_drop under the exclusive lock, count not yet published) is missed here and
+    // drained by the next submission: only its retirement waits, never its safety — nothing is reused
+    // before the retire point taken here covers the work that submitted until now.
+    if (InterlockedCompareExchange(&g_rt_dropped_count, 0, 0) == 0)
+        return;
     AcquireSRWLockExclusive(&g_rt.lock);
     for (u32 i = 0; i < g_rt.dropped.count; i++) {
         const Dropped& d = g_rt.dropped[i];
@@ -511,6 +578,7 @@ void rt_structures_submitted() {
         gpu_retire_point(&r->point); // work submitted until now may still use it
     }
     g_rt.dropped.clear();
+    InterlockedExchange(&g_rt_dropped_count, 0);
     collect_retired();
     ReleaseSRWLockExclusive(&g_rt.lock);
 }

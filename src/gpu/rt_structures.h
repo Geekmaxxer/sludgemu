@@ -11,12 +11,39 @@
 // Title shaders find the desktop structures through the address directory (gpu/address_directory.h): lifted
 // ray queries look top-level ones up by title address, and the instance pass below bottom-level ones.
 //
+// A bottom-level structure is also dropped when the memory mapping its title memory changes under it (see
+// rt_structures_init): the instance pass names bottom-level structures from the directory's bottom table,
+// which is uploaded before the submission that runs it, so a top-level build submitted afterwards leaves
+// its instances out instead of reading the old location. Top-level
+// structures are not dropped that way: their table entries change only in queue order on the lists that
+// build them (gpu_directory_record_structure), and a top-level build bakes the desktop locations and node
+// addresses of the bottom-level structures it instances. Already-submitted work naming a dropped bottom
+// through a live top still reads its old memory safely — that memory is reused only once the GPU is done
+// with the work submitted until the drop was retired (rt_structures_submitted) — and, as on console (where
+// tracing resolves a bottom-level structure by its title address at trace time), the title traces a
+// top-level structure only while the title memory of the bottom-level ones it instances is still mapped.
+//
 // Desktop structures are suballocated from large buffers of video memory; memory a dropped structure held
 // is reused once the GPU is done with the work submitted until it was dropped.
 
 // Registers the memory-mapping listener that drops bottom-level structures whose title memory is unmapped
-// or remapped. Safe to call more than once.
+// or remapped. Called at device creation, before any structure can be targeted (structures are only made
+// through lists of that device): registering there, rather than lazily on first use, keeps publication of
+// the listener ahead of every insert it must not miss. Safe to call more than once.
 void rt_structures_init();
+
+// The end of [address, address + bytes), saturated: an overflowing range ends at the top of the address
+// space instead of wrapping below its start.
+inline u64 rt_structure_end(u64 address, u64 bytes) {
+    u64 end = address + bytes;
+    return end < address ? ~0ull : end;
+}
+
+// Whether [address, address + bytes) overlaps [lo, hi). Adjacent ranges (one's end the other's start) and
+// empty ranges overlap nothing.
+inline bool rt_structure_overlaps_range(u64 address, u64 bytes, u64 lo, u64 hi) {
+    return address < hi && lo < rt_structure_end(address, bytes);
+}
 
 // Number of empty 64 MiB RT blocks kept warm per heap before releasing additional empty blocks.
 #define RT_EMPTY_BLOCK_SPARES 1u
@@ -36,14 +63,6 @@ inline bool rt_block_should_reclaim(bool live, bool empty, u32* spares_kept, u32
         return false;
     }
     return true;
-}
-
-// Lowest vacant slot index (`!live[i]`) in `blocks[0..count)`, or `count` if all slots are live.
-inline u32 rt_first_vacant_block(const bool* live, u32 count) {
-    for (u32 i = 0; i < count; i++)
-        if (!live[i])
-            return i;
-    return count;
 }
 
 // A bottom-level structure's stand-in nodes (SHADER_RT_NODE_BYTES in shader/translate.h): memory of their
@@ -74,8 +93,18 @@ struct RtDroppedTops {
 bool rt_structure_target(ID3D12GraphicsCommandList2* list, u64 address, u64 title_bytes, u64 capacity,
                          bool top, u64 node_bytes, u64* location, RtNodes* nodes, RtDroppedTops* dropped);
 
+// Publishes the bottom-level structure `address` at `location` with its stand-in nodes at title address
+// `nodes` in the directory's bottom table (gpu_directory_set_bottom), under the structures lock: false
+// (publishing nothing) if that structure was dropped since it was targeted — its title memory unmapped or
+// remapped under the recording in flight, or replaced by a newer build. Without the check, a list recorded
+// before the drop would re-publish a dead location at submission, naming memory already on its way to
+// reuse. Lock order is the structures lock before the directory lock, as everywhere else here.
+bool rt_structure_publish_bottom(u64 address, u64 location, u64 nodes);
+
 // The queues were given the recordings that dropped structures so far: their memory is reused once the GPU
-// is done with it. Called after submitting lists that build or copy structures.
+// is done with it. Called after every queue submission, built structures or not, so structures a mapping
+// change dropped while only traces were submitted still retire instead of stalling in `dropped`; cheap
+// (one atomic read) when nothing was dropped.
 void rt_structures_submitted();
 
 // The desktop structure of title structure `address`: its location, capacity, title memory, level and

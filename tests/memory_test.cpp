@@ -1211,8 +1211,12 @@ static void test_runs_and_remaps() {
     CHECK(block.base == base + 8 * PAGE && block.size == 4 * PAGE && block.host == mem_physical_ptr(run[4]));
 
     // Separately mapped views whose frames continue the sequence form one block; a view whose
-    // frames don't starts a new one.
+    // frames don't starts a new one. Mapping a frame also mapped elsewhere (an alias) notifies only
+    // the alias's address: listeners such as the acceleration-structure one must not hear about the
+    // address that keeps showing the frame.
+    notified = g_notifications;
     CHECK(mem_map_physical(base + 12 * PAGE, 2, &run[0]));
+    CHECK(g_notifications == notified + 1 && g_last_notified == base + 12 * PAGE);
     CHECK(mem_map_physical(base + 14 * PAGE, 1, &run[2]));
     mem_prepare(base + 12 * PAGE, 3 * PAGE);
     CHECK(mem_backing_block(base + 14 * PAGE, &block));
@@ -2370,14 +2374,27 @@ static void test_rt_structures_reclaim() {
     CHECK(rt_block_should_reclaim(true, true, &spares, RT_EMPTY_BLOCK_SPARES));
     CHECK(spares == 1);
 
-    // Vacant slot selection preserves lowest index for compact node-arena slot reuse.
-    const bool all_live[3] = {true, true, true};
-    const bool holes[4] = {true, false, true, false};
-    const bool first_vacant[2] = {false, true};
-    CHECK(rt_first_vacant_block(all_live, 3) == 3);
-    CHECK(rt_first_vacant_block(holes, 4) == 1);
-    CHECK(rt_first_vacant_block(first_vacant, 2) == 0);
-    CHECK(rt_first_vacant_block(nullptr, 0) == 0);
+    // No spares kept: the first live empty block already goes.
+    spares = 0;
+    CHECK(rt_block_should_reclaim(true, true, &spares, 0));
+    CHECK(spares == 0);
+
+    // The overlap decisions the mapping listener and the same-address reuse in rt_structure_target make
+    // (rt_structures.h): a structure is dropped only for a real overlap with the changed span, and a
+    // resized structure stays reusable only while it reaches no neighbour.
+    CHECK(rt_structure_end(0x1000, 0x400) == 0x1400);
+    CHECK(rt_structure_end(0x1000, 0) == 0x1000);
+    CHECK(rt_structure_end(~0ull - 0xFF, 0x100) == ~0ull); // saturated, never wrapped below the start
+    CHECK(rt_structure_overlaps_range(0x1000, 0x400, 0x1200, 0x1300)); // inside
+    CHECK(rt_structure_overlaps_range(0x1000, 0x400, 0x0800, 0x2000)); // containing
+    CHECK(rt_structure_overlaps_range(0x1000, 0x400, 0x13FF, 0x1400)); // last byte
+    CHECK(!rt_structure_overlaps_range(0x1000, 0x400, 0x1400, 0x1500)); // adjacent after: no overlap
+    CHECK(!rt_structure_overlaps_range(0x1000, 0x400, 0x0C00, 0x1000)); // adjacent before: no overlap
+    CHECK(!rt_structure_overlaps_range(0x1000, 0, 0x1000, 0x1400)); // empty structure range
+    // A resize from 0x1000 by 0x400 to exactly the neighbour at 0x1400 still fits; one byte over drops it
+    // (and the neighbour) through the new-structure path instead of keeping a range over both.
+    CHECK(!rt_structure_overlaps_range(0x1400, 0x400, 0x1000, rt_structure_end(0x1000, 0x400)));
+    CHECK(rt_structure_overlaps_range(0x1400, 0x400, 0x1000, rt_structure_end(0x1000, 0x401)));
 }
 
 static void test_committed_bitmap_and_ranges() {
