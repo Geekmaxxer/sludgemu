@@ -338,14 +338,9 @@ static void store_root_page_cache(ConsoleCommandList* self, u64 page_va, u64 des
     if (!self->root_page_gen)
         self->root_page_gen = 1;
     ConsoleCommandList::RootPageEntry& e = self->root_page_cache[root_page_slot(page_va >> MEM_PAGE_SHIFT)];
-    if (e.list_gen == self->root_page_gen && e.page_va == page_va && e.epoch == epoch) {
-        e.desktop_page_va = desktop_page_va;
-        if (pin_pages > e.pin_pages)
-            e.pin_pages = (u16)pin_pages;
-        e.flags |= flags;
-    } else {
-        e = {page_va, desktop_page_va, epoch, self->root_page_gen, (u16)pin_pages, flags, 0};
-    }
+    // Replaced whole, never merged: the pages an entry covers are the ones pinned for its own flags,
+    // so flags of another view must not be added to a span pinned without them.
+    e = {page_va, desktop_page_va, epoch, self->root_page_gen, (u16)pin_pages, flags, 0};
 }
 
 // Root descriptors and buffer views: title GPU addresses become desktop ones. Address 0 stays 0.
@@ -1182,56 +1177,6 @@ static D3D12_COMMAND_LIST_TYPE WINAPI list_get_type(ConsoleCommandList* self) {
     return self->type;
 }
 
-static void reset_list_state(ListState* s) {
-    s->heaps[0] = s->heaps[1] = nullptr;
-    s->graphics.signature = nullptr;
-    s->compute.signature = nullptr;
-    memset(s->graphics.kind, ROOT_ARG_NONE, sizeof(s->graphics.kind));
-    memset(s->compute.kind, ROOT_ARG_NONE, sizeof(s->compute.kind));
-    s->user_data_dirty[0] = s->user_data_dirty[1] = false;
-    s->emitted_user_data[0].valid = s->emitted_user_data[1].valid = false;
-    s->root_dirty_mask[0] = s->root_dirty_mask[1] = 0;
-    s->emitted_table_pso[0] = s->emitted_table_pso[1] = nullptr;
-    s->resolved_pipeline[0] = s->resolved_pipeline[1] = nullptr;
-    s->resolved_desktop[0] = s->resolved_desktop[1] = nullptr;
-    s->resolved_signature[0] = s->resolved_signature[1] = nullptr;
-    s->pipeline = nullptr;
-    s->bound = nullptr;
-    s->bound_signature[0] = s->bound_signature[1] = nullptr;
-    s->outputs = {};
-    s->topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
-    s->vertex_buffer_mask = 0;
-    s->has_index_buffer = false;
-    s->viewport_count = 0;
-    s->scissor_count = 0;
-    s->has_targets = false;
-    s->render_target_count = 0;
-    s->has_depth = false;
-    s->has_blend_factor = false;
-    s->has_stencil_ref = false;
-    s->has_depth_bounds = false;
-    s->predication = nullptr;
-    s->predication_offset = 0;
-    s->predication_op = D3D12_PREDICATION_OP_EQUAL_ZERO;
-    s->has_sample_mask_x = false;
-    s->sample_mask_x = 0;
-    s->quad_sample_mask_x = 0;
-    s->resolved_quad_mask = false;
-    s->has_shading_rate = false;
-    s->shading_rate_image = nullptr;
-    s->has_view_instance_mask = false;
-    s->view_instance_mask = 0;
-    s->sample_positions_per_pixel = 0;
-    s->sample_position_pixels = 0;
-    if (s->stream_output_mask) {
-        memset(s->stream_output, 0, sizeof(s->stream_output));
-        s->stream_output_mask = 0;
-    }
-    s->in_render_pass = false;
-    memset(s->bound_targets, 0, sizeof(s->bound_targets));
-    s->targets_pending = 0;
-}
-
 static HRESULT WINAPI list_close(ConsoleCommandList* self) {
     if (!self->recording)
         return E_FAIL;
@@ -1336,7 +1281,7 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
         depth_twins_report();
     if ((self->reset_count & 1023u) == 0)
         InterlockedIncrement(&g_root_view_epoch); // periodic safety refresh (mapping changes also bump epoch)
-    reset_list_state(&self->state);
+    memset(&self->state, 0, sizeof(self->state));
     self->table_count = 0;
     self->has_relocated_tables = false;
     release_built_leases(self);
@@ -1375,7 +1320,7 @@ static HRESULT WINAPI list_reset(ConsoleCommandList* self, ConsoleCommandAllocat
 static void WINAPI list_clear_state(ConsoleCommandList* self, void* pso) {
     list_end_indirect_batch(self); // predication goes too
     self->desktop->ClearState(nullptr);
-    reset_list_state(&self->state);
+    memset(&self->state, 0, sizeof(self->state));
     self->state.pipeline = (ConsolePipelineState*)pso;
 }
 
@@ -1552,19 +1497,9 @@ static bool record_root_constants(ConsoleCommandList* self, bool graphics, UINT 
     u32 start = args->signature->constant_offset[index] + offset;
     if (start + count > ARRAY_COUNT(args->constants))
         return false;
-    if (args->kind[index] == ROOT_ARG_CONSTANTS) {
-        if (memcmp(&args->constants[start], values, count * sizeof(u32)) == 0)
-            return true;
-    } else {
-        const D3D12_ROOT_SIGNATURE_DESC1* desc = args->signature->desc;
-        if (desc && index < desc->NumParameters &&
-            desc->pParameters[index].ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
-            u32 base = args->signature->constant_offset[index];
-            u32 pcount = desc->pParameters[index].Constants.Num32BitValues;
-            if ((offset != 0 || count < pcount) && base + pcount <= ARRAY_COUNT(args->constants))
-                memset(&args->constants[base], 0, (usize)pcount * sizeof(u32));
-        }
-    }
+    if (args->kind[index] == ROOT_ARG_CONSTANTS &&
+        memcmp(&args->constants[start], values, count * sizeof(u32)) == 0)
+        return true;
     u32 g = graphics ? 0 : 1;
     self->state.root_dirty_mask[g] |= 1ull << index;
     self->state.user_data_dirty[g] = true;

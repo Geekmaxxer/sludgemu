@@ -26,7 +26,7 @@
 
 // Barriers recorded per desktop Barrier call; longer lists are split.
 // Sized to keep BarrierBatch and EnhancedBarrierBatch well below a 4 KiB stack page (zero __chkstk).
-#define BARRIER_BATCH 20
+#define BARRIER_BATCH 64
 
 // Accesses that apply to textures and to buffers.
 static const u32 k_texture_access =
@@ -114,11 +114,7 @@ static inline D3D12_BARRIER_ACCESS texture_access(const ConsoleResource* r, u32 
     return (D3D12_BARRIER_ACCESS)access;
 }
 
-static inline ID3D12Resource* texture_desktop_fast(ConsoleResource* r) {
-    ID3D12Resource* tex = *(ID3D12Resource* volatile*)&r->texture;
-    _ReadBarrier();
-    if (tex)
-        return tex;
+static inline ID3D12Resource* texture_desktop(ConsoleResource* r) {
     u64 offset;
     return console_resource_desktop(r, &offset, GPU_READ);
 }
@@ -644,7 +640,7 @@ static bool add_transition(BarrierBatch* b, const D3D12_RESOURCE_TRANSITION_BARR
         add_batch_buffer_barrier(b, o);
         return false;
     }
-    ID3D12Resource* desktop = texture_desktop_fast(r);
+    ID3D12Resource* desktop = texture_desktop(r);
     if (!desktop) {
         LOG_W_ONCE("d3d12", "ResourceBarrier: transition of a resource without desktop backing skipped");
         return false;
@@ -864,7 +860,7 @@ void console_record_barrier_groups(ConsoleCommandList* self, u32 count, const D3
             for (u32 i = 0; i < g.NumBarriers; i++) {
                 D3D12_TEXTURE_BARRIER b = g.pTextureBarriers[i];
                 ConsoleResource* r = (ConsoleResource*)b.pResource;
-                b.pResource = r ? texture_desktop_fast(r) : nullptr;
+                b.pResource = r ? texture_desktop(r) : nullptr;
                 if (!b.pResource) {
                     LOG_W_ONCE("d3d12", "Barrier: texture without desktop backing skipped");
                     continue;
