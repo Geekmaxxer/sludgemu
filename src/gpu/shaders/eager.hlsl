@@ -74,18 +74,25 @@ void cs_flush(uint t : SV_GroupIndex, uint3 group : SV_GroupID) {
         GroupMemoryBarrierWithGroupSync(); // every thread has its bits before the next part's take
         uint at = part * 4096 + t * 16;
         uint snap = slot * SNAPSHOT_BYTES + at;
+        // Dwords the GPU wrote with the value title memory and the tile last agreed on (the snapshot) are
+        // left alone: title memory holds that value already, or a newer one the CPU wrote, which wins as
+        // in cs_sync. GPU work often writes the same values again, and stores to title memory are the
+        // slow part of the pass.
         if (bits == 15) {
             // All four written (the usual case: GPU work rewrites whole buffers): one 16-byte store, which
             // reaches title memory as part of a full burst rather than as four separate writes.
             uint4 v = tile.Load4(at);
-            mem.Store4(at, v);
-            snapshots.Store4(snap, v);
+            if (any(v != snapshots.Load4(snap))) {
+                mem.Store4(at, v);
+                snapshots.Store4(snap, v);
+            }
         } else if (bits != 0) {
+            uint4 v = tile.Load4(at);
+            uint4 s = snapshots.Load4(snap);
             [unroll] for (uint k = 0; k < 4; k++) {
-                if ((bits >> k) & 1) {
-                    uint v = tile.Load(at + k * 4);
-                    mem.Store(at + k * 4, v);
-                    snapshots.Store(snap + k * 4, v);
+                if (((bits >> k) & 1) && v[k] != s[k]) {
+                    mem.Store(at + k * 4, v[k]);
+                    snapshots.Store(snap + k * 4, v[k]);
                 }
             }
         }
