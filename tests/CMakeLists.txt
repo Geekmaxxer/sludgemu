@@ -41,6 +41,7 @@ add_executable(sludgemu_tests
     view_records_test.cpp
     placed_targets_test.cpp
     pad_script_test.cpp
+    hid_pad_test.cpp
     sync_span_index_test.cpp
     depth_twins_test.cpp
     srgb_uav_test.cpp
@@ -96,6 +97,7 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/console_object.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/root_deserializer.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/pixel_link.cpp
+    ${PROJECT_SOURCE_DIR}/src/hle/input/hid_pad.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/input/pad_script.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/audio/xapu.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/audio/xdsp.cpp
@@ -126,5 +128,6 @@ sludge_shader(sludgemu_tests shaders/indirect_test.hlsl vs_main vs_6_0 indirect_
 target_include_directories(sludgemu_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${CMAKE_CURRENT_BINARY_DIR} ${PROJECT_BINARY_DIR}/src)
 target_sources(sludgemu_tests PRIVATE ${PROJECT_BINARY_DIR}/src/generated/shader_translator_hash.h)
 add_dependencies(sludgemu_tests sludgemu) # generates shader_translator_hash.h for shader_programs.cpp
-target_link_libraries(sludgemu_tests PRIVATE sludge_options sludge_shader opus addrlib agility dxc d3d12 dxgi synchronization)
+target_link_libraries(sludgemu_tests PRIVATE sludge_options sludge_shader opus addrlib agility dxc d3d12 dxgi synchronization
+    hid cfgmgr32)
 add_test(NAME memory COMMAND sludgemu_tests)
