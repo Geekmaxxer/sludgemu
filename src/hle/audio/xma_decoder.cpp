@@ -35,9 +35,13 @@
 #include "hle/audio/xma_decoder.h"
 #include "hle/audio/xma_tables.h"
 
-#define FRAME           XMA_FRAME_SAMPLES
-#define MIN_BLOCK       128 // smallest subframe
-#define BLOCK_SIZES     3   // 512, 256, 128
+#define FRAME       XMA_FRAME_SAMPLES
+#define MIN_BLOCK   128 // smallest subframe
+#define BLOCK_SIZES 3   // 512, 256, 128
+// Where a frame's output starts in XmaChannel::out. Frames overlap the next by a smallest block at
+// most (the hardware's overlap-add buffer holds no more), so the hardware gives out everything up to
+// there. Loop points count on it: they skip the one subframe that needs the frame before.
+#define FRAME_OUTPUT    (FRAME / 2 - MIN_BLOCK / 2)
 #define LENGTH_BITS     15
 #define QUANT_STEP_BASE 90 // 90 * 16 bits per sample >> 4
 
@@ -781,7 +785,7 @@ bool xma_decoder_frame(XmaDecoder* d, const u8* data, u32 start_bit, u32 bits, s
     for (u32 c = 0; c < d->channels; c++) {
         XmaChannel* ch = &d->channel[c];
         for (u32 i = 0; i < FRAME; i++)
-            out[i * d->channels + c] = to_s16(ch->out[i]);
+            out[i * d->channels + c] = to_s16(ch->out[FRAME_OUTPUT + i]);
         // The second half of the last block overlaps the next frame.
         memcpy(ch->out, ch->out + FRAME, sizeof(f32) * FRAME / 2);
     }
