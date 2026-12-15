@@ -234,6 +234,11 @@ static void test_folding() {
     IrVal not_c = ir_binop(m, IR_XOR, c, ir_const_bool(m, true));
     CHECK(ir_select(m, not_c, x, y) == ir_select(m, c, y, x));
     CHECK(ir_icmp(m, IR_ICMP_EQ, c, ir_const_bool(m, true)) == c);
+    // An arm that is the condition is known there, and a select of booleans with a known arm is logic.
+    CHECK(ir_select(m, c, c, d) == ir_binop(m, IR_OR, c, d));
+    CHECK(ir_select(m, c, d, c) == ir_binop(m, IR_AND, c, d));
+    CHECK(ir_select(m, c, ir_const_bool(m, true), c) == c);
+    CHECK(ir_select(m, c, c, ir_const_bool(m, true)) == ir_const_bool(m, true));
 
     // Numbering within the block: equal pure values, commuted operands, readonly ops between side effects.
     CHECK(ir_binop(m, IR_ADD, x, y) == ir_binop(m, IR_ADD, y, x));
