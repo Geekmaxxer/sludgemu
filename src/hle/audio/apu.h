@@ -32,3 +32,18 @@ void xma_update_read_buffer(u32 index, u32 buffer, u32 size, bool change_size, b
 
 // Decodes into every enabled context as far as its input and output allow.
 void xma_run();
+
+// --- whole XMA2 buffers --------------------------------------------------------------------------
+//
+// XAudio2 voices take XMA2 data as files hold it: blocks of `block_bytes` (the last may be shorter),
+// with the packets of one stream per two channels interleaved.
+
+struct XmaDecoder;
+
+// Frames (of XMA_FRAME_SAMPLES samples per channel) in the data.
+u32 xma_buffer_frames(const u8* data, u32 bytes, u32 block_bytes);
+
+// Decodes `frames` frames into interleaved samples. `streams`, one decoder per two channels, carry on
+// from the buffer before. Samples of missing or cut off frames are left as they are.
+void xma_decode_buffer(XmaDecoder* streams, u32 channels, const u8* data, u32 bytes, u32 block_bytes,
+                       u32 frames, s16* out);

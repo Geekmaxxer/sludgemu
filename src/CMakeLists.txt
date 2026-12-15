@@ -99,6 +99,7 @@ add_executable(sludgemu WIN32
     hle/audio/xma_decoder.cpp
     hle/audio/xma_tables.h
     hle/audio/xapu.cpp
+    hle/audio/xaudio2.cpp
     hle/audio/xdsp.cpp
     hle/input/gameinput.h
     hle/input/gameinput.cpp
@@ -356,10 +357,10 @@ add_custom_command(OUTPUT ${overlay_icon}
     COMMENT "Embedding sludgemu32.png as overlay icon pixels")
 target_sources(sludgemu PRIVATE ${overlay_icon})
 target_link_libraries(sludgemu PRIVATE sludge_shader agility sludge_options shell32 user32 winmm synchronization delayimp
-    dstorage libdeflate::libdeflate_static opus addrlib d3d12 dxgi dxc fidelityfx streamline_headers imgui implot)
+    dstorage libdeflate::libdeflate_static opus addrlib xaudio2 d3d12 dxgi dxc fidelityfx streamline_headers imgui implot)
 
-# Loaded only when a title uses DirectStorage.
-target_link_options(sludgemu PRIVATE /DELAYLOAD:dstorage.dll)
+# Loaded only when a title uses DirectStorage or XAudio2.
+target_link_options(sludgemu PRIVATE /DELAYLOAD:dstorage.dll /DELAYLOAD:xaudio2_9.dll)
 # The entry point checks the CPU before the C runtime (or anything built for x86-64-v3) runs: built for
 # baseline x86-64, without stack cookies (the C runtime sets the cookie while the entry's frame is live).
 set_source_files_properties(cpu_check.cpp PROPERTIES COMPILE_OPTIONS "${SLUDGE_BASELINE_ARCH};/GS-")

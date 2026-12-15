@@ -17,6 +17,7 @@ extern const HleModule g_hle_module_xboxbvhbuilder;
 extern const HleModule g_hle_module_ffx_loader;
 extern const HleModule g_hle_module_xgameruntime;
 extern const HleModule g_hle_module_gameinput;
+extern const HleModule g_hle_module_xaudio2;
 
 struct OverrideTable {
     const HleExport* exports;
@@ -30,9 +31,10 @@ static const OverrideTable k_override_tables[] = {
 };
 
 static const HleModule* const k_modules[] = {
-    &g_hle_module_xmem,       &g_hle_module_d3d12_xs,     &g_hle_module_xg_xs,  &g_hle_module_chad,
-    &g_hle_module_xcrdapi,    &g_hle_module_xapu,         &g_hle_module_acphal, &g_hle_module_xboxbvhbuilder,
-    &g_hle_module_ffx_loader, &g_hle_module_xgameruntime, &g_hle_module_gameinput,
+    &g_hle_module_xmem,         &g_hle_module_d3d12_xs,       &g_hle_module_xg_xs,
+    &g_hle_module_chad,         &g_hle_module_xcrdapi,        &g_hle_module_xapu,
+    &g_hle_module_acphal,       &g_hle_module_xboxbvhbuilder, &g_hle_module_ffx_loader,
+    &g_hle_module_xgameruntime, &g_hle_module_gameinput,      &g_hle_module_xaudio2,
 };
 
 // Pseudo module handles: pointers into this array. Never dereferenced by the title as a PE image

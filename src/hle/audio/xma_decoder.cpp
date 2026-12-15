@@ -28,6 +28,7 @@
 // pairs); stereo blocks may be mid/side coded per band. Coefficients are scaled, run through an
 // inverse MDCT and overlap-added with the previous block through a sine window.
 
+#include <windows.h>
 #include <intrin.h>
 #include <math.h>
 #include <string.h>
@@ -280,7 +281,7 @@ static void rate_init(XmaRateTables* r, s32 rate) {
     }
 }
 
-void xma_decoder_init() {
+static BOOL CALLBACK init_tables(PINIT_ONCE, void*, void**) {
     static const s32 rates[4] = {24000, 32000, 44100, 48000};
     for (u32 i = 0; i < 4; i++)
         rate_init(&g_rates[i], rates[i]);
@@ -300,6 +301,13 @@ void xma_decoder_init() {
         for (u32 k = 0; k < n; k++)
             g_window[i][k] = sinf(((f32)k + 0.5f) * (3.14159265358979323846f / (2.0f * (f32)n)));
     }
+    return TRUE;
+}
+
+static INIT_ONCE g_init_once = INIT_ONCE_STATIC_INIT;
+
+void xma_decoder_init() {
+    InitOnceExecuteOnce(&g_init_once, init_tables, nullptr, nullptr);
 }
 
 void xma_decoder_reset(XmaDecoder* d, u32 channels, u32 rate_index) {

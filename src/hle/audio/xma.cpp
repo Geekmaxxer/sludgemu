@@ -93,7 +93,6 @@ static struct {
     u32 count;
     Stream* streams; // one per context
     u32 enabled[MAX_CONTEXTS / 32];
-    bool decoder_ready;
 } g_xma = {SRWLOCK_INIT};
 
 static u32* context(u32 index) {
@@ -129,10 +128,7 @@ void xma_set_contexts(void* contexts, u32 count) {
     g_xma.count = count < MAX_CONTEXTS ? count : MAX_CONTEXTS;
     memset(g_xma.enabled, 0, sizeof(g_xma.enabled));
     if (contexts && g_xma.count) {
-        if (!g_xma.decoder_ready) {
-            xma_decoder_init();
-            g_xma.decoder_ready = true;
-        }
+        xma_decoder_init();
         // Zero pages until a context first decodes, so idle contexts cost nothing.
         g_xma.streams = (Stream*)VirtualAlloc(nullptr, sizeof(Stream) * g_xma.count, MEM_RESERVE | MEM_COMMIT,
                                               PAGE_READWRITE);
@@ -271,6 +267,16 @@ static bool frame_starts(const InputBuffer& in, u32 pos) {
     return next < in.bits && first_frame(in, next) != next;
 }
 
+// The stream's next frame at or after `pos`, or in.bits if there is none. Packets end in padding when
+// the next frame starts a new block; the stream goes on in its next packet.
+static u32 find_frame(const InputBuffer& in, u32 pos) {
+    for (u32 skip = 0; pos < in.bits && !frame_starts(in, pos) && skip < in.bits / PACKET_BITS; skip++) {
+        u32 next = next_packet(in, pos);
+        pos = next < in.bits ? first_frame(in, next) : in.bits;
+    }
+    return pos;
+}
+
 // Copies the frame at `pos` (`length` bits) into `out`, its pieces joined across packets, starting
 // at bit pos & 7 of the first byte. Pieces after the first start right after a packet header, so
 // they join byte-aligned. False if the frame runs past the buffer.
@@ -325,12 +331,7 @@ static bool decode_next(u32* c, u32 index, Stream* st, u32 channels) {
         u32 pos = get(c, OFFSET_READ);
         if (pos < HEADER_BITS)
             pos = first_frame(in, HEADER_BITS);
-        // Packets end in padding when the next frame starts a new block; the stream goes on in its
-        // next packet, and the buffer is used up after its last one.
-        for (u32 skip = 0; pos < in.bits && !frame_starts(in, pos) && skip < in.bits / PACKET_BITS; skip++) {
-            u32 next = next_packet(in, pos);
-            pos = next < in.bits ? first_frame(in, next) : in.bits;
-        }
+        pos = find_frame(in, pos);
         if (pos >= in.bits) {
             finish_buffer(c);
             continue;
@@ -432,6 +433,72 @@ void xma_run() {
             if (bit(g_xma.enabled, index) && context(index))
                 run_context(index);
             ReleaseSRWLockExclusive(&g_xma.lock);
+        }
+    }
+}
+
+// --- whole buffers -------------------------------------------------------------------------------
+
+// Walks one stream's frames through XMA2 data, block by block: frames never span blocks, and each
+// block begins with a packet of every stream in order.
+struct FrameWalk {
+    const u8* data; // from the current block on
+    u32 bytes;
+    u32 block_bytes;
+    u32 stream;
+    u32 next; // where to look for the next frame in the block, 0 to begin it
+};
+
+// Finds the next frame: its block, position there and length in bits. False at the end of the data.
+static bool walk_frame(FrameWalk* w, InputBuffer* in, u32* pos, u32* length) {
+    while (w->bytes >= PACKET_BYTES) {
+        u32 block = w->bytes < w->block_bytes ? w->bytes : w->block_bytes;
+        *in = {w->data, block / PACKET_BYTES * PACKET_BITS};
+        if (!w->next) {
+            u32 packet = w->stream * PACKET_BITS;
+            w->next = packet < in->bits ? first_frame(*in, packet + HEADER_BITS) : in->bits;
+        }
+        *pos = find_frame(*in, w->next);
+        *length = *pos < in->bits ? read_bits15(*in, *pos) : 0;
+        if (*length > 15) {
+            w->next = advance(*in, *pos, *length);
+            return true;
+        }
+        w->data += block; // used up (or corrupt: the stream starts afresh in the next one)
+        w->bytes -= block;
+        w->next = 0;
+    }
+    return false;
+}
+
+u32 xma_buffer_frames(const u8* data, u32 bytes, u32 block_bytes) {
+    FrameWalk w = {data, bytes, block_bytes};
+    InputBuffer in;
+    u32 pos, length, frames = 0;
+    while (walk_frame(&w, &in, &pos, &length))
+        frames++;
+    return frames;
+}
+
+void xma_decode_buffer(XmaDecoder* streams, u32 channels, const u8* data, u32 bytes, u32 block_bytes,
+                       u32 frames, s16* out) {
+    for (u32 first = 0; first < channels; first += 2) {
+        XmaDecoder* d = &streams[first / 2];
+        FrameWalk w = {data, bytes, block_bytes, first / 2};
+        InputBuffer in;
+        u32 pos, length;
+        for (u32 f = 0; f < frames && walk_frame(&w, &in, &pos, &length); f++) {
+            alignas(8) u8 frame[XMA_FRAME_MAX_BYTES + XMA_FRAME_PADDING];
+            s16 pcm[XMA_FRAME_SAMPLES * 2];
+            if (!gather_frame(in, pos, length, frame))
+                continue; // cut off by the end of its block
+            if (!xma_decoder_frame(d, frame, pos & 7, length, pcm))
+                LOG_W_ONCE("apu", "XMA2 buffer: corrupt frame at bit %u (%u bits), played as silence", pos,
+                           length);
+            s16* to = out + (usize)f * XMA_FRAME_SAMPLES * channels + first;
+            for (u32 i = 0; i < XMA_FRAME_SAMPLES; i++)
+                for (u32 c = 0; c < d->channels; c++)
+                    to[i * channels + c] = pcm[i * d->channels + c];
         }
     }
 }
