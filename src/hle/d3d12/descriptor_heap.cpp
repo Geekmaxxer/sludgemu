@@ -290,10 +290,14 @@ static void window_cache_reset(WindowCache* wc) {
     wc->evict = 0;
 }
 
+static void desc_pt_unpin_n(u64 base, u64 bytes, u32 n) {
+    gpu_page_tables_view_unpin_n(base, bytes, n);
+}
+
 static void desc_pt_pin_batch_flush(PtPinBatch* pb) {
     if (!pb)
         return;
-    pt_pin_batch_flush(pb, [](u64 base, u64 bytes, u32 n) { gpu_page_tables_view_unpin_n(base, bytes, n); });
+    pt_pin_batch_flush(pb, desc_pt_unpin_n);
 }
 
 static void desc_pt_pin_batch_release(PtPinBatch* pb, u64 address, u64 bytes) {
@@ -302,9 +306,7 @@ static void desc_pt_pin_batch_release(PtPinBatch* pb, u64 address, u64 bytes) {
         gpu_page_tables_view_unpin(address, bytes);
         return;
     }
-    pt_pin_batch_release(pb, pbase, pbytes, [](u64 base, u64 span_bytes, u32 n) {
-        gpu_page_tables_view_unpin_n(base, span_bytes, n);
-    });
+    pt_pin_batch_release(pb, pbase, pbytes, desc_pt_unpin_n);
 }
 
 static GpuPtFastKind desc_pt_classify_and_pin(PtPinBatch* pb, u64 address, u64 bytes, GpuAccess access,
@@ -330,14 +332,11 @@ static GpuPtFastKind desc_pt_classify_and_pin(PtPinBatch* pb, u64 address, u64 b
         }
         return k;
     }
-    auto unpin_fn = [](u64 base, u64 span_bytes, u32 n) {
-        gpu_page_tables_view_unpin_n(base, span_bytes, n);
-    };
     if (idx < PT_PIN_BATCH_SLOTS && pbytes == PT_PAGE_SIZE) {
         GpuPtFastKind k =
             gpu_page_tables_classify_fast(address, bytes, access, (LONG)PT_PIN_BULK_ACQUIRE, out);
         if (k == GPU_PT_FAST_READY) {
-            pt_pin_batch_note_acquired(pb, pbase, pbytes, PT_PIN_BULK_ACQUIRE - 1u, unpin_fn);
+            pt_pin_batch_note_acquired(pb, pbase, pbytes, PT_PIN_BULK_ACQUIRE - 1u, desc_pt_unpin_n);
             *out_pinned = true;
         }
         return k;
@@ -345,7 +344,7 @@ static GpuPtFastKind desc_pt_classify_and_pin(PtPinBatch* pb, u64 address, u64 b
     GpuPtFastKind k = gpu_page_tables_classify_fast(address, bytes, access, 1, out);
     if (k == GPU_PT_FAST_READY) {
         *out_pinned = true;
-        pt_pin_batch_note_acquired(pb, pbase, pbytes, 0, unpin_fn);
+        pt_pin_batch_note_acquired(pb, pbase, pbytes, 0, desc_pt_unpin_n);
     }
     return k;
 }
@@ -2048,7 +2047,9 @@ static inline bool seen_is_record(u64 records) {
 
 // Page-table-backed CBV and native buffer views point into permanent 4 GiB page-table segment buffers and
 // hold a live view_refs pin (stale_page keeps pinned pages in g_pt.stale across remaps), so dropping an
-// unrelated GPU window (bumping gpu_window_generation()) never invalidates them.
+// unrelated GPU window (bumping gpu_window_generation()) never invalidates them. This relies on
+// resolve_page never turning a pinned page-table page into a window route: pinned pages stay page-table
+// pages (EMPTY or STALE when unmapped), so mirroring the slot again would give the same segment address.
 static inline bool seen_generation_matches(const ConsoleDescriptorHeap::NativeView* seen, u32 window_gen) {
     return seen->generation == window_gen || (seen->generation != 0 && seen->epoch == SEEN_EPOCH_PT_PINNED &&
                                               seen->records < SEEN_RECORD_IMAGE);

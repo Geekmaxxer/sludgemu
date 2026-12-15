@@ -655,6 +655,11 @@ static void mark_writable(Unit* u, u64 key, u16 mask) {
     bool was_writable = (u->flags & UNIT_WRITABLE) != 0;
     u16 prev_mask = u->write_4k;
     u->write_4k |= mask;
+    // The mirror lets page_ready_fast_at answer without g_pt.lock. It may be seen before the unit is
+    // listed below: a descriptor made from it is only used by a submission, and the submission's
+    // flush takes g_pt.lock, so it runs after this listing. Between tile frees the mirror only grows
+    // (free_unit_tile clears it under the reuse seqlock), so a stale read is a smaller mask and
+    // sends the reader to the locked path.
     if (u->tile != GPU_NO_TILE) {
         _WriteBarrier();
         g_pt.tile_write_4k[u->tile] = u->write_4k;

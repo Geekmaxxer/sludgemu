@@ -663,7 +663,7 @@ static void test_pt_pin_batch() {
     CHECK(pt_pin_batch_find(&batch, multi, 3 * PT_PAGE_SIZE) == PT_PIN_BATCH_SLOTS);
     pt_pin_batch_note_acquired(&batch, page0, PT_PAGE_SIZE, 0, count_unpin);
     idx = pt_pin_batch_find(&batch, page0, PT_PAGE_SIZE);
-    CHECK(idx < PT_PIN_BATCH_SLOTS && batch.entries[idx].credits == 0 && batch.entries[idx].hits == 1);
+    CHECK(idx < PT_PIN_BATCH_SLOTS && batch.entries[idx].credits == 0);
     pt_pin_batch_note_acquired(&batch, page0, PT_PAGE_SIZE, PT_PIN_BULK_ACQUIRE - 1u, count_unpin);
     CHECK(batch.entries[idx].credits == PT_PIN_BULK_ACQUIRE - 1u);
     CHECK(pt_pin_batch_take_credit(&batch, idx));

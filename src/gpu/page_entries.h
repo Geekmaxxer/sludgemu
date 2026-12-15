@@ -287,7 +287,6 @@ struct PtPinBatchEntry {
     u64 base;
     u64 bytes;
     u32 credits; // live view_refs pins currently owned by this batch for (base, bytes)
-    u16 hits;    // repeated single-page acquires observed in this pass
 };
 
 struct PtPinBatch {
@@ -350,7 +349,7 @@ inline void pt_pin_batch_release(PtPinBatch* b, u64 pbase, u64 pbytes, UnpinFn&&
                 unpin(b->entries[slot].base, b->entries[slot].bytes, b->entries[slot].credits);
         }
     }
-    b->entries[slot] = {pbase, pbytes, 1, 0};
+    b->entries[slot] = {pbase, pbytes, 1};
 }
 
 template <typename UnpinFn>
@@ -359,8 +358,6 @@ inline void pt_pin_batch_note_acquired(PtPinBatch* b, u64 pbase, u64 pbytes, u32
     u32 idx = pt_pin_batch_find(b, pbase, pbytes);
     if (idx < PT_PIN_BATCH_SLOTS) {
         PtPinBatchEntry& e = b->entries[idx];
-        if (pbytes == PT_PAGE_SIZE && e.hits < 0xFFFFu)
-            e.hits++;
         if (extra_credits) {
             u64 total = (u64)e.credits + extra_credits;
             if (total <= PT_PIN_CREDIT_MAX) {
@@ -397,5 +394,5 @@ inline void pt_pin_batch_note_acquired(PtPinBatch* b, u64 pbase, u64 pbytes, u32
         unpin(pbase, pbytes, extra_credits - PT_PIN_CREDIT_MAX);
         extra_credits = PT_PIN_CREDIT_MAX;
     }
-    b->entries[slot] = {pbase, pbytes, extra_credits, (u16)(pbytes == PT_PAGE_SIZE ? 1 : 0)};
+    b->entries[slot] = {pbase, pbytes, extra_credits};
 }
