@@ -477,13 +477,14 @@ static bool prepare_build(BvhBuilder* self, ConsoleCommandList* list,
         u64 copy;
         if (!scratch(list, t.VertexCount * 12ull, 16, &copy) ||
             !rt_vertices_record(list->desktop, src, (u32)t.VertexBuffer.StrideInBytes, kind, t.VertexCount,
-                                copy)) {
+                                t.Transform3x4, copy)) {
             free(out->geometries);
             return false;
         }
         t.VertexBuffer.StartAddress = copy;
         t.VertexBuffer.StrideInBytes = 12;
         t.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+        t.Transform3x4 = 0;
         *pass_ran = true;
     }
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info;

@@ -35,6 +35,7 @@ add_executable(sludgemu_tests
     shader_ir_test.cpp
     shader_translate_ir_test.cpp
     indirect_check_test.cpp
+    rt_standin_test.cpp
     view_records_test.cpp
     placed_targets_test.cpp
     pad_script_test.cpp
@@ -109,6 +110,9 @@ sludge_shader(sludgemu_tests ../src/gpu/shaders/depth_plane.hlsl ps_main ps_6_0 
 sludge_shader(sludgemu_tests ../src/gpu/shaders/depth_plane.hlsl ps_main ps_6_0 depth_plane_floats_ps)
 sludge_shader(sludgemu_tests ../src/gpu/shaders/depth_plane_take.hlsl cs_main cs_6_0 depth_plane_take_steps_cs STEPS)
 sludge_shader(sludgemu_tests ../src/gpu/shaders/depth_plane_take.hlsl cs_main cs_6_0 depth_plane_take_floats_cs)
+sludge_shader(sludgemu_tests ../src/gpu/shaders/rt_instances.hlsl cs_main cs_6_0 rt_instances_cs)
+sludge_shader(sludgemu_tests ../src/gpu/shaders/rt_vertices.hlsl cs_main cs_6_0 rt_vertices_cs)
+sludge_shader(sludgemu_tests ../src/gpu/shaders/rt_nodes.hlsl cs_leaves cs_6_0 rt_leaves_cs)
 sludge_shader(sludgemu_tests shaders/indirect_test.hlsl cs_main cs_6_0 indirect_test_cs)
 sludge_shader(sludgemu_tests shaders/indirect_test.hlsl ms_main ms_6_5 indirect_test_ms)
 sludge_shader(sludgemu_tests shaders/indirect_test.hlsl vs_main vs_6_0 indirect_test_vs)
