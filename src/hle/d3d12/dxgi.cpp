@@ -78,8 +78,12 @@ static HRESULT WINAPI dxgi_output_get_display_mode_list_x(ConsoleDxgiObject*, DX
         return E_INVALIDARG;
     // 119.88 Hz modes report 119.
     u32 available = window_refresh_rate() >= 119 ? ARRAY_COUNT(k_rates) : 1;
-    if (modes && available > *count)
+    // As DXGI: a list too short for every mode gets what fits, and says there is more.
+    HRESULT result = S_OK;
+    if (modes && available > *count) {
         available = *count;
+        result = DXGI_ERROR_MORE_DATA;
+    }
     for (u32 i = 0; modes && i < available; i++) {
         modes[i] = {};
         modes[i].mode.Width = 3840;
@@ -90,7 +94,7 @@ static HRESULT WINAPI dxgi_output_get_display_mode_list_x(ConsoleDxgiObject*, DX
         modes[i].flags = presenter_display_vrr() ? 1 : 0;
     }
     *count = available;
-    return S_OK;
+    return result;
 }
 
 static const ConsoleEntry k_dxgi_device_impl[] = {

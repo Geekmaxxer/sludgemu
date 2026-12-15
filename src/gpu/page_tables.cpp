@@ -2120,8 +2120,9 @@ struct WorkCandidate {
     bool need_watch;
 };
 
-// Runs of one page that go up as a copy each; a page with more is written by one dispatch.
-#define PT_COPY_RUNS 16
+// Runs of one page that go up as a copy each; a page with more is written by one dispatch. The dispatch
+// stages the whole page and its bits (PAGE_WRITE_STAGED_BYTES), so a few short runs stay copies.
+#define PT_COPY_RUNS 64
 
 static Array<Upload> s_uploads; // under the page tables lock
 static Array<u64> s_deferred;   // units listed again for the next flush
@@ -2406,7 +2407,7 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
             flush_whole_run();
             // The staged dwords are the snapshot's from now on: read once, so both hold the same values.
             u32* snapshot = up.changed ? unit_of(up.key)->snapshot : nullptr;
-            bool dispatch = up.run_count > PT_COPY_RUNS; // only changed pages have that many
+            bool dispatch = snapshot && up.run_count > PT_COPY_RUNS; // only changed pages have that many
             for (u32 r = up.first_run; r < up.first_run + up.run_count; r++) {
                 u64 offset = (u64)s_runs.items[r].first * 4, size = (u64)s_runs.items[r].count * 4;
                 g_pt.counters.changed_dwords += size / 4;
@@ -2429,6 +2430,7 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
                 page_write_stage(g_pt.staging.mapped + at, snapshot, &s_runs.items[up.first_run], up.run_count);
                 page_write_record(list, pool->GetGPUVirtualAddress() + dst, g_pt.staging.address + at);
                 at += PAGE_WRITE_STAGED_BYTES;
+                used_wc = true;
             }
             g_pt.counters.changed_runs += up.run_count;
             g_pt.counters.changed_pages++;

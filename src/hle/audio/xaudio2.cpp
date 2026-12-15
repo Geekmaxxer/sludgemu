@@ -360,7 +360,11 @@ static HRESULT WINAPI create_engine(IXAudio2** out, u32 flags, XAUDIO2_PROCESSOR
         return E_INVALIDARG;
     *out = nullptr;
     IXAudio2* host = nullptr;
-    HRESULT hr = XAudio2Create(&host, flags, processor);
+    // Console flags and processor numbers name the console's engine options and cores: the host gets
+    // only the flags it knows and picks its own processor.
+    const u32 host_flags =
+        XAUDIO2_STOP_ENGINE_WHEN_IDLE | XAUDIO2_1024_QUANTUM | XAUDIO2_NO_VIRTUAL_AUDIO_CLIENT;
+    HRESULT hr = XAudio2Create(&host, flags & host_flags, XAUDIO2_DEFAULT_PROCESSOR);
     LOG_I("xaudio2", "XAudio2Create(flags 0x%x, processor 0x%x) -> 0x%08lx", flags, (u32)processor,
           (unsigned long)hr);
     if (SUCCEEDED(hr))

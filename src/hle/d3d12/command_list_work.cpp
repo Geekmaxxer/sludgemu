@@ -226,10 +226,10 @@ static DispatchPrepared prepare_dispatch(ConsoleCommandList* self, DeferredDispa
         return bind_pipeline(self, false, r.desktop, r.signature) ? DISPATCH_NOW : DISPATCH_SKIPPED;
     }
     if (a == PIPELINE_BUILDING) {
-        if (!list_bind_table_heaps(self, false)) {
-            self->skipped_draws++;
-            return DISPATCH_SKIPPED;
-        }
+        // Tables in two heaps of a type can't be judged before the programs say which they read:
+        // waited for like an unheld dispatch, so a table the programs don't read never skips it.
+        if (!list_bind_table_heaps(self, false))
+            return prepare(self, false) ? DISPATCH_NOW : DISPATCH_SKIPPED;
         *deferred = deferred_dispatch_capture(self, r);
         if (*deferred && self->table_unplaced) {
             deferred_dispatch_release(*deferred);
