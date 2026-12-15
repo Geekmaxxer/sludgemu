@@ -27,7 +27,9 @@ struct Presenter {
     IDXGISwapChain4* native_swap_chain; // aliases swap_chain unless Streamline supplies a proxy
     UINT swap_flags;
     bool tearing;
-    bool hdr; // the swap chain's color space is HDR10 instead of SDR
+    bool hdr;                           // the swap chain's color space is HDR10 instead of SDR
+    volatile bool vrr;                  // presenter_display_vrr
+    DXGI_FRAME_STATISTICS refresh_from; // where watch_refresh counts from
     u32 width;
     u32 height;
     ID3D12Resource* buffers[FRAME_COUNT];
@@ -337,6 +339,38 @@ static void set_output_hdr(Presenter* p, bool hdr) {
     LOG_I("present", "output is %s", hdr ? "HDR10" : "SDR");
 }
 
+// Windows has no query for variable refresh, but counts the display's refreshes: a fixed display makes its
+// mode's rate of them whatever is presented, a variable one fewer, following the frames.
+static void watch_refresh(Presenter* p) {
+    DXGI_FRAME_STATISTICS now;
+    if (FAILED(p->native_swap_chain->GetFrameStatistics(&now))) {
+        p->refresh_from = {}; // the counts start over (a mode change)
+        return;
+    }
+    DXGI_FRAME_STATISTICS from = p->refresh_from;
+    if (!from.SyncQPCTime.QuadPart) {
+        p->refresh_from = now;
+        return;
+    }
+    LARGE_INTEGER frequency;
+    QueryPerformanceFrequency(&frequency);
+    f64 seconds = (f64)(now.SyncQPCTime.QuadPart - from.SyncQPCTime.QuadPart) / (f64)frequency.QuadPart;
+    if (seconds < 0.5)
+        return;
+    p->refresh_from = now;
+    f64 limit = window_refresh_rate() * 0.9;
+    if ((now.PresentCount - from.PresentCount) / seconds >= limit)
+        return; // frames at the display's full rate look the same on both
+    bool vrr = (now.SyncRefreshCount - from.SyncRefreshCount) / seconds < limit;
+    if (vrr != p->vrr)
+        LOG_I("present", "the display's refresh rate is %s", vrr ? "variable" : "fixed");
+    p->vrr = vrr;
+}
+
+bool presenter_display_vrr() {
+    return g_presenter.vrr;
+}
+
 bool presenter_display_hdr(DisplayLuminance* out) {
     // A new factory: an older one keeps the outputs as they were when it was made.
     IDXGIFactory1* factory = nullptr;
@@ -632,6 +666,12 @@ u64 presenter_completed() {
     return fence ? fence->GetCompletedValue() : UINT64_MAX;
 }
 
+void presenter_signal_completed(u64 value, HANDLE event) {
+    ID3D12Fence* fence = g_presenter.fence;
+    if (!fence || FAILED(fence->SetEventOnCompletion(value, event)))
+        SetEvent(event);
+}
+
 // Counts the present's submission on the queue's slot, with `list` or nothing (a present dropped still
 // signals a number reserved for it: later numbers would otherwise complete before it).
 static void submit_present(ID3D12CommandQueue* queue, u32 slot, u64 number, ID3D12CommandList* list) {
@@ -738,6 +778,7 @@ u64 presenter_present(ID3D12CommandQueue* queue, u32 slot, u64 number, const Pre
         hr = p->swap_chain->Present(1, 0);
         if (FAILED(hr) && !gpu_device_lost(hr))
             LOG_E("present", "Present failed (0x%08lx)", (unsigned long)hr);
+        watch_refresh(p);
     } else {
         LOG_E("present", "presentation list failed to close (0x%08lx)", (unsigned long)hr);
         submit_present(queue, slot, number, nullptr);

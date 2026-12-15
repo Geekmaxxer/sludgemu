@@ -29,6 +29,9 @@ struct DisplayLuminance {
 };
 bool presenter_display_hdr(DisplayLuminance* out);
 
+// Whether the display refreshes as frames arrive (variable refresh rate), as seen over the last presents.
+bool presenter_display_vrr();
+
 // Draws `count` planes (bottom first) on `queue` after its earlier work and presents. The swap chain
 // is created on the first call's queue, which must be a direct queue. The drawing is a submission of the
 // queue's slot `slot` (gpu/gpu.h), counted like the queue's other work: retire points taken after it cover
@@ -40,6 +43,8 @@ u64 presenter_present(ID3D12CommandQueue* queue, u32 slot, u64 number, const Pre
 
 // How far the GPU has got through presents (see presenter_present); UINT64_MAX before the first.
 u64 presenter_completed();
+// Sets `event` once presenter_completed() reaches `value`, a value presenter_present returned.
+void presenter_signal_completed(u64 value, HANDLE event);
 // The swap chain's frame count. The overlay's backend ring is sized from this (its slot reuse
 // safety rests on the presenter's per-frame fence gate, see gpu/overlay.cpp).
 u32 presenter_frame_count();

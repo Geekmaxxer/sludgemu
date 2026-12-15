@@ -3,6 +3,7 @@
 
 #include <dxgi1_2.h>
 
+#include "gpu/presenter.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/d3d12_tables.h"
 #include "platform/window.h"
@@ -69,7 +70,7 @@ static HRESULT WINAPI dxgi_adapter_enum_outputs(ConsoleDxgiObject*, UINT index, 
 
 // Titles look for 120 and 40 Hz here before they set such a frame interval; both take a 120 Hz display.
 // The presenter scales to the window, so the display is a 4K one whatever the monitor's resolution.
-// Frames flip on a fixed timeline (frame_pacing.h): variable refresh isn't offered.
+// Variable refresh is offered while the display does it.
 static HRESULT WINAPI dxgi_output_get_display_mode_list_x(ConsoleDxgiObject*, DXGI_FORMAT format, UINT,
                                                           UINT* count, ConsoleModeDesc* modes) {
     static const u32 k_rates[] = {60, 120, 40};
@@ -86,6 +87,7 @@ static HRESULT WINAPI dxgi_output_get_display_mode_list_x(ConsoleDxgiObject*, DX
         modes[i].mode.RefreshRate = {k_rates[i], 1};
         modes[i].mode.Format = format;
         modes[i].mode.ScanlineOrdering = DXGI_MODE_SCANLINE_ORDER_PROGRESSIVE;
+        modes[i].flags = presenter_display_vrr() ? 1 : 0;
     }
     *count = available;
     return S_OK;

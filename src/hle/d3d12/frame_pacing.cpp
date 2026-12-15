@@ -52,6 +52,7 @@ struct FramePacer {
     u64 timeline_start;       // QPC time of interval 0
     u64 intervals_done;       // index of the next interval boundary (= current interval + 1)
     u64 last_origin_interval; // intervals_done at the last origin, so one origin per interval
+    bool vblank_missed;       // no frame was ready to flip at the last vblank
 
     u64 origins_fired;
     u64 tokens_issued;
@@ -109,14 +110,15 @@ static FrameToken pop_pending_locked() {
     return token;
 }
 
-// At a vblank: the oldest presented frame flips if the GPU has finished it (lock held).
-static void flip_pending_locked() {
+// The oldest presented frame flips if the GPU has finished it; returns whether one did (lock held).
+static bool flip_pending_locked() {
     if (!g_pacer.pending_count)
-        return;
+        return false;
     const PendingFlip& f = g_pacer.pending[g_pacer.pending_first];
     if (f.present_done && presenter_completed() < f.present_done)
-        return;
+        return false;
     flip_locked(pop_pending_locked());
+    return true;
 }
 
 // Origins may fire while fewer than `period` frames are between their start and the display.
@@ -145,9 +147,14 @@ static DWORD WINAPI scheduler_thread(void*) {
             SetEvent(g_pacer.ready[FRAME_EVENT_VBLANK]);
             if (g_pacer.events[FRAME_EVENT_VBLANK].enabled)
                 signal_event(FRAME_EVENT_VBLANK);
-            flip_pending_locked();
+            g_pacer.vblank_missed = !flip_pending_locked();
             // The origin of the new interval is due at boundary + offset; a pending one from the
             // previous interval that was withheld stays pending.
+        } else if (g_pacer.vblank_missed && presenter_display_vrr() && flip_pending_locked()) {
+            // The display refreshes for the late frame; the title's timeline stays as it is.
+            g_pacer.vblank_missed = false;
+            ReleaseSRWLockExclusive(&g_pacer.lock);
+            continue;
         } else if (now >= origin && g_pacer.last_origin_interval < g_pacer.intervals_done &&
                    g_pacer.origins_fired == g_pacer.tokens_issued && origin_allowed()) {
             // A withheld origin is not made up later: the next one comes at its regular offset.
@@ -381,6 +388,8 @@ void frame_on_present(FrameToken token, u64 present_done) {
         f.token = token;
         f.present_done = present_done;
         g_pacer.pending_count++;
+        if (presenter_display_vrr())
+            presenter_signal_completed(present_done, g_pacer.wakeup); // it may be late: see scheduler_thread
     }
     ReleaseSRWLockExclusive(&g_pacer.lock);
 }
