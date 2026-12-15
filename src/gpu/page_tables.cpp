@@ -3054,8 +3054,20 @@ static void make_eager(Unit* u, u64 key, const void* contents) {
     if (!view || !gpu_window_translate_escaped(page, MEM_PAGE_SIZE, true, &w))
         return;
     u32 slot = gpu_eager_add(page, view, offset, w.buffer, w.offset, !w.permanent ? w.buffer : nullptr, contents);
-    if (slot)
+    if (slot) {
         u->eager = (u16)slot;
+        return;
+    }
+    // Every slot is taken: the page the CPU left alone the longest gives its slot up. It is free once the
+    // work that may write that page is done, for this unit's next copy back.
+    u64 idle_key = 0;
+    u64 idle = gpu_eager_idle_page(EAGER_COPYBACKS_MS);
+    Unit* idle_unit = idle ? tiled_unit_at(idle, &idle_key) : nullptr;
+    if (idle_unit && idle_unit->eager) {
+        demote_eager(idle_unit);
+        if (idle_unit->flags & UNIT_CPU)
+            list_unit(idle_unit, idle_key);
+    }
 }
 
 static void on_taken(const void* addr) {
