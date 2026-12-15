@@ -101,18 +101,38 @@ using SpanList = SmallList<Span, 16>;
 // Fine-grained 512 KiB VA stripe locks decouple VirtualProtect from g_track.lock.
 #define PROTECT_STRIPE_SHIFT 19u
 #define PROTECT_STRIPE_SIZE  (1ull << PROTECT_STRIPE_SHIFT)
-#define PROTECT_STRIPES      256u
+#define PROTECT_STRIPES      512u
+#define PROTECT_MASK_WORDS   (PROTECT_STRIPES / 64u)
+
+enum InFlightKind : u8 {
+    IN_FLIGHT_RELAX = 1,
+    IN_FLIGHT_TIGHTEN = 2,
+    IN_FLIGHT_BOTH = 3,
+};
 
 struct alignas(64) ProtectStripeLock {
     SRWLOCK lock;
-    volatile long in_flight; // sync_va_runs calls currently pending or running on this stripe
+    volatile long in_flight_tighten; // tightening (LEVEL_READ / LEVEL_NONE) VirtualProtects in flight
+    volatile long in_flight_relax;   // relaxing (LEVEL_WRITE / give-back) VirtualProtects in flight
 };
 static ProtectStripeLock g_protect_locks[PROTECT_STRIPES];
-static volatile long g_any_protect_in_flight = 0;
+alignas(64) static volatile long g_any_tighten_in_flight = 0;
+alignas(64) static volatile long g_any_relax_in_flight = 0;
+
+static inline u32 protect_stripe_index(u64 block) {
+    return (u32)((block ^ (block >> 9)) & (PROTECT_STRIPES - 1));
+}
 
 static SRWLOCK* protect_stripe_lock(u64 va) {
-    return &g_protect_locks[(va >> PROTECT_STRIPE_SHIFT) & (PROTECT_STRIPES - 1)].lock;
+    return &g_protect_locks[protect_stripe_index(va >> PROTECT_STRIPE_SHIFT)].lock;
 }
+
+struct StripeTrack {
+    u16 single_stripe;
+    u8 count; // 0 = none, 1 = single_stripe only, 2 = multi (use mask)
+    u8 kind;  // InFlightKind
+    u64 mask[PROTECT_MASK_WORDS];
+};
 
 // Which watches cover a granule: chained hashing, nodes from a pool.
 struct GranuleNode {
@@ -171,6 +191,7 @@ static void record_track_prof(u32 client, u32 span_count, u32 live_count, u64 rl
 static ThreadSlot g_step_page[2];
 static ThreadSlot g_step_key[2];
 static ThreadSlot g_step_ip;
+static volatile long g_step_active = 0;
 #define TRAP_FLAG 0x100u // EFLAGS.TF: single-step
 
 void tracking_init() {
@@ -192,9 +213,12 @@ void tracking_init() {
     g_track.free_watch = g_track.free_node = g_track.va_free_node = NO_NODE;
     for (u32 i = 0; i < PROTECT_STRIPES; i++) {
         InitializeSRWLock(&g_protect_locks[i].lock);
-        g_protect_locks[i].in_flight = 0;
+        g_protect_locks[i].in_flight_tighten = 0;
+        g_protect_locks[i].in_flight_relax = 0;
     }
-    g_any_protect_in_flight = 0;
+    g_any_tighten_in_flight = 0;
+    g_any_relax_in_flight = 0;
+    g_step_active = 0;
     for (u32 i = 0; i < 2; i++) {
         g_step_page[i].init();
         g_step_key[i].init();
@@ -458,14 +482,15 @@ static const RangeSlot* range_of(u64 va) {
     return last;
 }
 
-static bool va_range_has_in_flight(u64 start, u64 end) {
+static bool va_range_has_in_flight(u64 start, u64 end, bool tighten) {
     u64 b0 = start >> PROTECT_STRIPE_SHIFT;
     u64 b1 = (end - 1) >> PROTECT_STRIPE_SHIFT;
     u64 limit = b0 + PROTECT_STRIPES;
     if (b1 >= limit)
         b1 = limit - 1;
     for (u64 b = b0; b <= b1; b++) {
-        if (g_protect_locks[b & (PROTECT_STRIPES - 1)].in_flight != 0)
+        const ProtectStripeLock& p = g_protect_locks[protect_stripe_index(b)];
+        if ((tighten ? p.in_flight_tighten : p.in_flight_relax) != 0)
             return true;
     }
     return false;
@@ -473,14 +498,14 @@ static bool va_range_has_in_flight(u64 start, u64 end) {
 
 // The addresses showing canonical pages [key, key + size), as runs, where ranges protect pages at
 // `level`; giving pages back (`give`), every range that took them. When `only_in_flight` is set, only
-// pushes runs touching a stripe with an in-flight VirtualProtect (handles multi-frame CANON_FRAME spans).
-// Range lock held, tracking lock held exclusively.
+// pushes runs touching a stripe with an in-flight VirtualProtect of the requested direction (handles
+// multi-frame CANON_FRAME spans). Range lock held, tracking lock held exclusively.
 static void add_addresses(u64 key, u64 size, u32 level, bool give, VaRunList* runs,
-                          bool only_in_flight = false) {
+                          bool only_in_flight = false, bool in_flight_tighten = true) {
     if (!size)
         return;
     auto maybe_push = [&](u64 start, u64 end, u64 canon_start, u64 range_va) {
-        if (only_in_flight && !va_range_has_in_flight(start, end))
+        if (only_in_flight && !va_range_has_in_flight(start, end, in_flight_tighten))
             return;
         const RangeSlot* s = range_of(range_va);
         if (s && (give ? takeable(s) : protects(s, level)))
@@ -513,29 +538,93 @@ static void add_addresses(u64 key, u64 size, u32 level, bool give, VaRunList* ru
     }
 }
 
+static inline void inc_stripe_in_flight(u32 s, u8 kind) {
+    if (kind & IN_FLIGHT_TIGHTEN)
+        InterlockedIncrement(&g_protect_locks[s].in_flight_tighten);
+    if (kind & IN_FLIGHT_RELAX)
+        InterlockedIncrement(&g_protect_locks[s].in_flight_relax);
+}
+
+static inline void dec_stripe_in_flight(u32 s, u8 kind) {
+    if (kind & IN_FLIGHT_TIGHTEN)
+        InterlockedDecrement(&g_protect_locks[s].in_flight_tighten);
+    if (kind & IN_FLIGHT_RELAX)
+        InterlockedDecrement(&g_protect_locks[s].in_flight_relax);
+}
+
 // Marks all stripes touched by `runs` as having a pending VirtualProtect while g_track.lock is still
 // held, so concurrent callers whose logical page level did not transition know to synchronize those
 // stripes before returning.
-static void mark_runs_in_flight(const VaRunList& runs, u64 stripe_mask[4]) {
-    stripe_mask[0] = stripe_mask[1] = stripe_mask[2] = stripe_mask[3] = 0;
-    if (!runs.count)
+static void mark_runs_in_flight(const VaRunList& runs, StripeTrack* track, InFlightKind kind) {
+    if (!runs.count) {
+        track->count = 0;
+        track->kind = 0;
         return;
-    u32 marked = 0;
+    }
+    if (runs.count == 1) {
+        const VaRun& r = runs.items[0];
+        u64 b0 = r.start >> PROTECT_STRIPE_SHIFT;
+        u64 b1 = (r.end - 1) >> PROTECT_STRIPE_SHIFT;
+        if (b0 == b1) {
+            u32 s = protect_stripe_index(b0);
+            track->single_stripe = (u16)s;
+            track->count = 1;
+            track->kind = (u8)kind;
+            inc_stripe_in_flight(s, (u8)kind);
+            if (kind & IN_FLIGHT_TIGHTEN)
+                InterlockedIncrement(&g_any_tighten_in_flight);
+            if (kind & IN_FLIGHT_RELAX)
+                InterlockedIncrement(&g_any_relax_in_flight);
+            return;
+        }
+    }
+    memset(track->mask, 0, sizeof(track->mask));
+    u32 marked = 0, first_s = 0;
     for (u32 i = 0; i < runs.count && marked < PROTECT_STRIPES; i++) {
         const VaRun& r = runs.items[i];
         u64 b0 = r.start >> PROTECT_STRIPE_SHIFT;
         u64 b1 = (r.end - 1) >> PROTECT_STRIPE_SHIFT;
         for (u64 b = b0; b <= b1 && marked < PROTECT_STRIPES; b++) {
-            u32 s = (u32)(b & (PROTECT_STRIPES - 1));
+            u32 s = protect_stripe_index(b);
             u64 bit = 1ull << (s & 63);
-            if (!(stripe_mask[s >> 6] & bit)) {
-                stripe_mask[s >> 6] |= bit;
-                InterlockedIncrement(&g_protect_locks[s].in_flight);
+            if (!(track->mask[s >> 6] & bit)) {
+                track->mask[s >> 6] |= bit;
+                inc_stripe_in_flight(s, (u8)kind);
+                if (!marked)
+                    first_s = s;
                 marked++;
             }
         }
     }
-    InterlockedIncrement(&g_any_protect_in_flight);
+    track->single_stripe = (u16)first_s;
+    track->count = marked == 1 ? 1 : 2;
+    track->kind = (u8)kind;
+    if (kind & IN_FLIGHT_TIGHTEN)
+        InterlockedIncrement(&g_any_tighten_in_flight);
+    if (kind & IN_FLIGHT_RELAX)
+        InterlockedIncrement(&g_any_relax_in_flight);
+}
+
+static void release_runs_in_flight(const StripeTrack& track) {
+    if (!track.count)
+        return;
+    if (track.count == 1) {
+        dec_stripe_in_flight(track.single_stripe, track.kind);
+    } else {
+        for (u32 w = 0; w < PROTECT_MASK_WORDS; w++) {
+            u64 bits = track.mask[w];
+            while (bits) {
+                unsigned long bit = 0;
+                _BitScanForward64(&bit, bits);
+                bits &= bits - 1;
+                dec_stripe_in_flight(w * 64 + (u32)bit, track.kind);
+            }
+        }
+    }
+    if (track.kind & IN_FLIGHT_TIGHTEN)
+        InterlockedDecrement(&g_any_tighten_in_flight);
+    if (track.kind & IN_FLIGHT_RELAX)
+        InterlockedDecrement(&g_any_relax_in_flight);
 }
 
 static int compare_runs(const void* a, const void* b) {
@@ -543,21 +632,60 @@ static int compare_runs(const void* a, const void* b) {
     return x < y ? -1 : x > y ? 1 : 0;
 }
 
-static u16 current_page_count_unlocked(const RangeSlot* s, u64 canon) {
-    if (canon & CANON_FRAME)
-        return *(const volatile u16*)&g_track.frame_counts[(canon & ~CANON_FRAME) / HOST_PAGE];
-    const u16* wc = *(const u16* volatile*)&s->watch_counts;
-    if (!wc)
-        return 0;
-    return *(const volatile u16*)&wc[(canon - (u64)s->info.base) / HOST_PAGE];
+static void sync_stripe_run_locked(const VaRun& p, u64 va_lo, const RangeSlot*& cur_range, u64& cur_lo,
+                                   u64& cur_hi, u32& cur_level) {
+    const RangeSlot* s = p.range;
+    bool is_frame = (p.canon_start & CANON_FRAME) != 0;
+    const volatile u16* counts = nullptr;
+    if (is_frame) {
+        counts = &g_track.frame_counts[(p.canon_start & ~CANON_FRAME) / HOST_PAGE];
+    } else {
+        const u16* wc = *(const u16* volatile*)&s->watch_counts;
+        if (wc)
+            counts = &wc[(p.canon_start - (u64)s->info.base) / HOST_PAGE];
+    }
+    bool can_take = takeable(s);
+    bool can_prot = protectable(s);
+    for (u64 va = va_lo; va < p.end; va += HOST_PAGE) {
+        u16 cnt = counts ? counts[(va - p.start) / HOST_PAGE] : 0;
+        u32 level = level_of(cnt);
+        bool ok = p.give ? can_take
+                         : (level == LEVEL_NONE ? can_take : can_prot || (can_take && level == LEVEL_WRITE));
+        if (!ok)
+            continue;
+        if (cur_range == s && cur_hi == va && cur_level == level) {
+            cur_hi = va + HOST_PAGE;
+            continue;
+        }
+        if (cur_range)
+            protect_va(cur_range, cur_lo, cur_hi, cur_level);
+        cur_range = s;
+        cur_lo = va;
+        cur_hi = va + HOST_PAGE;
+        cur_level = level;
+    }
 }
 
 // Synchronizes OS page protections for all collected VA runs to each page's current tracking level.
 // Called with g_mem.range_lock held and g_track.lock NOT held; serializes VirtualProtect per 512 KiB
 // VA stripe so concurrent threads racing on the same page always converge on the latest count.
-static void sync_va_runs(const VaRunList& raw_runs, const u64 stripe_mask[4]) {
+static void sync_va_runs(const VaRunList& raw_runs, const StripeTrack& track) {
     if (!raw_runs.count)
         return;
+    if (raw_runs.count == 1 && track.count == 1) {
+        SRWLOCK* stripe = &g_protect_locks[track.single_stripe].lock;
+        AcquireSRWLockExclusive(stripe);
+        const RangeSlot* cur_range = nullptr;
+        u64 cur_lo = 0, cur_hi = 0;
+        u32 cur_level = LEVEL_WRITE;
+        const VaRun& p = raw_runs.items[0];
+        sync_stripe_run_locked(p, p.start, cur_range, cur_lo, cur_hi, cur_level);
+        if (cur_range)
+            protect_va(cur_range, cur_lo, cur_hi, cur_level);
+        ReleaseSRWLockExclusive(stripe);
+        release_runs_in_flight(track);
+        return;
+    }
     VaRunList pieces;
     for (u32 i = 0; i < raw_runs.count; i++) {
         const VaRun& r = raw_runs.items[i];
@@ -590,7 +718,7 @@ static void sync_va_runs(const VaRunList& raw_runs, const u64 stripe_mask[4]) {
         u32 j = i + 1;
         while (j < pieces.count && (pieces.items[j].start >> PROTECT_STRIPE_SHIFT) == block)
             j++;
-        SRWLOCK* stripe = &g_protect_locks[block & (PROTECT_STRIPES - 1)].lock;
+        SRWLOCK* stripe = &g_protect_locks[protect_stripe_index(block)].lock;
         AcquireSRWLockExclusive(stripe);
         const RangeSlot* cur_range = nullptr;
         u64 cur_lo = 0, cur_hi = 0;
@@ -602,39 +730,14 @@ static void sync_va_runs(const VaRunList& raw_runs, const u64 stripe_mask[4]) {
                 continue;
             u64 va_lo = p.start < high_va ? high_va : p.start;
             high_va = p.end;
-            const RangeSlot* s = p.range;
-            for (u64 va = va_lo; va < p.end; va += HOST_PAGE) {
-                u64 canon = p.canon_start + (va - p.start);
-                u32 level = level_of(current_page_count_unlocked(s, canon));
-                if (!(p.give ? takeable(s) : protects(s, level)))
-                    continue;
-                if (cur_range == s && cur_hi == va && cur_level == level) {
-                    cur_hi = va + HOST_PAGE;
-                    continue;
-                }
-                if (cur_range)
-                    protect_va(cur_range, cur_lo, cur_hi, cur_level);
-                cur_range = s;
-                cur_lo = va;
-                cur_hi = va + HOST_PAGE;
-                cur_level = level;
-            }
+            sync_stripe_run_locked(p, va_lo, cur_range, cur_lo, cur_hi, cur_level);
         }
         if (cur_range)
             protect_va(cur_range, cur_lo, cur_hi, cur_level);
         ReleaseSRWLockExclusive(stripe);
         i = j;
     }
-    for (u32 w = 0; w < 4; w++) {
-        u64 bits = stripe_mask[w];
-        while (bits) {
-            unsigned long bit = 0;
-            _BitScanForward64(&bit, bits);
-            bits &= bits - 1;
-            InterlockedDecrement(&g_protect_locks[w * 64 + (u32)bit].in_flight);
-        }
-    }
-    InterlockedDecrement(&g_any_protect_in_flight);
+    release_runs_in_flight(track);
 }
 
 // Adds `delta` (+1 or -1) to the counts of a span's pages; pages whose count leaves or reaches zero
@@ -645,7 +748,7 @@ static void count_span(const Span& sp, int delta, VaRunList* runs) {
     if (!counts)
         return;
     u32 level = delta > 0 ? LEVEL_READ : LEVEL_WRITE;
-    bool check_in_flight = delta > 0 && g_any_protect_in_flight != 0;
+    bool check_in_flight = delta > 0 && g_any_tighten_in_flight != 0;
     u64 run_start = 0, run_end = 0;
     for (u64 key = sp.start; key < sp.end; key += HOST_PAGE) {
         u16* c = &counts[(key - sp.start) / HOST_PAGE];
@@ -653,7 +756,7 @@ static void count_span(const Span& sp, int delta, VaRunList* runs) {
         *c = (u16)(delta > 0 ? before + 1 : before - 1);
         if (level_of(before) == level_of(*c)) {
             if (check_in_flight)
-                add_addresses(key, HOST_PAGE, level_of(*c), false, runs, true);
+                add_addresses(key, HOST_PAGE, level_of(*c), false, runs, true, true);
             continue;
         }
         // Runs stay within a frame: the next frame can show elsewhere.
@@ -681,18 +784,19 @@ static void take_span(const Span& sp, bool take, u64* unchanged, VaRunList* runs
         *unchanged += (sp.end - sp.start) / HOST_PAGE;
         return;
     }
-    bool check_in_flight = g_any_protect_in_flight != 0;
+    bool check_in_flight = (take ? g_any_tighten_in_flight : g_any_relax_in_flight) != 0;
     u64 run_start = 0, run_end = 0;
+    long taken_delta = 0;
     for (u64 key = sp.start; key < sp.end; key += HOST_PAGE) {
         u16* c = &counts[(key - sp.start) / HOST_PAGE];
         if (((*c & TAKEN) != 0) == take) {
             *unchanged += 1;
             if (check_in_flight)
-                add_addresses(key, HOST_PAGE, take ? LEVEL_NONE : level_of(*c), !take, runs, true);
+                add_addresses(key, HOST_PAGE, take ? LEVEL_NONE : level_of(*c), !take, runs, true, take);
             continue;
         }
         *c = (u16)(take ? *c | TAKEN : *c & ~TAKEN);
-        take ? InterlockedIncrement(&g_track.taken) : InterlockedDecrement(&g_track.taken);
+        taken_delta += take ? 1 : -1;
         bool continues = run_end == key && ((key & CANON_FRAME) == 0 || (key & (MEM_PAGE_SIZE - 1)) != 0);
         if (continues) {
             run_end = key + HOST_PAGE;
@@ -703,6 +807,8 @@ static void take_span(const Span& sp, bool take, u64* unchanged, VaRunList* runs
         run_start = key;
         run_end = key + HOST_PAGE;
     }
+    if (taken_delta)
+        InterlockedAdd(&g_track.taken, taken_delta);
     if (run_end)
         add_addresses(run_start, run_end - run_start, take ? LEVEL_NONE : LEVEL_WRITE, !take, runs);
 }
@@ -978,7 +1084,8 @@ static void add_watch_locked(u64 base, u64 size, const Span* src_spans, Span* ow
         }
     }
     // Counted live before anything is protected: a fault on its pages is tracking's from then on.
-    InterlockedIncrement(&g_track.live);
+    if (g_track.live_count == 0)
+        InterlockedExchange(&g_track.live, 1);
     g_track.watches[id] = {base, size, stored_spans, inline_span, span_count, trap, client, NO_NODE, NO_NODE};
     g_track.live_count++;
     base_index_add(id);
@@ -1008,12 +1115,13 @@ static void end_watch(u32 id, ReportList* reports, VaRunList* runs) {
     w.next_free = g_track.free_watch;
     w.next_base = NO_NODE;
     g_track.free_watch = id;
-    InterlockedDecrement(&g_track.live);
+    if (g_track.live_count == 0)
+        InterlockedExchange(&g_track.live, 0);
 }
 
-// Ends the watches (not traps) covering canonical address `key`. Range lock held, tracking lock held
-// exclusively.
-static void end_watches_at(u64 key, ReportList* reports, VaRunList* runs) {
+// Ends the watches (not traps) covering canonical address `key`. Returns whether the page still has
+// active protection counts (i.e. store traps). Range lock held, tracking lock held exclusively.
+static bool end_watches_at(u64 key, ReportList* reports, VaRunList* runs) {
     u64 granule = key >> GRANULE_SHIFT;
     for (u32 n = g_track.buckets[granule_hash(granule)]; n != NO_NODE;) {
         const GranuleNode node = g_track.nodes[n];
@@ -1023,9 +1131,14 @@ static void end_watches_at(u64 key, ReportList* reports, VaRunList* runs) {
         const Watch& w = g_track.watches[node.watch];
         if (!w.trap && watch_covers(w, key)) {
             end_watch(node.watch, reports, runs);
+            const u16* c = page_count(key, false);
+            if (!c || !(*c & COUNT_MASK))
+                return false;
             n = g_track.buckets[granule_hash(granule)]; // the chain changed: look again
         }
     }
+    const u16* c = page_count(key, false);
+    return c && (*c & COUNT_MASK);
 }
 
 // Watches ended without a write, reported as dropped once no lock is held (tracking lock held to add).
@@ -1124,25 +1237,25 @@ static void watch_or_trap(const void* base, u64 size, bool trap, u32 client) {
     u32 count = spans.count;
     u64 t2 = prof ? prof_now_qpc() : 0;
     VaRunList runs;
-    u64 stripe_mask[4];
+    StripeTrack stripe_track;
     AcquireSRWLockExclusive(&g_track.lock);
     u64 t3 = prof ? prof_now_qpc() : 0;
     if (count) {
         if (find_watch(start, size, trap, client) == NO_NODE) {
             Span* owned = count > 1 ? spans.detach_heap() : nullptr;
             add_watch_locked(start, size, owned ? owned : spans.items, owned, count, trap, client, &runs);
-        } else if (g_any_protect_in_flight != 0) {
+        } else if (g_any_tighten_in_flight != 0) {
             for (u32 i = 0; i < count; i++)
                 add_addresses(spans.items[i].start, spans.items[i].end - spans.items[i].start, LEVEL_READ,
-                              false, &runs, true);
+                              false, &runs, true, true);
         }
     }
-    mark_runs_in_flight(runs, stripe_mask);
+    mark_runs_in_flight(runs, &stripe_track, IN_FLIGHT_TIGHTEN);
     u32 live_count = g_track.live_count;
     u64 t4 = prof ? prof_now_qpc() : 0;
     ReleaseSRWLockExclusive(&g_track.lock);
     u64 a0 = (prof && runs.count) ? prof_now_qpc() : 0;
-    sync_va_runs(runs, stripe_mask);
+    sync_va_runs(runs, stripe_track);
     u64 apply_ticks = a0 ? prof_now_qpc() - a0 : 0;
     ReleaseSRWLockShared(&g_mem.range_lock);
     if (prof)
@@ -1151,7 +1264,7 @@ static void watch_or_trap(const void* base, u64 size, bool trap, u32 client) {
 
 bool mem_write_watch_armed(const void* base, u64 size, u32 client) {
     AcquireSRWLockShared(&g_track.lock);
-    bool armed = !g_any_protect_in_flight && find_watch((u64)base, size, false, client) != NO_NODE;
+    bool armed = !g_any_tighten_in_flight && find_watch((u64)base, size, false, client) != NO_NODE;
     ReleaseSRWLockShared(&g_track.lock);
     return armed;
 }
@@ -1172,7 +1285,7 @@ static void end_armed(const void* base, u64 size, bool trap, u32 client) {
     AcquireSRWLockShared(&g_mem.range_lock);
     u64 t1 = prof ? prof_now_qpc() : 0;
     VaRunList runs;
-    u64 stripe_mask[4];
+    StripeTrack stripe_track;
     AcquireSRWLockExclusive(&g_track.lock);
     u64 t2 = prof ? prof_now_qpc() : 0;
     u32 span_count = 0;
@@ -1181,12 +1294,12 @@ static void end_armed(const void* base, u64 size, bool trap, u32 client) {
         span_count = g_track.watches[id].span_count;
         end_watch(id, nullptr, &runs);
     }
-    mark_runs_in_flight(runs, stripe_mask);
+    mark_runs_in_flight(runs, &stripe_track, IN_FLIGHT_RELAX);
     u32 live_count = g_track.live_count;
     u64 t3 = prof ? prof_now_qpc() : 0;
     ReleaseSRWLockExclusive(&g_track.lock);
     u64 a0 = (prof && runs.count) ? prof_now_qpc() : 0;
-    sync_va_runs(runs, stripe_mask);
+    sync_va_runs(runs, stripe_track);
     u64 apply_ticks = a0 ? prof_now_qpc() - a0 : 0;
     ReleaseSRWLockShared(&g_mem.range_lock);
     if (prof)
@@ -1222,17 +1335,17 @@ static bool take_or_give(const void* base, u64 size, bool take) {
     canonical_spans(s, start, end, &spans);
     u64 t2 = prof ? prof_now_qpc() : 0;
     VaRunList runs;
-    u64 stripe_mask[4];
+    StripeTrack stripe_track;
     AcquireSRWLockExclusive(&g_track.lock);
     u64 t3 = prof ? prof_now_qpc() : 0;
     for (u32 i = 0; i < spans.count; i++)
         take_span(spans.items[i], take, &unchanged, &runs);
-    mark_runs_in_flight(runs, stripe_mask);
+    mark_runs_in_flight(runs, &stripe_track, take ? IN_FLIGHT_TIGHTEN : IN_FLIGHT_RELAX);
     u32 live_count = g_track.live_count;
     u64 t4 = prof ? prof_now_qpc() : 0;
     ReleaseSRWLockExclusive(&g_track.lock);
     u64 a0 = (prof && runs.count) ? prof_now_qpc() : 0;
-    sync_va_runs(runs, stripe_mask);
+    sync_va_runs(runs, stripe_track);
     u64 apply_ticks = a0 ? prof_now_qpc() - a0 : 0;
     ReleaseSRWLockShared(&g_mem.range_lock);
     if (prof)
@@ -1359,7 +1472,7 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
 
     if (any_take || any_watch) {
         VaRunList runs;
-        u64 stripe_mask[4];
+        StripeTrack stripe_track;
         AcquireSRWLockExclusive(&g_track.lock);
         t3 = prof ? prof_now_qpc() : 0;
         if (any_take) {
@@ -1377,7 +1490,7 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
         }
         if (any_watch) {
             // Sub-pass B2: arm watches; pages already TAKEN emit no redundant LEVEL_READ runs.
-            bool check_in_flight = g_any_protect_in_flight != 0;
+            bool check_in_flight = g_any_tighten_in_flight != 0;
             for (u32 i = 0; i < count; i++) {
                 const PreparedOp& p = prep[i];
                 if (!p.valid || !p.watch || !p.span_count)
@@ -1388,7 +1501,7 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
                     if (check_in_flight) {
                         for (u32 k = 0; k < p.span_count; k++) {
                             const Span& sp = spans.items[p.span_first + k];
-                            add_addresses(sp.start, sp.end - sp.start, LEVEL_READ, false, &runs, true);
+                            add_addresses(sp.start, sp.end - sp.start, LEVEL_READ, false, &runs, true, true);
                         }
                     }
                     continue;
@@ -1397,13 +1510,13 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
                                  watch_client, &runs);
             }
         }
-        mark_runs_in_flight(runs, stripe_mask);
+        mark_runs_in_flight(runs, &stripe_track, IN_FLIGHT_TIGHTEN);
         live_count = g_track.live_count;
         t4 = prof ? prof_now_qpc() : 0;
         ReleaseSRWLockExclusive(&g_track.lock);
         if (runs.count) {
             u64 a0 = prof ? prof_now_qpc() : 0;
-            sync_va_runs(runs, stripe_mask);
+            sync_va_runs(runs, stripe_track);
             if (prof)
                 apply_ticks = prof_now_qpc() - a0;
         }
@@ -1421,7 +1534,7 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
 static bool page_taken(u64 key);
 
 void mem_end_write_watches(const void* base, u64 size) {
-    if ((!tracking_active() && !g_any_protect_in_flight) || !size)
+    if ((!tracking_active() && !g_any_relax_in_flight) || !size)
         return;
     ReportList reports;
     u64 start = (u64)base & ~(u64)(HOST_PAGE - 1), end = (u64)base + size;
@@ -1435,21 +1548,21 @@ void mem_end_write_watches(const void* base, u64 size) {
         SpanList spans;
         canonical_spans(s, start, end, &spans);
         VaRunList runs;
-        u64 stripe_mask[4];
+        StripeTrack stripe_track;
         AcquireSRWLockExclusive(&g_track.lock);
         if (g_track.live) {
             for (u32 i = 0; i < spans.count; i++) {
                 for (u64 key = spans.items[i].start; key < spans.items[i].end; key += HOST_PAGE) {
                     const u16* c = page_count(key, false);
                     if (c && (*c & COUNT_MASK))
-                        end_watches_at(key, &reports, &runs);
+                        (void)end_watches_at(key, &reports, &runs);
                 }
             }
         }
-        if (g_any_protect_in_flight != 0) {
+        if (g_any_relax_in_flight != 0) {
             for (u32 i = 0; i < spans.count; i++)
                 add_addresses(spans.items[i].start, spans.items[i].end - spans.items[i].start, LEVEL_WRITE,
-                              false, &runs, true);
+                              false, &runs, true, false);
         }
         if (g_track.taken) {
             for (u64 va = start; va < end; va += HOST_PAGE) {
@@ -1461,9 +1574,9 @@ void mem_end_write_watches(const void* base, u64 size) {
                 taken[taken_count++] = va;
             }
         }
-        mark_runs_in_flight(runs, stripe_mask);
+        mark_runs_in_flight(runs, &stripe_track, IN_FLIGHT_RELAX);
         ReleaseSRWLockExclusive(&g_track.lock);
-        sync_va_runs(runs, stripe_mask);
+        sync_va_runs(runs, stripe_track);
     }
     ReleaseSRWLockShared(&g_mem.range_lock);
     report_writes(reports);
@@ -1610,13 +1723,13 @@ void tracking_committed(const RangeSlot* s, u64 lo, u64 hi) {
 void tracking_mapping_changed(const u8* base, u64 size) {
     if (g_track.live) {
         VaRunList runs;
-        u64 stripe_mask[4];
+        StripeTrack stripe_track;
         AcquireSRWLockShared(&g_mem.range_lock);
         AcquireSRWLockExclusive(&g_track.lock);
         end_watches_reporting_in((u64)base, (u64)base + size, false, &runs);
-        mark_runs_in_flight(runs, stripe_mask);
+        mark_runs_in_flight(runs, &stripe_track, IN_FLIGHT_RELAX);
         ReleaseSRWLockExclusive(&g_track.lock);
-        sync_va_runs(runs, stripe_mask);
+        sync_va_runs(runs, stripe_track);
         ReleaseSRWLockShared(&g_mem.range_lock);
     }
     report_dropped(); // these, and those of a range just released
@@ -1625,7 +1738,7 @@ void tracking_mapping_changed(const u8* base, u64 size) {
 void tracking_range_released(RangeSlot* s) {
     if (g_track.live) {
         VaRunList runs;
-        u64 stripe_mask[4];
+        StripeTrack stripe_track;
         AcquireSRWLockExclusive(&g_track.lock);
         u64 base = (u64)s->info.base, end = base + s->info.size;
         end_watches_reporting_in(base, end, true, &runs);
@@ -1643,9 +1756,9 @@ void tracking_range_released(RangeSlot* s) {
                     end_watch(id, nullptr, &runs);
             }
         }
-        mark_runs_in_flight(runs, stripe_mask);
+        mark_runs_in_flight(runs, &stripe_track, IN_FLIGHT_RELAX);
         ReleaseSRWLockExclusive(&g_track.lock);
-        sync_va_runs(runs, stripe_mask);
+        sync_va_runs(runs, stripe_track);
     }
     if (s->watch_counts) {
         long taken = 0;
@@ -1740,11 +1853,17 @@ bool tracking_write_fault(EXCEPTION_POINTERS* ep, u64 addr, bool* was_taken, u32
     u64 page = addr & ~(u64)(HOST_PAGE - 1);
     ReportList reports;
     VaRunList runs;
-    u64 stripe_mask[4] = {};
+    StripeTrack stripe_track;
+    stripe_track.count = 0;
+    stripe_track.kind = 0;
     bool handled = false, trapped = false, is_taken = false, need_race_check = false;
     Report stores[MAX_REPORTS];
     u32 store_count = 0;
-    u64 stepped[2] = {g_step_page[0].get(), g_step_page[1].get()};
+    u64 stepped[2] = {0, 0};
+    if (g_step_active) {
+        stepped[0] = g_step_page[0].get();
+        stepped[1] = g_step_page[1].get();
+    }
     u64 stepped_now[2] = {0, 0};
     u64 first_step = stepped[0];
     bool known_step = false;
@@ -1762,10 +1881,9 @@ bool tracking_write_fault(EXCEPTION_POINTERS* ep, u64 addr, bool* was_taken, u32
         if (g_track.taken && page_taken(key)) {
             is_taken = true;
         } else if (page_protected(key)) {
-            end_watches_at(key, &reports, &runs);
+            trapped = end_watches_at(key, &reports, &runs);
             handled = true;
             // Only traps left: the store runs alone with the page writable (taken pages were handled above).
-            trapped = page_protected(key);
             if (trapped) {
                 known_step = first_step == page || stepped[1] == page;
                 if (!known_step && first_step && stepped[1]) {
@@ -1778,6 +1896,7 @@ bool tracking_write_fault(EXCEPTION_POINTERS* ep, u64 addr, bool* was_taken, u32
                             g_step_page[k].set(0);
                             g_step_key[k].set(0);
                         }
+                        InterlockedAdd(&g_step_active, -2);
                         finish_trapped_pages(done, done_keys, stepped_now, stores, &store_count, &runs);
                         first_step = 0;
                     } else {
@@ -1787,7 +1906,7 @@ bool tracking_write_fault(EXCEPTION_POINTERS* ep, u64 addr, bool* was_taken, u32
                     }
                 }
             }
-            mark_runs_in_flight(runs, stripe_mask);
+            mark_runs_in_flight(runs, &stripe_track, store_count ? IN_FLIGHT_BOTH : IN_FLIGHT_RELAX);
         } else {
             need_race_check = true;
         }
@@ -1807,7 +1926,7 @@ bool tracking_write_fault(EXCEPTION_POINTERS* ep, u64 addr, bool* was_taken, u32
     }
 
     if (runs.count)
-        sync_va_runs(runs, stripe_mask);
+        sync_va_runs(runs, stripe_track);
 
     if (trapped && handled) {
         // The store runs alone with the page writable (single-stepped); tracking_single_step
@@ -1822,6 +1941,7 @@ bool tracking_write_fault(EXCEPTION_POINTERS* ep, u64 addr, bool* was_taken, u32
             u32 k = first_step ? 1 : 0;
             g_step_page[k].set(page);
             g_step_key[k].set(key);
+            InterlockedIncrement(&g_step_active);
             if (!first_step)
                 g_step_ip.set(ep->ContextRecord->Rip);
         }
@@ -1915,6 +2035,8 @@ static void finish_trapped_pages(const u64* pages, const u64* keys, const u64* n
 }
 
 bool tracking_single_step(EXCEPTION_POINTERS* ep) {
+    if (!g_step_active)
+        return false;
     u64 pages[2] = {g_step_page[0].get(), g_step_page[1].get()};
     if (!pages[0])
         return false;
@@ -1924,23 +2046,28 @@ bool tracking_single_step(EXCEPTION_POINTERS* ep) {
     }
     u64 keys[2] = {g_step_key[0].get(), g_step_key[1].get()};
     ep->ContextRecord->EFlags &= ~TRAP_FLAG;
+    long cleared = 0;
     for (u32 k = 0; k < 2; k++) {
+        if (pages[k])
+            cleared++;
         g_step_page[k].set(0);
         g_step_key[k].set(0);
     }
+    if (cleared)
+        InterlockedAdd(&g_step_active, -cleared);
     // Protected again before the report, so a store the report doesn't see faults.
     Report reports[MAX_REPORTS];
     u32 report_count = 0;
     VaRunList restore_runs;
-    u64 stripe_mask[4];
+    StripeTrack stripe_track;
     AcquireSRWLockShared(&g_mem.range_lock);
     u64 now[2];
     step_pages_now(pages, now);
     AcquireSRWLockShared(&g_track.lock);
     finish_trapped_pages(pages, keys, now, reports, &report_count, &restore_runs);
-    mark_runs_in_flight(restore_runs, stripe_mask);
+    mark_runs_in_flight(restore_runs, &stripe_track, IN_FLIGHT_TIGHTEN);
     ReleaseSRWLockShared(&g_track.lock);
-    sync_va_runs(restore_runs, stripe_mask);
+    sync_va_runs(restore_runs, stripe_track);
     ReleaseSRWLockShared(&g_mem.range_lock);
     for (u32 i = 0; i < report_count && g_track.store_listener; i++)
         g_track.store_listener(reports[i].base, reports[i].size);

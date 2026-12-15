@@ -3737,6 +3737,99 @@ static void test_concurrent_write_watches() {
     mem_physical_free(ph_pages, frames);
 }
 
+struct DirInFlightArg {
+    u8* fault_buf;
+    u32 pages;
+    u32 client;
+    volatile long* stop;
+};
+
+static DWORD WINAPI dir_inflight_fault_thread(void* param) {
+    DirInFlightArg* a = (DirInFlightArg*)param;
+    u32 i = 0;
+    while (!*a->stop) {
+        u8* p = a->fault_buf + (u64)(i % a->pages) * PAGE;
+        mem_watch_writes(p, PAGE, a->client);
+        *(volatile u64*)p = (u64)i + 1;
+        i++;
+    }
+    return 0;
+}
+
+static DWORD WINAPI dir_inflight_end_thread(void* param) {
+    DirInFlightArg* a = (DirInFlightArg*)param;
+    u32 i = 0;
+    while (!*a->stop) {
+        u8* p = a->fault_buf + (u64)(i % a->pages) * PAGE;
+        mem_end_write_watches(p, PAGE);
+        CHECK(page_writable(p));
+        i++;
+    }
+    return 0;
+}
+
+// Verifies directional in-flight stripe tracking: concurrent write-fault relaxations on unrelated
+// stripes never make mem_write_watch_armed() return false, and same-stripe watch/fault/end_watches
+// races always leave pages writable after mem_end_write_watches().
+static void test_directional_in_flight_stripes() {
+    const u32 kDirClientA = 0x54444931u;
+    const u32 kDirClientB = 0x54444932u;
+    const u32 fault_pages = 8;
+    MemAddressLimits limits = {};
+    u8* watch_buf = (u8*)mem_alloc_virtual(nullptr, PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, limits,
+                                           MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS, 0);
+    u8* fault_buf = (u8*)mem_alloc_virtual(nullptr, (u64)fault_pages * PAGE, MEM_RESERVE | MEM_COMMIT,
+                                           PAGE_READWRITE, limits, MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS, 0);
+    CHECK(watch_buf && fault_buf);
+    if (!watch_buf || !fault_buf)
+        return;
+    mem_prepare(watch_buf, PAGE);
+    mem_prepare(fault_buf, (u64)fault_pages * PAGE);
+    memset(watch_buf, 0, PAGE);
+    memset(fault_buf, 0, (u64)fault_pages * PAGE);
+
+    // 1. Steady armed watch on watch_buf while another thread continuously triggers relax faults on
+    //    fault_buf (which has no active tighten once watched -> faulted): mem_write_watch_armed()
+    //    must see armed=true and watch_buf must stay read-only until written.
+    u32 errors_before = log_error_count();
+    mem_watch_writes(watch_buf, PAGE, kDirClientA);
+    CHECK(mem_write_watch_armed(watch_buf, PAGE, kDirClientA));
+
+    volatile long stop = 0;
+    DirInFlightArg arg = {fault_buf, fault_pages, kDirClientB, &stop};
+    HANDLE fault_h = CreateThread(nullptr, 0, dir_inflight_fault_thread, &arg, 0, nullptr);
+    HANDLE end_h = CreateThread(nullptr, 0, dir_inflight_end_thread, &arg, 0, nullptr);
+    CHECK(fault_h != nullptr && end_h != nullptr);
+
+    u32 armed_hits = 0;
+    for (u32 i = 0; i < 4000; i++) {
+        if (mem_write_watch_armed(watch_buf, PAGE, kDirClientA))
+            armed_hits++;
+        if ((i & 255) == 0)
+            SwitchToThread();
+    }
+    InterlockedExchange(&stop, 1);
+    WaitForSingleObject(fault_h, INFINITE);
+    WaitForSingleObject(end_h, INFINITE);
+    CloseHandle(fault_h);
+    CloseHandle(end_h);
+
+    CHECK(armed_hits > 0);
+    CHECK(!page_writable(watch_buf));
+    *(volatile u64*)watch_buf = 0x123456789abcdef0ull;
+    CHECK(page_writable(watch_buf));
+    CHECK(*(const volatile u64*)watch_buf == 0x123456789abcdef0ull);
+    CHECK(!mem_write_watch_armed(watch_buf, PAGE, kDirClientA));
+
+    mem_end_write_watches(fault_buf, (u64)fault_pages * PAGE);
+    for (u32 p = 0; p < fault_pages; p++)
+        CHECK(page_writable(fault_buf + (u64)p * PAGE));
+    CHECK(log_error_count() == errors_before);
+
+    CHECK(mem_release(watch_buf));
+    CHECK(mem_release(fault_buf));
+}
+
 void test_xapu_decode();
 void test_xapu_convert();
 void test_xdsp();
@@ -3836,6 +3929,7 @@ int main(int argc, char** argv) {
     test_bound_physical_block();
     test_backing_alias_preserves_watch();
     test_concurrent_write_watches();
+    test_directional_in_flight_stripes();
     test_device_writes();
     test_shared_tiles();
     test_tile_classes();
