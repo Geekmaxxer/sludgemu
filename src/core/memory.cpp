@@ -2231,7 +2231,7 @@ static u32 collect_copy_runs(const u8* start_ptr, const u8** at_io, const u8* en
                         }
                         at = p_stop;
                         direct_bytes += chunk;
-                        if (direct_bytes >= MiB(4)) {
+                        if (direct_bytes >= MiB(1)) {
                             full = true;
                             break;
                         }
@@ -2282,7 +2282,7 @@ static u32 collect_copy_runs(const u8* start_ptr, const u8** at_io, const u8* en
                         }
                         at = p_stop;
                         direct_bytes += chunk;
-                        if (direct_bytes >= MiB(4)) {
+                        if (direct_bytes >= MiB(1)) {
                             full = true;
                             break;
                         }

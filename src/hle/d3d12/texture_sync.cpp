@@ -1,6 +1,5 @@
 #include "hle/d3d12/texture_sync.h"
 
-#include <intrin.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -405,6 +404,11 @@ static struct {
     u32 compact_pending_entry;
     GpuListPool compact_lists;
 } g_sync = {SRWLOCK_INIT};
+
+// The mapping epoch as now: caches keyed on it are valid while it hasn't moved.
+static inline u32 map_epoch_now() {
+    return (u32) * (const volatile long*)&g_sync.map_epoch;
+}
 
 static MemWatchTakeOp* s_watch_ops; // under g_sync.lock
 static u32 s_watch_ops_cap;
@@ -2112,7 +2116,8 @@ struct LinearPlan {
     u8 direct_fail; // layout-invariant failure: 0 (ok), 1 (dim/array), 2 (fmt), 3 (layout), 5 (swizzle/pitch)
     bool staged_ok; // all mips valid for plan_staged_linear
     bool strip_eligible; // layout.mip_levels == 1 && first_mip == 0 && staged_ok
-    // Permanent physical chunk window cache (ONLY when window.permanent == true — NEVER private own_heap!):
+    // Translation through a permanent physical chunk window, cached because those windows live as long
+    // as the process. Private windows can be replaced, so they are looked up again on every upload.
     ID3D12Resource* perm_buffer;
     u64 perm_offset;
     u32 perm_map_epoch;
@@ -2257,7 +2262,7 @@ static bool plan_copy_from_title_memory(SyncEntry& e, u64 size, u32 cur_map_epoc
                 if (window.available >= size) {
                     have_window = true;
                     if (window.permanent && cur_win_gen &&
-                        (u32) * (const volatile long*)&g_sync.map_epoch == cur_map_epoch &&
+                        map_epoch_now() == cur_map_epoch &&
                         gpu_window_generation() == cur_win_gen) {
                         lp->perm_buffer = window.buffer;
                         lp->perm_offset = window.offset;
@@ -2276,7 +2281,7 @@ static bool plan_copy_from_title_memory(SyncEntry& e, u64 size, u32 cur_map_epoc
             return fail(4); // not one block of memory for the GPU
         }
         if (!is_pt && cur_map_epoch && cur_win_gen &&
-            (u32) * (const volatile long*)&g_sync.map_epoch == cur_map_epoch &&
+            map_epoch_now() == cur_map_epoch &&
             gpu_window_generation() == cur_win_gen) {
             lp->has_open_window = true;
             lp->perm_map_epoch = cur_map_epoch;
@@ -2303,12 +2308,8 @@ static bool plan_copy_from_title_memory(SyncEntry& e, u64 size, u32 cur_map_epoc
             }
         }
     }
-    ID3D12Resource* texture = *(ID3D12Resource* const volatile*)&r->texture;
-    _ReadBarrier();
-    if (!texture) {
-        u64 unused;
-        texture = console_resource_desktop(r, &unused, GPU_READ);
-    }
+    u64 unused;
+    ID3D12Resource* texture = console_resource_desktop(r, &unused, GPU_READ);
     if (!texture || sources->count + 2 >= TEXTURE_UPLOAD_SOURCES) {
         release_win();
         return fail(6);
@@ -4334,7 +4335,9 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
         u64 mapped_bm[TILE_BITMAP_WORDS];
         const u64* bm_ptr = nullptr;
         bool mapped, any_mapped;
-        u32 cur_map_epoch = (u32) * (const volatile long*)&g_sync.map_epoch;
+        // The epoch moves after a mapping change is visible, so this cache can answer "all mapped" for
+        // one pass after an unmap; the MAP mark that follows every bump loads the texture again then.
+        u32 cur_map_epoch = map_epoch_now();
         if (cur_map_epoch && e.all_mapped_epoch == cur_map_epoch) {
             mapped = true;
             any_mapped = true;
@@ -4343,14 +4346,14 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
             mapped = mapped_count == bm_pages;
             any_mapped = mapped_count != 0;
             bm_ptr = mapped_bm;
-            if (mapped && cur_map_epoch && (u32) * (const volatile long*)&g_sync.map_epoch == cur_map_epoch)
+            if (mapped && cur_map_epoch && map_epoch_now() == cur_map_epoch)
                 e.all_mapped_epoch = cur_map_epoch;
             else
                 e.all_mapped_epoch = 0;
         } else {
             mapped = mem_is_mapped((const void*)e.start, e_size);
             any_mapped = mapped || mem_any_mapped((const void*)e.start, e_size);
-            if (mapped && cur_map_epoch && (u32) * (const volatile long*)&g_sync.map_epoch == cur_map_epoch)
+            if (mapped && cur_map_epoch && map_epoch_now() == cur_map_epoch)
                 e.all_mapped_epoch = cur_map_epoch;
             else
                 e.all_mapped_epoch = 0;
@@ -4483,12 +4486,8 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
             continue;
         }
         u64 t_res = prof ? prof_now_qpc() : 0;
-        ID3D12Resource* texture = *(ID3D12Resource* const volatile*)&e.resource->texture;
-        _ReadBarrier();
-        if (!texture) {
-            u64 unused;
-            texture = console_resource_desktop(e.resource, &unused, GPU_READ);
-        }
+        u64 unused;
+        ID3D12Resource* texture = console_resource_desktop(e.resource, &unused, GPU_READ);
         if (!texture) {
             if (prof)
                 scan_res += prof_now_qpc() - t_res;
