@@ -71,7 +71,7 @@ static bool blob_is(const wchar_t* dir, const char* container, const char* name,
 void test_game_save() {
     wchar_t temp[MAX_PATH], saves[SAVE_PATH_MAX];
     GetTempPathW(MAX_PATH, temp);
-    _snwprintf(saves, SAVE_PATH_MAX, L"\\\\?\\%ssludgemu_save_test_%lu\\", temp, GetCurrentProcessId());
+    _snwprintf(saves, SAVE_PATH_MAX, L"\\\\?\\%ssludgemu_save_test_%lu", temp, GetCurrentProcessId());
     remove_tree(saves);
     CreateDirectoryW(saves, nullptr);
 
@@ -86,7 +86,7 @@ void test_game_save() {
     wchar_t root[SAVE_PATH_MAX];
     CHECK(save_open_provider(saves, 0x0009000000000001ull, "", root, SAVE_PATH_MAX));
     wchar_t expected_root[SAVE_PATH_MAX];
-    _snwprintf(expected_root, SAVE_PATH_MAX, L"%s0009000000000001\\default\\", saves);
+    _snwprintf(expected_root, SAVE_PATH_MAX, L"%s\\0009000000000001\\default\\", saves);
     CHECK(wcscmp(root, expected_root) == 0);
 
     // Folder names: the readable part, '~', then FNV-1a 64 of the exact name.
