@@ -853,15 +853,18 @@ static bool fill_descriptor_slot(ConsoleDescriptorHeap* heap, u64 handle, u32 co
     return true;
 }
 
-bool console_descriptor_slots(u64 handle, u32 count, DescriptorSlot* out) {
-    bool ok = false;
+ConsoleDescriptorHeap* console_descriptor_heap(u64 handle) {
     u32 rslot = (GetCurrentThreadId() * 0x9E3779B1u) >> 26;
     InterlockedIncrement(&g_heaps_snap_readers[rslot].count); // a full barrier: the load below comes after
     const HeapSnapshot* snap = g_heaps_snap;
     ConsoleDescriptorHeap* heap = snap ? snapshot_heap_holding(snap, handle) : nullptr;
     InterlockedDecrement(&g_heaps_snap_readers[rslot].count);
-    if (heap)
-        ok = fill_descriptor_slot(heap, handle, count, out);
+    return heap;
+}
+
+bool console_descriptor_slots(u64 handle, u32 count, DescriptorSlot* out) {
+    ConsoleDescriptorHeap* heap = console_descriptor_heap(handle);
+    bool ok = heap && fill_descriptor_slot(heap, handle, count, out);
     if (!ok)
         LOG_E("d3d12", "descriptor handle 0x%llx (+%u) is not inside a live descriptor heap", handle, count);
     return ok;

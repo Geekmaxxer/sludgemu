@@ -239,8 +239,9 @@ enum RootArgKind : u8 {
 struct RootArgs {
     ConsoleRootSignature* signature;
     RootArgKind kind[ROOT_MAX_PARAMETERS];
-    u64 value[ROOT_MAX_PARAMETERS];     // table handle or GPU address
-    u32 constants[ROOT_MAX_PARAMETERS]; // root constants, at each parameter's constant_offset
+    u64 value[ROOT_MAX_PARAMETERS];                   // table's slot in `heap`, or GPU address
+    ConsoleDescriptorHeap* heap[ROOT_MAX_PARAMETERS]; // tables: the heap holding them
+    u32 constants[ROOT_MAX_PARAMETERS];               // root constants, at each parameter's constant_offset
 };
 
 // Root arguments as the desktop list gets them before a draw or dispatch: the user data image translated
@@ -262,7 +263,8 @@ struct UserData {
 // Everything a command list has set that later commands depend on. When a list is split, the new
 // desktop list starts from scratch and gets this state again.
 struct ListState {
-    ConsoleDescriptorHeap* heaps[2]; // bound shader-visible heaps: views, samplers
+    ConsoleDescriptorHeap* heaps[2];       // shader-visible heaps on the desktop list: views, samplers
+    ConsoleDescriptorHeap* title_heaps[2]; // the ones the title bound (see list_bind_table_heaps)
     RootArgs graphics;
     RootArgs compute;
     bool user_data_dirty[2];       // graphics, compute: root arguments changed since the last flush
@@ -873,6 +875,9 @@ HRESULT console_create_descriptor_heap(ConsoleDevice* device, const D3D12_DESCRI
 // unordered access texture, 'b' buffer view, 'w' unordered access buffer view, 'c' constant buffer the title
 // wrote). False for empty slots, null views, samplers and slots holding data.
 bool console_descriptor_target(const ConsoleDescriptorHeap* heap, u32 slot, u64* address, char* kind);
+
+// The live heap holding a console CPU or GPU handle, or nullptr.
+ConsoleDescriptorHeap* console_descriptor_heap(u64 handle);
 
 // Finds where `count` descriptors starting at a console CPU or GPU handle live. False (logged) if
 // they are not all inside one live heap and within what its desktop mirror holds.

@@ -8,12 +8,15 @@
 // Console-only primitive topology: three corners per rectangle.
 #define CONSOLE_TOPOLOGY_RECT_LIST 17
 
-// The desktop handle for a console GPU descriptor handle in one of the list's bound heaps.
-bool list_gpu_descriptor(const ConsoleCommandList* list, u64 handle, D3D12_GPU_DESCRIPTOR_HANDLE* out);
+// The desktop handle for a console GPU descriptor handle, whose heap is bound on the desktop list.
+bool list_gpu_descriptor(ConsoleCommandList* self, u64 handle, D3D12_GPU_DESCRIPTOR_HANDLE* out);
 
-// The desktop CPU-only handle for `count` console descriptors starting at `handle`.
-// A console shader-visible descriptor's index in the bound heaps (desktop and console heaps match).
-bool list_descriptor_index(const ConsoleCommandList* list, u64 handle, u32* out);
+// Before a draw (`graphics`) or dispatch: binds the heaps holding the tables its programs read. Console
+// tables work whichever heaps are bound, desktop ones only in those. The title's own heaps stay for
+// work without tables, which can index them. False when the tables are in more heaps than desktop lists
+// can have bound: the work is skipped.
+bool list_bind_table_heaps(ConsoleCommandList* self, bool graphics);
+
 // The list's root arguments for draws (`graphics`) or dispatches, as they are now. Places and mirrors the
 // tables they name, and notes them for mirroring again at submission.
 void list_build_user_data(ConsoleCommandList* self, bool graphics, UserData* out);
@@ -21,6 +24,7 @@ void list_build_user_data(ConsoleCommandList* self, bool graphics, UserData* out
 void list_emit_user_data(ID3D12GraphicsCommandList8* list, bool graphics, const UserData& u);
 // Root arguments to the desktop list as user data, if they changed.
 void list_flush_user_data(ConsoleCommandList* self, bool graphics);
+// The desktop CPU-only handle for `count` console descriptors starting at `handle`.
 bool list_cpu_descriptor(u64 handle, u32 count, D3D12_CPU_DESCRIPTOR_HANDLE* out);
 
 // Translates a title GPU address range to a desktop GPU virtual address using the list's window span cache.
