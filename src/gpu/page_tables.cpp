@@ -1,5 +1,6 @@
 #include "gpu/page_tables.h"
 
+#include <intrin.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -235,6 +236,8 @@ static struct {
     u32 frame_count;
     Array<SectionUnits> sections; // sorted by base
     u64* tile_owner;              // per pool tile: the key of the unit holding it
+    volatile u16* tile_write_4k;  // per pool tile: mirrors Unit::write_4k for lock-free partial-write checks
+    volatile LONG64 tile_reuse_seq; // even/odd seqlock around tile_write_4k clearing in free_unit_tile
     // Work for the next submission.
     WatchMap watched; // address of each armed watch -> its unit's key
     Array<u64> work;  // unit keys (UNIT_LISTED)
@@ -611,6 +614,9 @@ static void free_unit_tile(Unit* u) {
     g_pt.freed_tiles.push(u->tile); // still mapped until the next flush (release_freed_tiles)
     if (g_pt.tile_owner[u->tile] & FRAME_KEY)
         g_pt.frame_tiles -= GPU_TILE_SIZE;
+    InterlockedIncrement64(&g_pt.tile_reuse_seq); // odd: clearing tile_write_4k
+    g_pt.tile_write_4k[u->tile] = 0;
+    InterlockedIncrement64(&g_pt.tile_reuse_seq); // even: stable
     g_pt.tile_owner[u->tile] = 0;
     u->tile = GPU_NO_TILE;
     g_pt.tiles -= GPU_TILE_SIZE;
@@ -620,18 +626,7 @@ static void free_unit_tile(Unit* u) {
 // req_va+req_size). `req_size == 0` means the caller doesn't know the byte span (e.g. stale re-resolve) ->
 // full 64 KiB mask.
 static inline u16 subpage_mask_4k(u64 page_va, u64 req_va, u64 req_size) {
-    if (!req_size)
-        return 0xFFFFu;
-    u64 lo = req_va > page_va ? req_va - page_va : 0;
-    u64 req_end = req_va + req_size;
-    u64 page_end = page_va + MEM_PAGE_SIZE;
-    u64 hi = req_end < page_end ? req_end - page_va : MEM_PAGE_SIZE;
-    if (hi <= lo)
-        return 0;
-    u32 h0 = (u32)(lo >> 12);
-    u32 h1 = (u32)((hi - 1) >> 12);
-    u32 bits = h1 - h0 + 1;
-    return bits >= 16 ? 0xFFFFu : (u16)(((1u << bits) - 1u) << h0);
+    return pt_subpage_mask_4k(page_va, req_va, req_size);
 }
 
 static void give_subpages(u64 va, u16 mask) {
@@ -660,6 +655,10 @@ static void mark_writable(Unit* u, u64 key, u16 mask) {
     bool was_writable = (u->flags & UNIT_WRITABLE) != 0;
     u16 prev_mask = u->write_4k;
     u->write_4k |= mask;
+    if (u->tile != GPU_NO_TILE) {
+        _WriteBarrier();
+        g_pt.tile_write_4k[u->tile] = u->write_4k;
+    }
     if (was_writable && u->write_4k == prev_mask)
         return;
     u->flags |= UNIT_WRITABLE;
@@ -840,6 +839,37 @@ static bool page_ready_fast(u32 entry, GpuAccess access) {
     return access == GPU_READ || !(entry & PT_ENTRY_PARTIAL_WRITE);
 }
 
+// Lock-free fast-path check for a bounded request [req_va, req_va + req_size):
+// for PARTIAL_WRITE tiles on GPU_WRITE, verifies via tile_reuse_seq seqlock that the tile's
+// mirrored write_4k mask already covers all 4 KiB sub-pages touched in `page`, avoiding g_pt.lock.
+static inline bool page_ready_fast_at(const volatile u32* entries, u32 page, u32 entry, GpuAccess access,
+                                      u64 segment_base, u64 req_va, u64 req_size) {
+    if (!page_ready(entry, access))
+        return false;
+    if (access == GPU_READ || !(entry & PT_ENTRY_PARTIAL_WRITE))
+        return true;
+    u32 tile = pt_entry_tile(entry);
+    if (tile >= g_pt.entries.tiles)
+        return false;
+    u64 page_va = segment_base + ((u64)page << MEM_PAGE_SHIFT);
+    u16 need = pt_subpage_mask_4k(page_va, req_va, req_size);
+    if (!need)
+        return false;
+    LONG64 seq1 = *(const volatile LONG64*)&g_pt.tile_reuse_seq;
+    if (seq1 & 1)
+        return false;
+    _ReadBarrier();
+    if (entries[page] != entry)
+        return false;
+    _ReadBarrier();
+    u16 w4k = g_pt.tile_write_4k[tile];
+    if ((w4k & need) != need)
+        return false;
+    _ReadBarrier();
+    LONG64 seq2 = *(const volatile LONG64*)&g_pt.tile_reuse_seq;
+    return seq2 == seq1;
+}
+
 static bool translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, bool* out_page_table,
                       bool reads_window, bool escape_window, bool pin_view = false,
                       bool* out_pt_pinned = nullptr, bool route_pin = false);
@@ -929,8 +959,8 @@ bool gpu_page_tables_view_pin(u64 address, u64 size) {
     return true;
 }
 
-void gpu_page_tables_view_unpin(u64 address, u64 size) {
-    if (!g_pt.live)
+void gpu_page_tables_view_unpin_n(u64 address, u64 size, u32 count) {
+    if (!g_pt.live || !count)
         return;
     size = size ? size : 1;
     u64 index = address >> PT_SEGMENT_SHIFT;
@@ -942,7 +972,58 @@ void gpu_page_tables_view_unpin(u64 address, u64 size) {
         return;
     u32 first = (u32)((address - segment_base) >> MEM_PAGE_SHIFT);
     u32 last = (u32)((address + size - 1 - segment_base) >> MEM_PAGE_SHIFT);
-    view_refs_add(g_pt.view_refs[index], (u32)index, first, last, -1);
+    view_refs_add(g_pt.view_refs[index], (u32)index, first, last, -(LONG)count);
+}
+
+void gpu_page_tables_view_unpin(u64 address, u64 size) {
+    gpu_page_tables_view_unpin_n(address, size, 1);
+}
+
+GpuPtFastKind gpu_page_tables_classify_fast(u64 address, u64 size, GpuAccess access, LONG pin_delta,
+                                            GpuAddress* out) {
+    if (!g_pt.live || !size)
+        return GPU_PT_FAST_UNKNOWN;
+    if (access == GPU_WRITE && !g_tracked_writes.get())
+        return GPU_PT_FAST_UNKNOWN;
+    u64 index = address >> PT_SEGMENT_SHIFT;
+    u64 segment_base = index << PT_SEGMENT_SHIFT;
+    if (index >= PT_MAX_SEGMENTS || address + size < address ||
+        address + size > segment_base + PT_SEGMENT_SIZE)
+        return GPU_PT_FAST_UNKNOWN;
+    Segment& s = g_pt.segments[index];
+    ID3D12Resource* seg_buf = *(ID3D12Resource* const volatile*)&s.buffer;
+    if (!seg_buf)
+        return GPU_PT_FAST_UNKNOWN;
+    u32 first = (u32)((address - segment_base) >> MEM_PAGE_SHIFT);
+    u32 last = (u32)((address + size - 1 - segment_base) >> MEM_PAGE_SHIFT);
+    const volatile u32* entries = g_pt.entries.segments[index];
+    bool ready = true, windowed = true;
+    for (u32 p = first; (ready || windowed) && p <= last; p++) {
+        u32 entry = entries[p];
+        ready = ready && page_ready_fast_at(entries, p, entry, access, segment_base, address, size);
+        windowed = windowed && (entry & PT_ENTRY_VALUE) == PT_ENTRY_WINDOW;
+    }
+    if (ready) {
+        if (pin_delta > 0) {
+            SegmentViewRefs* vr = g_pt.view_refs[index];
+            view_refs_add(vr, (u32)index, first, last, pin_delta);
+            for (u32 p = first; p <= last; p++) {
+                u32 entry = entries[p];
+                if (!page_ready_fast_at(entries, p, entry, access, segment_base, address, size)) {
+                    view_refs_add(vr, (u32)index, first, last, -pin_delta);
+                    return GPU_PT_FAST_UNKNOWN;
+                }
+            }
+        }
+        u64 offset = address - segment_base;
+        out->buffer = seg_buf;
+        out->offset = offset;
+        out->desktop_address = s.desktop_address + offset;
+        out->available = PT_SEGMENT_SIZE - offset;
+        out->permanent = true;
+        return GPU_PT_FAST_READY;
+    }
+    return windowed ? GPU_PT_FAST_WINDOW : GPU_PT_FAST_UNKNOWN;
 }
 
 bool gpu_page_tables_try_pin(u64 address, u64 size, GpuAccess access, GpuAddress* out) {
@@ -966,7 +1047,8 @@ bool gpu_page_tables_try_pin(u64 address, u64 size, GpuAccess access, GpuAddress
     view_refs_add(vr, (u32)index, first, last, 1);
     const volatile u32* entries = g_pt.entries.segments[index];
     for (u32 p = first; p <= last; p++) {
-        if (!page_ready_fast(entries[p], access)) {
+        u32 entry = entries[p];
+        if (!page_ready_fast_at(entries, p, entry, access, segment_base, address, size)) {
             view_refs_add(vr, (u32)index, first, last, -1);
             return false;
         }
@@ -1027,7 +1109,8 @@ static bool translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, 
         const volatile u32* entries = g_pt.entries.segments[index];
         for (u32 p = first; (ready || windowed) && p <= last; p++) {
             u32 entry = entries[p];
-            ready = ready && page_ready_fast(entry, access) && (!route_pin || (entry & PT_ENTRY_ROUTE_PIN));
+            ready = ready && page_ready_fast_at(entries, p, entry, access, segment_base, address, size) &&
+                    (!route_pin || (entry & PT_ENTRY_ROUTE_PIN));
             windowed = windowed && (entry & PT_ENTRY_VALUE) == PT_ENTRY_WINDOW;
         }
     }
@@ -1041,7 +1124,8 @@ static bool translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, 
             const volatile u32* entries = g_pt.entries.segments[index];
             for (u32 p = first; p <= last; p++) {
                 u32 entry = entries[p];
-                if (!page_ready_fast(entry, access) || (route_pin && !(entry & PT_ENTRY_ROUTE_PIN))) {
+                if (!page_ready_fast_at(entries, p, entry, access, segment_base, address, size) ||
+                    (route_pin && !(entry & PT_ENTRY_ROUTE_PIN))) {
                     fast_ok = false;
                     break;
                 }
@@ -3303,7 +3387,8 @@ void gpu_page_tables_init() {
     g_pt.frame_count = (u32)mem_physical_total_pages();
     g_pt.frames = (Unit*)calloc(g_pt.frame_count, sizeof(Unit));
     g_pt.tile_owner = (u64*)calloc((u64)GPU_TILE_MAX_HEAPS * GPU_TILE_HEAP_TILES, sizeof(u64));
-    if (!g_pt.frames || !g_pt.tile_owner ||
+    g_pt.tile_write_4k = (volatile u16*)calloc((u64)GPU_TILE_MAX_HEAPS * GPU_TILE_HEAP_TILES, sizeof(u16));
+    if (!g_pt.frames || !g_pt.tile_owner || !g_pt.tile_write_4k ||
         !page_entries_init(&g_pt.entries, GPU_TILE_MAX_HEAPS * GPU_TILE_HEAP_TILES))
         FATAL("out of memory for GPU page tables");
     for (u32 i = 0; i < g_pt.frame_count; i++)
