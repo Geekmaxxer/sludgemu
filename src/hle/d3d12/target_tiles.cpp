@@ -39,6 +39,7 @@ struct TargetTexture {
     u32 slices;                  // array slices of the desktop texture (1 for 3D textures)
     D3D12_BARRIER_LAYOUT layout; // the desktop texture was created in
     volatile long active;        // 1 once touched by GPU work or an active same-class sibling
+    bool srv_checked;            // SRV shown with no existing same-class shared tiles (re-checked on remap)
     bool stale;                  // tiles to resolve before the next submission
     bool initialized;            // resolved once (render target and depth: fresh regions discarded)
     bool resolved;               // resolved once: its keys are known
@@ -58,6 +59,7 @@ struct TargetTexture {
 static struct {
     SRWLOCK lock;
     bool enabled;
+    bool tier2_zero_reads;
     TargetTexture** entries; // sorted by start
     u32 count;
     u32 active_count;
@@ -115,9 +117,10 @@ static struct {
 
 #define ALIAS_KNOWN (1ull << 63)
 
-// Lock-free fast-path bitset of activated target IDs (for target_tiles_touch_id).
+// Lock-free fast-path bitsets of activated and SRV-checked target IDs.
 #define ACTIVE_ID_BITS 16384u
 static volatile long g_active_ids[ACTIVE_ID_BITS / 32];
+static volatile long g_srv_checked_ids[ACTIVE_ID_BITS / 32];
 // The single bit naming `id` in its bitset word.
 static long active_id_bit(u32 id) {
     return (long)(1u << (id % 32));
@@ -466,18 +469,47 @@ static u64 class_key(u64 key, u64 klass) {
     return h > 1 ? h : h + 2;
 }
 
+static bool ensure_scratch_keys(u32 count) {
+    if (g_targets.scratch_capacity >= count)
+        return true;
+    u64* grown = (u64*)realloc(g_targets.scratch_keys, count * sizeof(u64));
+    if (!grown)
+        return false;
+    g_targets.scratch_keys = grown;
+    g_targets.scratch_capacity = count;
+    return true;
+}
+
+// Whether any page under `t` already holds a shared tile of `t->klass` (including one awaiting
+// drop_unused at the next submission). Conservative true on OOM so contents are never missed.
+// Lock held exclusively.
+static bool has_live_class_tile_locked(const TargetTexture* t) {
+    if (!g_targets.shared.live)
+        return false;
+    u32 pages = (u32)(t->size >> MEM_PAGE_SHIFT);
+    if (pages > t->tile_count)
+        pages = t->tile_count;
+    if (!pages)
+        return false;
+    if (!ensure_scratch_keys(pages))
+        return true;
+    u64* keys = g_targets.scratch_keys;
+    shared_tile_keys(t->start, pages, keys);
+    for (u32 i = 0; i < pages; i++) {
+        if (keys[i] != SHARED_TILE_PRIVATE &&
+            shared_tile_exists(&g_targets.shared, class_key(keys[i], t->klass)))
+            return true;
+    }
+    return false;
+}
+
 // Gives each tile of `t` the tile of what its page shows now, and maps the ones that changed on the tile
 // queue. A new texture's regions without contents are discarded. Lock held.
 static void resolve(TargetTexture* t) {
     t->stale = false;
-    if (g_targets.scratch_capacity < t->tile_count) {
-        u64* grown = (u64*)realloc(g_targets.scratch_keys, t->tile_count * sizeof(u64));
-        if (!grown) {
-            LOG_E("d3d12", "out of memory resolving the tiles of a texture at 0x%llx", t->start);
-            return;
-        }
-        g_targets.scratch_keys = grown;
-        g_targets.scratch_capacity = t->tile_count;
+    if (!ensure_scratch_keys(t->tile_count)) {
+        LOG_E("d3d12", "out of memory resolving the tiles of a texture at 0x%llx", t->start);
+        return;
     }
     u64* keys = g_targets.scratch_keys;
     // Only whole pages of its own memory name tiles: the rest of a last partial page belongs to the next
@@ -634,6 +666,7 @@ static TargetTexture* make_texture(ConsoleResource* r, ID3D12Resource* texture, 
     t->standard_mips = standard;
     t->slices = slices;
     t->active = 0;
+    t->srv_checked = false;
     t->stale = false;
     t->resolved = false;
     t->alias_state = 0;
@@ -783,6 +816,27 @@ void target_tiles_touch_id(u32 id) {
     ReleaseSRWLockExclusive(&g_targets.lock);
 }
 
+void target_tiles_touch_srv_id(u32 id) {
+    if (!id)
+        return;
+    if (id < ACTIVE_ID_BITS && ((g_active_ids[id / 32] | g_srv_checked_ids[id / 32]) & active_id_bit(id)))
+        return;
+    AcquireSRWLockExclusive(&g_targets.lock);
+    TargetTexture* t = find_live(id);
+    if (t && !t->active && !t->srv_checked) {
+        if (!g_targets.tier2_zero_reads || has_live_class_tile_locked(t)) {
+            activate_locked(t);
+        } else {
+            // Publish `srv_checked` before the lock-free id bit (InterlockedOr is a full barrier)
+            // so any later on_mapping_changed sees srv_checked and re-checks newly mapped frames.
+            t->srv_checked = true;
+            if (ACTIVE_ID_BITS > t->id)
+                InterlockedOr(&g_srv_checked_ids[t->id / 32], active_id_bit(t->id));
+        }
+    }
+    ReleaseSRWLockExclusive(&g_targets.lock);
+}
+
 void target_tiles_remove(ConsoleResource* r) {
     TargetTexture* t = r->target;
     if (!t)
@@ -798,8 +852,11 @@ void target_tiles_remove(ConsoleResource* r) {
     }
     if (t->active)
         g_targets.active_count--;
-    if (ACTIVE_ID_BITS > t->id)
-        InterlockedAnd(&g_active_ids[t->id / 32], ~active_id_bit(t->id));
+    if (ACTIVE_ID_BITS > t->id) {
+        long mask = ~active_id_bit(t->id);
+        InterlockedAnd(&g_active_ids[t->id / 32], mask);
+        InterlockedAnd(&g_srv_checked_ids[t->id / 32], mask);
+    }
     if (t->stale) {
         t->stale = false;
         InterlockedDecrement(&g_targets.stale);
@@ -855,7 +912,14 @@ static void on_mapping_changed(const u8* base, u64 size) {
         TargetTexture* t = g_targets.entries[i - 1];
         if (t->start + g_targets.max_size <= start)
             break; // nothing starting this early reaches the change
-        if (!t->active || t->start + t->size <= start || t->stale)
+        if (t->start + t->size <= start)
+            continue;
+        if (!t->active) {
+            if (t->srv_checked && has_live_class_tile_locked(t))
+                activate_locked(t);
+            continue;
+        }
+        if (t->stale)
             continue;
         t->stale = true;
         InterlockedIncrement(&g_targets.stale);
@@ -1217,6 +1281,7 @@ void target_tiles_init() {
     gpu_device()->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &o, sizeof(o));
     if (o.ResourceHeapTier < D3D12_RESOURCE_HEAP_TIER_2)
         return;
+    g_targets.tier2_zero_reads = o.TiledResourcesTier >= D3D12_TILED_RESOURCES_TIER_2;
     // Mappings change on the tile queue, shared with the other reserved textures, so title work waits
     // for one queue; it is a direct queue, which discards of render target and depth textures need.
     g_targets.queue = gpu_tile_queue();

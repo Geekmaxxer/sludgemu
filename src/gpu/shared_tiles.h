@@ -32,6 +32,9 @@ struct SharedTileMap {
     u32 live;     // keys with a tile (unreferenced ones included)
 };
 
+// Whether `key` currently holds a tile (referenced or unreferenced until shared_tile_drop).
+bool shared_tile_exists(const SharedTileMap* m, u64 key);
+
 // Takes a reference to the tile of `key`: true with `*tile` if the key has one (unreferenced ones too);
 // false if not (the caller gets a tile and inserts it).
 bool shared_tile_ref(SharedTileMap* m, u64 key, u32* tile);

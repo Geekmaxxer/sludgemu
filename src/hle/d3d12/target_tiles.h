@@ -48,12 +48,17 @@ bool target_tiles_add(ConsoleResource* r, ID3D12Resource* texture, const D3D12_R
 // submission; also activates untouched same-class siblings at the same address. Lock-free once active.
 void target_tiles_touch(const ConsoleResource* r);
 void target_tiles_touch_id(u32 id);
+// SRV view show for target texture `id`: activates only if Tier 2+ NULL-tile zero reads aren't
+// supported or a same-class shared tile already exists under its pages (otherwise leaves it unmapped
+// so reads return deterministic zeros, re-checking on mapping changes). Lock-free once checked/active.
+void target_tiles_touch_srv_id(u32 id);
 
-// Whether showing/mirroring an image view of a target texture activates its tiles: SRV reads always
-// need the tiles mapped; UAV writes need them except on depth textures that lose UAV access (their
-// UAV views write whole-texture twins, and barrier twin copies touch on their own). No layout gate:
-// a texture created UNDEFINED is made in COMMON (see resource.cpp), and any layout can be shown
-// without a preceding barrier, so every actual show/mirror touches.
+// Whether showing/mirroring an image view of a target texture needs a target touch on show: SRV views
+// record the id for `target_tiles_touch_srv_id` (deferring when no same-class tiles exist on Tier 2+);
+// UAV views activate immediately except on depth textures that lose UAV access (their UAV views write
+// whole-texture twins, and barrier twin copies touch on their own). No layout gate: a texture created
+// UNDEFINED is made in COMMON (see resource.cpp), and any layout can be shown without a preceding
+// barrier.
 inline bool target_tiles_view_touches(ViewKeyKind kind, bool has_target, bool loses_uav) {
     if (!has_target)
         return false;

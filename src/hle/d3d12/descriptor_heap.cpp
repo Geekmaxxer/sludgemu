@@ -1387,11 +1387,13 @@ static bool prepare_shown_slot(ConsoleDescriptorHeap* heap, u32 desktop_index, u
 
 // A target texture's tiles are mapped before the next submission once any actual GPU use shows its
 // view: an SRV/UAV descriptor mirrored into a shader-visible slot, written there directly, or copied
-// there by CopyDescriptors (which bypasses the mirror). No layout gate: textures created UNDEFINED
-// are made in COMMON, and any layout can be shown without a preceding barrier. UAV views of depth
-// textures that lose UAV access write whole-texture twins instead, so those shows don't touch.
-// The target texture a view of `key` must activate on show, or 0. Called only at record
-// construction, while the caller holds the keeper; shows touch the copy stored in the record.
+// there by CopyDescriptors (which bypasses the mirror). SRV views defer activation on Tier 2+ when
+// no same-class tile exists (NULL tiles read deterministic zeros); UAV views activate immediately
+// except on depth textures that lose UAV access (which write whole-texture twins instead). No layout
+// gate: textures created UNDEFINED are made in COMMON, and any layout can be shown without a
+// preceding barrier.
+// The target texture a view of `key` touches on show, or 0. Called only at record construction, while
+// the caller holds the keeper; shows touch the copy stored in the record.
 static u32 target_id_for_view(const ViewKey& key) {
     if (!(key.type_word & DESCRIPTOR_MARKER_IMAGE) || !key.keeper)
         return 0;
@@ -1404,7 +1406,11 @@ static u32 target_id_for_view(const ViewKey& key) {
 }
 
 static void touch_target_record(const ViewRecord* r) {
-    if (r->target_id)
+    if (!r->target_id)
+        return;
+    if ((r->key.view & ~VIEW_KEY_FLAG_MASK) == VIEW_KEY_SRV)
+        target_tiles_touch_srv_id(r->target_id);
+    else
         target_tiles_touch_id(r->target_id);
 }
 
