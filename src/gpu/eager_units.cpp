@@ -46,6 +46,7 @@ static_assert(LIVE_SLOTS <= SHADER_EAGER_SLOTS, "live slots are slots the tables
 // taken, free slots' views are no GPU work's), down before it is reused.
 struct Slot {
     u64 page;             // title address of the page, 0 where free
+    u64 used;             // GetTickCount64 when it was taken or last asked to merge
     u32 info;             // 1 while live, 0 once removed
     ID3D12Resource* hold; // a reference on the window's buffer, or null
     u32* seed;            // what the snapshot starts as (SNAPSHOT_BYTES), until it goes up
@@ -257,6 +258,7 @@ u32 gpu_eager_add(u64 page, ID3D12Resource* tile, u64 tile_offset, ID3D12Resourc
     Slot& slot = g_eager.slots[s];
     slot = {};
     slot.page = page;
+    slot.used = GetTickCount64();
     slot.hold = hold;
     slot.seed = seed;
     // Work handed until now may write the tile without noting it (the entry isn't up yet): once it is
@@ -323,8 +325,26 @@ void gpu_eager_merge(u32 slot) {
     if (slot >= LIVE_SLOTS)
         return;
     AcquireSRWLockExclusive(&g_eager.lock);
+    g_eager.slots[slot].used = GetTickCount64();
     queue_sync(slot);
     ReleaseSRWLockExclusive(&g_eager.lock);
+}
+
+u64 gpu_eager_idle_page(u32 idle_ms) {
+    u64 page = 0;
+    AcquireSRWLockExclusive(&g_eager.lock);
+    u64 oldest = GetTickCount64() - idle_ms;
+    bool full = g_eager.high == LIVE_SLOTS;
+    for (u32 s = 0; s < g_eager.high && full; s++) {
+        const Slot& slot = g_eager.slots[s];
+        full = slot.page || slot.retiring;
+        if (slot.page && slot.used <= oldest) {
+            oldest = slot.used;
+            page = slot.page;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_eager.lock);
+    return full ? page : 0;
 }
 
 // Slots whose work handed before they were taken is done get their sync. Lock held.

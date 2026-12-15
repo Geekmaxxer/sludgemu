@@ -1,5 +1,6 @@
 #include "gpu/overlay.h"
 
+#include <math.h>
 #include <psapi.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -635,8 +636,42 @@ void overlay_poll_toggles() {
     }
 }
 
+// The backend writes colors as they are, so an HDR10 target gets them converted (as present.hlsl
+// converts SDR planes).
+static ImU32 color_to_hdr10(ImU32 color) {
+    f32 c[3];
+    for (u32 i = 0; i < 3; i++) {
+        f32 v = (f32)((color >> (8 * i)) & 0xff) / 255.0f;
+        c[i] = v <= 0.04045f ? v / 12.92f : powf((v + 0.055f) / 1.055f, 2.4f);
+    }
+    static const f32 k_bt709_to_bt2020[3][3] = {{0.6274040f, 0.3292820f, 0.0433136f},
+                                                {0.0690970f, 0.9195400f, 0.0113612f},
+                                                {0.0163916f, 0.0880132f, 0.8955950f}};
+    ImU32 out = color & 0xff000000u;
+    for (u32 i = 0; i < 3; i++) {
+        const f32* m = k_bt709_to_bt2020[i];
+        f32 y = (m[0] * c[0] + m[1] * c[1] + m[2] * c[2]) * PRESENT_SDR_WHITE_NITS / 10000.0f;
+        y = powf(y, 0.1593017578f);
+        y = powf((0.8359375f + 18.8515625f * y) / (1.0f + 18.6875f * y), 78.84375f);
+        out |= (ImU32)(y * 255.0f + 0.5f) << (8 * i);
+    }
+    return out;
+}
+
+static void draw_data_to_hdr10(ImDrawData* data) {
+    ImU32 from = 0, to = color_to_hdr10(0); // runs of vertices share a color
+    for (ImDrawList* list : data->CmdLists)
+        for (ImDrawVert& v : list->VtxBuffer) {
+            if (v.col != from) {
+                from = v.col;
+                to = color_to_hdr10(from);
+            }
+            v.col = to;
+        }
+}
+
 bool overlay_draw(ID3D12GraphicsCommandList* list, ID3D12CommandQueue* queue, DXGI_FORMAT rtv_format,
-                  u32 width, u32 height, u64 now_us) {
+                  bool hdr, u32 width, u32 height, u64 now_us) {
     OverlayState* g = &g_overlay;
     if (g->failed)
         return false;
@@ -725,6 +760,8 @@ bool overlay_draw(ID3D12GraphicsCommandList* list, ID3D12CommandQueue* queue, DX
     overlay_icon_write_pixels();
     build_ui();
     ImGui::Render();
+    if (hdr)
+        draw_data_to_hdr10(ImGui::GetDrawData());
     // The presenter bound its own SRV heap for the title planes; the backend draws text from ours.
     // Nothing draws after this on the list except barriers (and an optional capture copy, which
     // needs no heap), so no state restore is owed.

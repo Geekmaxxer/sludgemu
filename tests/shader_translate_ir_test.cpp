@@ -1762,7 +1762,7 @@ void test_shader_translate_ir() {
     CHECK(translate_with(ir, k_med3_clamp, sizeof(k_med3_clamp), w32, true, &desc, &out, &dump));
     CHECK(count(dump, "select") == 0 && count(dump, "icmp") == 0);
 
-    // 6. v_mul_legacy_f32 v4, v0, v1 (two unknown VGPRs): keeps two independent zero compares + or i1.
+    // 6. v_mul_legacy_f32 v4, v0, v1 (two unknown VGPRs): one zero compare of min(|v0|, |v1|), no or i1.
     ShaderInfo w32_2 = w32;
     w32_2.threads[0] = 16;
     w32_2.threads[1] = 2;
@@ -1773,8 +1773,8 @@ void test_shader_translate_ir() {
         END,
     };
     CHECK(translate_with(ir, k_mul_legacy_two, sizeof(k_mul_legacy_two), w32_2, true, &desc, &out, &dump));
-    CHECK(count(dump, "fmul") == 1 && count(dump, "fcmp") == 2 && count(dump, "select") == 1 &&
-          count(dump, "or i1") == 1);
+    CHECK(count(dump, "fmul") == 1 && count(dump, "fcmp") == 1 && count(dump, "select") == 1 &&
+          count(dump, "or i1") == 0);
 
     // 7. uitofp(v0) * 0.5 retains NEVER_INF | NONNEG, so multiplying by uitofp(v1) collapses to plain fmul.
     static const u32 k_mul_legacy_scaled_u32[] = {

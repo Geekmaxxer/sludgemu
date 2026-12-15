@@ -55,7 +55,7 @@ struct XmaDecoder {
     XmaChannel channel[2];
 };
 
-// Builds the shared tables. Call once before decoding.
+// Builds the shared tables, the first time. Call before decoding.
 void xma_decoder_init();
 
 // Starts a stream: no overlap from earlier frames. `rate_index`: 0 = 24 kHz, 1 = 32 kHz,

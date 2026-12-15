@@ -12,7 +12,8 @@
 // throttles the title to the display.
 //
 // We keep a virtual display timeline at the title's interval on a scheduler thread. Presented
-// frames flip at its vblanks, one per vblank, once the GPU has finished them.
+// frames flip at its vblanks, one per vblank, once the GPU has finished them. On a display with variable
+// refresh, a frame that missed its vblank flips as soon as it is finished.
 
 enum FrameEventType : u32 {
     FRAME_EVENT_ORIGIN = 0,

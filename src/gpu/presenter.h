@@ -15,9 +15,22 @@ struct PresentPlane {
     ID3D12Resource* texture; // desktop texture, in a layout shaders can read (common)
     D3D12_RECT source;       // texels to show; empty for the whole texture
     f32 dest[4];             // left, top, right, bottom, normalized to the display
+    bool hdr;                // HDR10 (BT.2020 primaries, ST 2084) instead of SDR
 };
 
 #define PRESENT_MAX_PLANES 2
+
+// Where SDR white goes in HDR output (BT.2408's reference white).
+#define PRESENT_SDR_WHITE_NITS 203.0f
+
+// Whether the display the window is on shows HDR now, and then its luminance range in nits.
+struct DisplayLuminance {
+    f32 min, max, max_full_frame;
+};
+bool presenter_display_hdr(DisplayLuminance* out);
+
+// Whether the display refreshes as frames arrive (variable refresh rate), as seen over the last presents.
+bool presenter_display_vrr();
 
 // Draws `count` planes (bottom first) on `queue` after its earlier work and presents. The swap chain
 // is created on the first call's queue, which must be a direct queue. The drawing is a submission of the
@@ -30,6 +43,8 @@ u64 presenter_present(ID3D12CommandQueue* queue, u32 slot, u64 number, const Pre
 
 // How far the GPU has got through presents (see presenter_present); UINT64_MAX before the first.
 u64 presenter_completed();
+// Sets `event` once presenter_completed() reaches `value`, a value presenter_present returned.
+void presenter_signal_completed(u64 value, HANDLE event);
 // The swap chain's frame count. The overlay's backend ring is sized from this (its slot reuse
 // safety rests on the presenter's per-frame fence gate, see gpu/overlay.cpp).
 u32 presenter_frame_count();

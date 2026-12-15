@@ -28,6 +28,7 @@
 // pairs); stereo blocks may be mid/side coded per band. Coefficients are scaled, run through an
 // inverse MDCT and overlap-added with the previous block through a sine window.
 
+#include <windows.h>
 #include <intrin.h>
 #include <math.h>
 #include <string.h>
@@ -35,9 +36,13 @@
 #include "hle/audio/xma_decoder.h"
 #include "hle/audio/xma_tables.h"
 
-#define FRAME           XMA_FRAME_SAMPLES
-#define MIN_BLOCK       128 // smallest subframe
-#define BLOCK_SIZES     3   // 512, 256, 128
+#define FRAME       XMA_FRAME_SAMPLES
+#define MIN_BLOCK   128 // smallest subframe
+#define BLOCK_SIZES 3   // 512, 256, 128
+// Where a frame's output starts in XmaChannel::out. Frames overlap the next by a smallest block at
+// most (the hardware's overlap-add buffer holds no more), so the hardware gives out everything up to
+// there. Loop points count on it: they skip the one subframe that needs the frame before.
+#define FRAME_OUTPUT    (FRAME / 2 - MIN_BLOCK / 2)
 #define LENGTH_BITS     15
 #define QUANT_STEP_BASE 90 // 90 * 16 bits per sample >> 4
 
@@ -276,7 +281,7 @@ static void rate_init(XmaRateTables* r, s32 rate) {
     }
 }
 
-void xma_decoder_init() {
+static BOOL CALLBACK init_tables(PINIT_ONCE, void*, void**) {
     static const s32 rates[4] = {24000, 32000, 44100, 48000};
     for (u32 i = 0; i < 4; i++)
         rate_init(&g_rates[i], rates[i]);
@@ -296,6 +301,13 @@ void xma_decoder_init() {
         for (u32 k = 0; k < n; k++)
             g_window[i][k] = sinf(((f32)k + 0.5f) * (3.14159265358979323846f / (2.0f * (f32)n)));
     }
+    return TRUE;
+}
+
+static INIT_ONCE g_init_once = INIT_ONCE_STATIC_INIT;
+
+void xma_decoder_init() {
+    InitOnceExecuteOnce(&g_init_once, init_tables, nullptr, nullptr);
 }
 
 void xma_decoder_reset(XmaDecoder* d, u32 channels, u32 rate_index) {
@@ -781,7 +793,7 @@ bool xma_decoder_frame(XmaDecoder* d, const u8* data, u32 start_bit, u32 bits, s
     for (u32 c = 0; c < d->channels; c++) {
         XmaChannel* ch = &d->channel[c];
         for (u32 i = 0; i < FRAME; i++)
-            out[i * d->channels + c] = to_s16(ch->out[i]);
+            out[i * d->channels + c] = to_s16(ch->out[FRAME_OUTPUT + i]);
         // The second half of the last block overlaps the next frame.
         memcpy(ch->out, ch->out + FRAME, sizeof(f32) * FRAME / 2);
     }

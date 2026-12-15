@@ -49,6 +49,9 @@ void gpu_eager_remove(u32 slot);
 // The CPU wrote the unit in `slot` since the last flush of the page tables: it is synced with the next
 // gpu_eager_record (instead of an upload).
 void gpu_eager_merge(u32 slot);
+// Where every slot is taken: the page of the slot whose last merge (or its taking) is the longest ago, at
+// least `idle_ms`, for the caller to make lazy again. 0 where a slot is free or none is idle that long.
+u64 gpu_eager_idle_page(u32 idle_ms);
 
 // For the page tables' flush: whether gpu_eager_record has anything to record.
 bool gpu_eager_pending();

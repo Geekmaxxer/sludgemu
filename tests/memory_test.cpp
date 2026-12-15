@@ -3864,6 +3864,7 @@ void test_dxil_from_ir();
 void test_shader_mesh();
 void test_shader_graphics();
 void test_indirect_check();
+void test_page_write();
 void test_rt_standin();
 void test_view_records();
 void test_game_save();
@@ -3881,6 +3882,7 @@ void test_overlay();
 void test_root_deserializer();
 void test_pixel_link();
 void test_pad_script();
+void test_frame_pacing();
 void test_clzero();
 
 int main(int argc, char** argv) {
@@ -3969,6 +3971,7 @@ int main(int argc, char** argv) {
         test_shader_mesh();
         test_shader_graphics();
         test_indirect_check();
+        test_page_write();
         test_rt_standin();
     }
     test_view_records();
@@ -3989,6 +3992,7 @@ int main(int argc, char** argv) {
     test_root_deserializer();
     test_pixel_link();
     test_pad_script();
+    test_frame_pacing();
     test_clzero();
     printf("%s (%d failures)\n", g_failures ? "FAILED" : "passed", g_failures);
     return g_failures;

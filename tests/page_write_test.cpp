@@ -1,0 +1,104 @@
+// Scattered page writes (gpu/page_write.h) on the GPU: marked dwords take the staged value, the dwords
+// between them and the pages around keep theirs.
+
+#include <string.h>
+
+#include "dxil_test_gpu.h"
+#include "gpu/page_write.h"
+#include "test.h"
+
+#define PAGES 3 // the middle one is written
+
+static ID3D12Resource* buffer(ID3D12Device* device, D3D12_HEAP_TYPE type, D3D12_RESOURCE_FLAGS flags,
+                              D3D12_RESOURCE_STATES state, u64 bytes) {
+    D3D12_HEAP_PROPERTIES heap = {type};
+    D3D12_RESOURCE_DESC desc = {};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = bytes;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    desc.Flags = flags;
+    ID3D12Resource* r = nullptr;
+    device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr, IID_PPV_ARGS(&r));
+    return r;
+}
+
+static void transition(ID3D12GraphicsCommandList* list, ID3D12Resource* r, D3D12_RESOURCE_STATES before,
+                       D3D12_RESOURCE_STATES after) {
+    D3D12_RESOURCE_BARRIER b = {};
+    b.Transition = {r, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
+    list->ResourceBarrier(1, &b);
+}
+
+void test_page_write() {
+    Gpu g = {};
+    const char* why = "";
+    if (!gpu_init(g, &why)) {
+        printf("page write: skipped (%s)\n", why);
+        return;
+    }
+    const u64 bytes = PAGES * PT_PAGE_SIZE;
+    ID3D12Resource* upload = buffer(g.device, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE,
+                                    D3D12_RESOURCE_STATE_GENERIC_READ, bytes + PAGE_WRITE_STAGED_BYTES + 4);
+    ID3D12Resource* pages =
+        buffer(g.device, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+               D3D12_RESOURCE_STATE_COMMON, bytes);
+    ID3D12Resource* readback = buffer(g.device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE,
+                                      D3D12_RESOURCE_STATE_COPY_DEST, bytes);
+    u8* mapped = nullptr;
+    u32* read = nullptr;
+    bool ready = upload && pages && readback && SUCCEEDED(upload->Map(0, nullptr, (void**)&mapped)) &&
+                 SUCCEEDED(readback->Map(0, nullptr, (void**)&read)) && page_write_init(g.device);
+    CHECK(ready);
+    if (ready) {
+        static u32 contents[PT_PAGE_DWORDS];
+        static bool marked[PT_PAGE_DWORDS];
+        static PageRun runs[PT_PAGE_MAX_RUNS];
+        for (u32 i = 0; i < bytes / 4; i++)
+            ((u32*)mapped)[i] = i;
+        for (u32 i = 0; i < PT_PAGE_DWORDS; i++)
+            contents[i] = 0x80000000u + i;
+        // Every other dword, whole rows of four, a run across two groups, and the page's last dword.
+        u32 n = 0;
+        for (u32 i = 1; i < 512; i += 2)
+            runs[n++] = {i, 1};
+        runs[n++] = {512, 64};
+        runs[n++] = {1021, 7};
+        runs[n++] = {PT_PAGE_DWORDS - 1, 1};
+        for (u32 r = 0; r < n; r++)
+            for (u32 i = 0; i < runs[r].count; i++)
+                marked[runs[r].first + i] = true;
+        u64 staged = bytes + 4; // dword aligned only, as after other uploads
+        page_write_stage(mapped + staged, contents, runs, n);
+
+        g.allocator->Reset();
+        g.list->Reset(g.allocator, nullptr);
+        g.list->CopyBufferRegion(pages, 0, upload, 0, bytes);
+        transition(g.list, pages, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        page_write_record(g.list, pages->GetGPUVirtualAddress() + PT_PAGE_SIZE,
+                          upload->GetGPUVirtualAddress() + staged);
+        transition(g.list, pages, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        g.list->CopyBufferRegion(readback, 0, pages, 0, bytes);
+        g.list->Close();
+        ID3D12CommandList* lists[] = {g.list};
+        g.queue->ExecuteCommandLists(1, lists);
+        g.queue->Signal(g.fence, ++g.fence_value);
+        g.fence->SetEventOnCompletion(g.fence_value, nullptr); // blocks until done
+        CHECK(SUCCEEDED(g.device->GetDeviceRemovedReason()));
+        u32 wrong = 0;
+        for (u32 i = 0; i < bytes / 4; i++) {
+            u32 in_page = i - PT_PAGE_DWORDS;
+            bool written = in_page < PT_PAGE_DWORDS && marked[in_page];
+            wrong += read[i] != (written ? contents[in_page] : i);
+        }
+        CHECK(wrong == 0);
+    }
+    ID3D12Resource* made[] = {upload, pages, readback};
+    for (ID3D12Resource* r : made)
+        if (r)
+            r->Release();
+    gpu_release(g);
+}

@@ -99,6 +99,7 @@ add_executable(sludgemu WIN32
     hle/audio/xma_decoder.cpp
     hle/audio/xma_tables.h
     hle/audio/xapu.cpp
+    hle/audio/xaudio2.cpp
     hle/audio/xdsp.cpp
     hle/input/gameinput.h
     hle/input/gameinput.cpp
@@ -121,6 +122,7 @@ add_executable(sludgemu WIN32
     hle/d3d12/console_object.cpp
     hle/d3d12/device.h
     hle/d3d12/device.cpp
+    hle/d3d12/dxgi.cpp
     hle/d3d12/d3d12_objects.h
     hle/d3d12/command_queue.cpp
     hle/d3d12/fence.cpp
@@ -224,6 +226,8 @@ add_executable(sludgemu WIN32
     gpu/page_tables.cpp
     gpu/page_entries.h
     gpu/page_entries.cpp
+    gpu/page_write.h
+    gpu/page_write.cpp
     gpu/shader_programs.h
     gpu/shader_build.h
     gpu/shader_build.cpp
@@ -304,6 +308,7 @@ set(EAGER_DEFINES EAGER_GRANULES=4096 EAGER_BLOCKS=8192 EAGER_BLOCK_BYTES=131072
 sludge_shader(sludgemu gpu/shaders/eager.hlsl cs_flush cs_6_6 eager_flush_cs ${EAGER_DEFINES})
 sludge_shader(sludgemu gpu/shaders/eager.hlsl cs_sync cs_6_6 eager_sync_cs ${EAGER_DEFINES})
 sludge_shader(sludgemu gpu/shaders/eager.hlsl cs_mark cs_6_6 eager_mark_cs ${EAGER_DEFINES})
+sludge_shader(sludgemu gpu/shaders/page_write.hlsl cs_main cs_6_0 page_write_cs)
 sludge_shader(sludgemu gpu/shaders/rt_instances.hlsl cs_main cs_6_0 rt_instances_cs)
 sludge_shader(sludgemu gpu/shaders/rt_indices.hlsl cs_main cs_6_0 rt_indices_cs)
 sludge_shader(sludgemu gpu/shaders/rt_vertices.hlsl cs_main cs_6_0 rt_vertices_cs)
@@ -353,10 +358,10 @@ add_custom_command(OUTPUT ${overlay_icon}
     COMMENT "Embedding sludgemu32.png as overlay icon pixels")
 target_sources(sludgemu PRIVATE ${overlay_icon})
 target_link_libraries(sludgemu PRIVATE sludge_shader agility sludge_options shell32 user32 winmm synchronization delayimp
-    dstorage libdeflate::libdeflate_static opus addrlib d3d12 dxgi dxc fidelityfx streamline_headers imgui implot)
+    dstorage libdeflate::libdeflate_static opus addrlib xaudio2 d3d12 dxgi dxc fidelityfx streamline_headers imgui implot)
 
-# Loaded only when a title uses DirectStorage.
-target_link_options(sludgemu PRIVATE /DELAYLOAD:dstorage.dll)
+# Loaded only when a title uses DirectStorage or XAudio2.
+target_link_options(sludgemu PRIVATE /DELAYLOAD:dstorage.dll /DELAYLOAD:xaudio2_9.dll)
 # The entry point checks the CPU before the C runtime (or anything built for x86-64-v3) runs: built for
 # baseline x86-64, without stack cookies (the C runtime sets the cookie while the entry's frame is live).
 set_source_files_properties(cpu_check.cpp PROPERTIES COMPILE_OPTIONS "${SLUDGE_BASELINE_ARCH};/GS-")

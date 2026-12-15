@@ -1,7 +1,8 @@
 // Tests for XMA decoding: the context engine (hle/audio/xma.cpp) on a synthetic stream (frames
 // walked across packets, end-of-packet padding, output a subframe at a time as the ring has room,
 // buffers handed back, loop points), and the frame decoder (hle/audio/xma_decoder.cpp): its inverse
-// MDCT against the textbook formula, and random data never crashing it.
+// MDCT against the textbook formula, random data never crashing it, and how far frames overlap; and
+// whole XMA2 buffers of several streams.
 
 #include <windows.h>
 #include <math.h>
@@ -176,6 +177,91 @@ void test_decoder_fuzz() {
     CHECK(true);
 }
 
+struct TestFrame {
+    u8 data[256 + XMA_FRAME_PADDING];
+    u32 bits;
+};
+
+// A random frame that decodes, with sound in its first and last blocks; blocks of 128 samples if
+// `small_blocks` (mono).
+bool make_frame(TestFrame* f, u32 channels, bool small_blocks) {
+    static XmaDecoder d;
+    s16 out[XMA_FRAME_SAMPLES * 2];
+    for (u32 attempt = 0; attempt < 200000; attempt++) {
+        memset(f, 0, sizeof(*f));
+        for (u32 i = 0; i < 256; i++)
+            f->data[i] = (u8)(random_u32() >> 24);
+        f->bits = 256 * 8;
+        put15(f->data, 0, f->bits);
+        if (small_blocks)
+            put15(f->data, 15, 0x7F00); // the block layout, then no gain
+        xma_decoder_reset(&d, channels, 3);
+        if (!xma_decoder_frame(&d, f->data, 0, f->bits, out))
+            continue;
+        bool starts = false, ends = false;
+        for (u32 i = 0; i < 64; i++) {
+            starts |= out[i * channels] > 100;
+            ends |= d.channel[0].out[192 + i] > 100.0f; // kept to overlap the next frame
+        }
+        if (starts && ends)
+            return true;
+    }
+    return false;
+}
+
+// Loop points skip one subframe of the frame they start in, because only that one needs the frame
+// before: the rest decodes the same whatever came first.
+void test_frame_overlap() {
+    static TestFrame a, b;
+    CHECK(make_frame(&a, 1, true) && make_frame(&b, 1, true));
+    static XmaDecoder d;
+    s16 after_a[XMA_FRAME_SAMPLES], alone[XMA_FRAME_SAMPLES];
+    xma_decoder_reset(&d, 1, 3);
+    CHECK(xma_decoder_frame(&d, a.data, 0, a.bits, after_a));
+    CHECK(xma_decoder_frame(&d, b.data, 0, b.bits, after_a));
+    xma_decoder_reset(&d, 1, 3);
+    CHECK(xma_decoder_frame(&d, b.data, 0, b.bits, alone));
+    CHECK(memcmp(after_a, alone, 128 * sizeof(s16)) != 0);
+    CHECK(memcmp(after_a + 128, alone + 128, 384 * sizeof(s16)) == 0);
+}
+
+// Three channels in two streams: blocks of four packets with a frame each, the streams' packets
+// alternating, and a shorter last block.
+void test_buffer() {
+    const u32 packets = 6, block_bytes = 4 * 2048, channels = 3;
+    static u8 data[packets * 2048];
+    static TestFrame frames[packets];
+    memset(data, 0xFF, sizeof(data)); // padding after the frames
+    for (u32 p = 0; p < packets; p++) {
+        CHECK(make_frame(&frames[p], p & 1 ? 1 : 2, false));
+        u8* packet = data + p * 2048;
+        put_header(packet, 1, 0);
+        packet[3] = 1; // skip the other stream's packet
+        memcpy(packet + 4, frames[p].data, 256);
+    }
+    const u32 count = xma_buffer_frames(data, sizeof(data), block_bytes);
+    CHECK(count == 3);
+
+    static XmaDecoder streams[2], expected_streams[2];
+    static s16 out[3 * XMA_FRAME_SAMPLES * channels], stereo[XMA_FRAME_SAMPLES * 2], mono[XMA_FRAME_SAMPLES];
+    XmaDecoder* const sets[] = {streams, expected_streams};
+    for (XmaDecoder* d : sets) {
+        xma_decoder_reset(&d[0], 2, 3);
+        xma_decoder_reset(&d[1], 1, 3);
+    }
+    xma_decode_buffer(streams, channels, data, sizeof(data), block_bytes, count, out);
+    bool same = true;
+    for (u32 f = 0; f < count; f++) {
+        xma_decoder_frame(&expected_streams[0], frames[f * 2].data, 0, frames[f * 2].bits, stereo);
+        xma_decoder_frame(&expected_streams[1], frames[f * 2 + 1].data, 0, frames[f * 2 + 1].bits, mono);
+        const s16* got = out + f * XMA_FRAME_SAMPLES * channels;
+        for (u32 i = 0; i < XMA_FRAME_SAMPLES; i++)
+            same &= got[i * 3] == stereo[i * 2] && got[i * 3 + 1] == stereo[i * 2 + 1] &&
+                    got[i * 3 + 2] == mono[i];
+    }
+    CHECK(same);
+}
+
 } // namespace
 
 void* apu_ptr(u32 address) {
@@ -183,7 +269,10 @@ void* apu_ptr(u32 address) {
 }
 
 void test_xma() {
+    xma_decoder_init();
     test_engine();
     test_imdct();
     test_decoder_fuzz();
+    test_frame_overlap();
+    test_buffer();
 }

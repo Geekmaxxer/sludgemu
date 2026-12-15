@@ -31,7 +31,6 @@ typedef u32 ApuAddress;
 
 #define FACILITY_APU                 MAKE_HRESULT(SEVERITY_ERROR, 0xACA, 0)
 #define APU_E_HEAP_ALREADY_ALLOCATED (FACILITY_APU | 0x001)
-#define APU_E_HEAP_NOT_ALLOCATED     (FACILITY_APU | 0x002)
 
 struct ApuBlock {
     u32 offset; // from the heap's start
@@ -115,10 +114,13 @@ static HRESULT WINAPI ApuAlloc(void** virtual_address, ApuAddress* physical_addr
         *physical_address = 0;
     if (!virtual_address || !size || alignment < 4 || (alignment & (alignment - 1)))
         return E_INVALIDARG;
+    // Titles that don't create the heap get the default one with their first allocation.
+    if (!g_apu.memory)
+        ApuCreateHeap((u32)MiB(64), 0);
     AcquireSRWLockExclusive(&g_apu.lock);
     if (!g_apu.memory) {
         ReleaseSRWLockExclusive(&g_apu.lock);
-        return APU_E_HEAP_NOT_ALLOCATED;
+        return E_OUTOFMEMORY;
     }
     ApuHeap* h = &g_apu.heaps[(flags & APU_ALLOC_NONCACHED) ? 1 : 0];
     u32 offset;

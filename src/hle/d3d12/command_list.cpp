@@ -73,34 +73,109 @@ static void* const* g_list_table = nullptr;
 
 // --- shared helpers ----------------------------------------------------------------------------------
 
-bool list_gpu_descriptor(const ConsoleCommandList* list, u64 handle, D3D12_GPU_DESCRIPTOR_HANDLE* out) {
-    for (u32 i = 0; i < ARRAY_COUNT(list->state.heaps); i++) {
-        const ConsoleDescriptorHeap* heap = list->state.heaps[i];
-        if (!heap || handle < (u64)heap->memory)
-            continue;
-        u64 index = (handle - (u64)heap->memory) / heap->stride;
-        if (index < heap->identity_count) {
-            out->ptr = heap->visible_gpu_start + index * heap->desktop_stride;
-            return true;
-        }
+static u32 ctz64(u64 x) {
+    unsigned long idx = 0;
+    _BitScanForward64(&idx, x);
+    return (u32)idx;
+}
+
+static u32 heap_kind(const ConsoleDescriptorHeap* heap) {
+    return heap->desktop_type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? 1 : 0;
+}
+
+// The shader-visible heap holding a console GPU descriptor handle, and the slot there (desktop and
+// console heaps match). Console handles are addresses, good whether or not their heap is bound.
+static bool find_gpu_descriptor(const ConsoleCommandList* list, u64 handle, ConsoleDescriptorHeap** out_heap,
+                                u32* out_slot) {
+    ConsoleDescriptorHeap* heap = nullptr;
+    for (ConsoleDescriptorHeap* h : list->state.heaps)
+        if (h && handle >= (u64)h->memory && (handle - (u64)h->memory) / h->stride < h->desc.NumDescriptors)
+            heap = h;
+    if (!heap)
+        heap = console_descriptor_heap(handle);
+    if (!heap || !heap->visible) {
+        LOG_W_ONCE("d3d12", "descriptor table 0x%llx is not in a shader-visible descriptor heap", handle);
+        return false;
     }
-    LOG_W_ONCE("d3d12", "descriptor table 0x%llx is not in a bound descriptor heap", handle);
+    *out_heap = heap;
+    *out_slot = (u32)((handle - (u64)heap->memory) / heap->stride);
+    return true;
+}
+
+static void bind_heaps(ConsoleCommandList* self, ConsoleDescriptorHeap* const next[2]) {
+    if (next[0] == self->state.heaps[0] && next[1] == self->state.heaps[1])
+        return;
+    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
+    ID3D12DescriptorHeap* desktop[2];
+    u32 n = 0;
+    for (u32 i = 0; i < 2; i++) {
+        self->state.heaps[i] = next[i];
+        if (next[i])
+            desktop[n++] = next[i]->visible;
+    }
+    self->desktop->SetDescriptorHeaps(n, desktop);
+    // Re-bind root signatures after a heap change: AMD RDNA requires SetDescriptorHeaps before
+    // Set*RootSignature for CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED root signatures (as apply_state does).
+    self->state.bound_signature[0] = self->state.bound_signature[1] = nullptr;
+    self->state.emitted_user_data[0].valid = self->state.emitted_user_data[1].valid = false;
+    self->state.root_dirty_mask[0] = self->state.root_dirty_mask[1] = ~0ull;
+    // Tables are placed in the bound heaps and the shadow is the resource heap's: both go again.
+    self->state.user_data_dirty[0] = self->state.user_data_dirty[1] = true;
+    if (t0) {
+        self->prof_ticks[CL_PROF_OTHER_CMD] += prof_now_qpc() - t0;
+        self->prof_counts[CL_PROF_OTHER_CMD]++;
+    }
+}
+
+bool list_gpu_descriptor(ConsoleCommandList* self, u64 handle, D3D12_GPU_DESCRIPTOR_HANDLE* out) {
+    ConsoleDescriptorHeap* heap;
+    u32 slot;
+    if (!find_gpu_descriptor(self, handle, &heap, &slot))
+        return false;
+    if (slot >= heap->identity_count) {
+        LOG_W_ONCE("d3d12", "descriptor 0x%llx is past its heap's shader-visible slots", handle);
+        return false;
+    }
+    ConsoleDescriptorHeap* next[2] = {self->state.heaps[0], self->state.heaps[1]};
+    next[heap_kind(heap)] = heap;
+    bind_heaps(self, next);
+    out->ptr = heap->visible_gpu_start + (u64)slot * heap->desktop_stride;
+    return true;
+}
+
+// Whether a program of the pipeline may read table parameter `index`.
+static bool table_read(const ConsolePipelineState* pso, u32 index) {
+    for (u32 i = 0; pso && i < 2 && index < SHADER_MAX_ROOT_PARAMETERS; i++) {
+        const ShaderProgram* p = pso->programs[i];
+        if (p && (p->state != PROGRAM_READY || p->binary.table_reach[index]))
+            return true;
+    }
     return false;
 }
 
-bool list_descriptor_index(const ConsoleCommandList* list, u64 handle, u32* out) {
-    for (u32 i = 0; i < ARRAY_COUNT(list->state.heaps); i++) {
-        const ConsoleDescriptorHeap* heap = list->state.heaps[i];
-        if (!heap || handle < (u64)heap->memory)
+bool list_bind_table_heaps(ConsoleCommandList* self, bool graphics) {
+    ListState& s = self->state;
+    u32 g = graphics ? 0 : 1;
+    const RootArgs& args = graphics ? s.graphics : s.compute;
+    if (!args.signature || (!s.user_data_dirty[g] && s.emitted_table_pso[g] == s.pipeline))
+        return true;
+    ConsoleDescriptorHeap* tables[2] = {};
+    for (u64 mask = args.signature->table_param_mask; mask; mask &= mask - 1) {
+        u32 i = ctz64(mask);
+        if (args.kind[i] != ROOT_ARG_TABLE || !table_read(s.pipeline, i))
             continue;
-        u64 index = (handle - (u64)heap->memory) / heap->stride;
-        if (index < heap->desc.NumDescriptors) {
-            *out = (u32)index;
-            return true;
+        ConsoleDescriptorHeap*& heap = tables[heap_kind(args.heap[i])];
+        if (heap && heap != args.heap[i]) {
+            LOG_W_ONCE("d3d12", "work with descriptor tables in two heaps of a type skipped");
+            return false;
         }
+        heap = args.heap[i];
     }
-    LOG_W_ONCE("d3d12", "descriptor table 0x%llx is not in a bound descriptor heap", handle);
-    return false;
+    for (u32 i = 0; i < 2; i++)
+        if (!tables[i])
+            tables[i] = s.title_heaps[i] ? s.title_heaps[i] : s.heaps[i];
+    bind_heaps(self, tables);
+    return true;
 }
 
 bool list_cpu_descriptor(u64 handle, u32 count, D3D12_CPU_DESCRIPTOR_HANDLE* out) {
@@ -684,12 +759,15 @@ static void add_view(UserData* u, s8 parameter, bool unordered, u64 address) {
         u->views[u->view_count++] = {(u8)parameter, unordered, address};
 }
 
-static u32 resolve_root_table(ConsoleCommandList* self, const ConsoleRootSignature* rs, u32 param, u64 v,
-                              bool dump_notes) {
+static u32 resolve_root_table(ConsoleCommandList* self, const ConsoleRootSignature* rs, u32 param,
+                              const RootArgs& args, bool dump_notes) {
     const ConsoleRootParameter& p = rs->layout.parameters[param];
-    ConsoleDescriptorHeap* heap = self->state.heaps[p.sampler_table ? 1 : 0];
+    ConsoleDescriptorHeap* heap = args.heap[param];
+    if (heap != self->state.heaps[p.sampler_table ? 1 : 0])
+        return 0; // no program reads it (list_bind_table_heaps)
+    u64 v = args.value[param];
     u32 extent = table_reach(self->state.pipeline, param, rs->table_extent[param]);
-    u32 desktop_first = heap ? list_place_table(self, heap, (u32)v, extent) : ~0u;
+    u32 desktop_first = list_place_table(self, heap, (u32)v, extent);
     if (desktop_first != ~0u) {
         list_note_table(self, heap, (u32)v, extent, desktop_first);
         if (dump_notes && !p.sampler_table && frame_dump_armed())
@@ -740,7 +818,7 @@ void list_build_user_data(ConsoleCommandList* self, bool graphics, UserData* out
         case ROOT_ARG_NONE:
             break;
         case ROOT_ARG_TABLE: {
-            u32 val = resolve_root_table(self, rs, i, v, true);
+            u32 val = resolve_root_table(self, rs, i, args, true);
             if (sgpr < ARRAY_COUNT(out->image))
                 out->image[sgpr] = val;
             break;
@@ -780,12 +858,6 @@ void list_emit_user_data(ID3D12GraphicsCommandList8* l, bool graphics, const Use
     if (u.image_dwords)
         graphics ? l->SetGraphicsRoot32BitConstants(0, u.image_dwords, u.image, 0)
                  : l->SetComputeRoot32BitConstants(0, u.image_dwords, u.image, 0);
-}
-
-static u32 ctz64(u64 x) {
-    unsigned long idx = 0;
-    _BitScanForward64(&idx, x);
-    return (u32)idx;
 }
 
 void list_flush_user_data(ConsoleCommandList* self, bool graphics) {
@@ -836,7 +908,7 @@ void list_flush_user_data(ConsoleCommandList* self, bool graphics) {
             case ROOT_ARG_NONE:
                 break;
             case ROOT_ARG_TABLE: {
-                u32 val = resolve_root_table(self, rs, i, v, false);
+                u32 val = resolve_root_table(self, rs, i, args, false);
                 if (sgpr < emitted.image_dwords && emitted.image[sgpr] != val) {
                     emitted.image[sgpr] = val;
                     if (sgpr < min_dirty)
@@ -1420,32 +1492,12 @@ static void WINAPI list_set_pipeline_state(ConsoleCommandList* self, void* pso) 
 static void WINAPI list_set_descriptor_heaps(ConsoleCommandList* self, UINT count,
                                              ConsoleDescriptorHeap** heaps) {
     ConsoleDescriptorHeap* next[2] = {nullptr, nullptr};
-    ID3D12DescriptorHeap* desktop[2];
-    u32 n = 0;
-    for (UINT i = 0; i < count && n < 2; i++) {
-        ConsoleDescriptorHeap* heap = heaps[i];
-        if (!heap || !heap->visible)
-            continue;
-        next[heap->desktop_type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? 1 : 0] = heap;
-        desktop[n++] = heap->visible;
-    }
-    if (next[0] == self->state.heaps[0] && next[1] == self->state.heaps[1])
-        return;
-    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
-    self->state.heaps[0] = next[0];
-    self->state.heaps[1] = next[1];
-    self->desktop->SetDescriptorHeaps(n, desktop);
-    // Re-bind root signatures after a heap change: AMD RDNA requires SetDescriptorHeaps before
-    // Set*RootSignature for CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED root signatures (as apply_state does).
-    self->state.bound_signature[0] = self->state.bound_signature[1] = nullptr;
-    self->state.emitted_user_data[0].valid = self->state.emitted_user_data[1].valid = false;
-    self->state.root_dirty_mask[0] = self->state.root_dirty_mask[1] = ~0ull;
-    // Tables are placed in the bound heaps and the shadow is the resource heap's: both go again.
-    self->state.user_data_dirty[0] = self->state.user_data_dirty[1] = true;
-    if (t0) {
-        self->prof_ticks[CL_PROF_OTHER_CMD] += prof_now_qpc() - t0;
-        self->prof_counts[CL_PROF_OTHER_CMD]++;
-    }
+    for (UINT i = 0; i < count && i < 2; i++)
+        if (heaps[i] && heaps[i]->visible)
+            next[heap_kind(heaps[i])] = heaps[i];
+    self->state.title_heaps[0] = next[0];
+    self->state.title_heaps[1] = next[1];
+    bind_heaps(self, next);
 }
 
 // A new root signature drops the arguments set for the old one.
@@ -1472,16 +1524,17 @@ static void WINAPI list_set_graphics_root_signature(ConsoleCommandList* self,
     set_root_signature(self, true, signature);
 }
 
-static bool record_root_arg(ConsoleCommandList* self, bool graphics, UINT index, RootArgKind kind,
-                            u64 value) {
+static bool record_root_arg(ConsoleCommandList* self, bool graphics, UINT index, RootArgKind kind, u64 value,
+                            ConsoleDescriptorHeap* heap = nullptr) {
     RootArgs* args = graphics ? &self->state.graphics : &self->state.compute;
     if (index >= ROOT_MAX_PARAMETERS)
         return false;
-    if (args->kind[index] == kind && args->value[index] == value &&
+    if (args->kind[index] == kind && args->value[index] == value && args->heap[index] == heap &&
         (kind != ROOT_ARG_TABLE || !frame_dump_armed()))
         return true;
     args->kind[index] = kind;
     args->value[index] = value;
+    args->heap[index] = heap;
     u32 g = graphics ? 0 : 1;
     self->state.root_dirty_mask[g] |= 1ull << index;
     self->state.user_data_dirty[g] = true;
@@ -1510,16 +1563,18 @@ static bool record_root_constants(ConsoleCommandList* self, bool graphics, UINT 
 
 static void WINAPI list_set_compute_root_descriptor_table(ConsoleCommandList* self, UINT index,
                                                           D3D12_GPU_DESCRIPTOR_HANDLE table) {
+    ConsoleDescriptorHeap* heap;
     u32 slot;
-    if (list_descriptor_index(self, table.ptr, &slot))
-        record_root_arg(self, false, index, ROOT_ARG_TABLE, slot);
+    if (find_gpu_descriptor(self, table.ptr, &heap, &slot))
+        record_root_arg(self, false, index, ROOT_ARG_TABLE, slot, heap);
 }
 
 static void WINAPI list_set_graphics_root_descriptor_table(ConsoleCommandList* self, UINT index,
                                                            D3D12_GPU_DESCRIPTOR_HANDLE table) {
+    ConsoleDescriptorHeap* heap;
     u32 slot;
-    if (list_descriptor_index(self, table.ptr, &slot))
-        record_root_arg(self, true, index, ROOT_ARG_TABLE, slot);
+    if (find_gpu_descriptor(self, table.ptr, &heap, &slot))
+        record_root_arg(self, true, index, ROOT_ARG_TABLE, slot, heap);
 }
 
 static void WINAPI list_set_compute_root_32bit_constant(ConsoleCommandList* self, UINT index, UINT value,
@@ -1866,6 +1921,9 @@ static void WINAPI list_execute_bundle(ConsoleCommandList* self, ConsoleCommandL
                 console_allocator_add_pt_pin(self->allocator, pin.base, pin.bytes);
         }
     }
+    // Desktop bundles that set heaps need the calling list to have the same ones.
+    if (bundle->state.heaps[0] || bundle->state.heaps[1])
+        bind_heaps(self, bundle->state.heaps);
     self->desktop->ExecuteBundle(bundle->segments[0].list);
     // Its descriptor tables are mirrored again when this list is submitted.
     for (u32 t = 0; t < bundle->table_count; t++) {

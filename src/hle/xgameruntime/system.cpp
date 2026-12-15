@@ -9,6 +9,7 @@
 #include "common/log.h"
 #include "core/console_profile.h"
 #include "core/title.h"
+#include "gpu/presenter.h"
 
 // --- XGame ---------------------------------------------------------------------------------------
 
@@ -31,10 +32,22 @@ enum HdrModeResult : u32 {
     HDR_MODE_DISABLED = 2,
 };
 
-// HDR output arrives with the swapchain work; until then titles render SDR.
-static u32 WINAPI XDisplayTryEnableHdrMode(RuntimeSelf, u32 preference, void* info) {
-    LOG_I("xgr", "XDisplayTryEnableHdrMode: HDR output not supported yet, staying SDR");
-    return HDR_MODE_DISABLED;
+struct HdrModeInfo {
+    f32 min_tone_map_luminance;
+    f32 max_tone_map_luminance;
+    f32 max_full_frame_tone_map_luminance;
+};
+
+// HDR is the user's choice in Windows' display settings: titles get it where it is on. The preference is
+// for displays that can't do HDR at high refresh rates.
+static u32 WINAPI XDisplayTryEnableHdrMode(RuntimeSelf, u32, HdrModeInfo* info) {
+    DisplayLuminance l = {};
+    bool hdr = presenter_display_hdr(&l);
+    if (info)
+        *info = {l.min, l.max, l.max_full_frame};
+    LOG_I("xgr", "XDisplayTryEnableHdrMode: %s (%.4f to %.0f nits, %.0f full frame)",
+          hdr ? "enabled" : "disabled, the display is in SDR mode", l.min, l.max, l.max_full_frame);
+    return hdr ? HDR_MODE_ENABLED : HDR_MODE_DISABLED;
 }
 
 // --- persistent local storage --------------------------------------------------------------------

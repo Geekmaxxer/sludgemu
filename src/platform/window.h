@@ -15,6 +15,8 @@ void window_init(const wchar_t* display_name);
 HWND window_main();
 void window_client_size(u32* width, u32* height);
 bool window_is_fullscreen();
+// Refresh rate in Hz of the monitor the window is on (the primary one before there is a window).
+u32 window_refresh_rate();
 void window_toggle_fullscreen();
 void window_ensure_visible();
 // F12 presses not taken yet (graphics debugger captures): true once per press.

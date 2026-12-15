@@ -582,6 +582,33 @@ static const u32 k_round_program[] = {
     0xbf810000,             // 0x7c: s_endpgm
 };
 
+// v_mul_legacy_f32 of operands that vary by lane, so no compare folds: a zero gives +0 whatever the other
+// operand (infinity, NaN), else the product. Region 0: even lanes -0 * inf, odd lanes NaN * -0. Region 1:
+// even lanes 2 * -3, odd lanes -0 * NaN.
+static const u32 k_mul_legacy_program[] = {
+    0xbe8203c1,             // 0x0: s_mov_b32 s2, -1
+    0xbe830380,             // 0x4: s_mov_b32 s3, 0
+    0xd7650001, 0x020100c1, // 0x8: v_mbcnt_lo_u32_b32 v1, -1, 0
+    0xd7660001, 0x020202c1, // 0x10: v_mbcnt_hi_u32_b32 v1, -1, v1
+    0x34040282,             // 0x18: v_lshlrev_b32 v2, 2, v1
+    0x7e0a02ff, 0x80000000, // 0x1c: v_mov_b32 v5, -0
+    0x7e0c02ff, 0x7fc00000, // 0x24: v_mov_b32 v6, NaN
+    0x7e0e02ff, 0x7f800000, // 0x2c: v_mov_b32 v7, +inf
+    0x7e1002ff, 0x40000000, // 0x34: v_mov_b32 v8, 2.0
+    0x7e1402ff, 0xc0400000, // 0x3c: v_mov_b32 v10, -3.0
+    0x36060281,             // 0x44: v_and_b32 v3, 1, v1
+    0x7d8a0680,             // 0x48: v_cmp_ne_u32 vcc, 0, v3
+    0x02120d05,             // 0x4c: v_cndmask_b32 v9, v5, v6, vcc
+    0x02160b07,             // 0x50: v_cndmask_b32 v11, v7, v5, vcc
+    0x0e081709,             // 0x54: v_mul_legacy_f32 v4, v9, v11
+    0xe0701000, 0x80000402, // 0x58: buffer_store_dword v4, v2, s[0:3], 0 offen
+    0x02180b08,             // 0x60: v_cndmask_b32 v12, v8, v5, vcc
+    0x021a0d0a,             // 0x64: v_cndmask_b32 v13, v10, v6, vcc
+    0x0e081b0c,             // 0x68: v_mul_legacy_f32 v4, v12, v13
+    0xe0701100, 0x80000402, // 0x6c: buffer_store_dword v4, v2, s[0:3], 0 offen offset:256
+    0xbf810000,             // 0x74: s_endpgm
+};
+
 static const u32 k_movrel_program[] = {
     0x80048202,             // s_add_u32 s4, s2 (group_id.x), 2
     0xbe8203c1, 0xbe830380,
@@ -2837,6 +2864,16 @@ static u32 spill_reuse_at(const void*, u32 n) {
 static u32 round_at(const void*, u32 n) {
     return round_expected(n / 64, n % 64);
 }
+static u32 mul_legacy_at(const void*, u32 n) {
+    switch (n / 64) {
+    case 0:
+        return 0;
+    case 1:
+        return n % 2 ? 0 : 0xC0C00000u; // -6.0
+    default:
+        return UNWRITTEN;
+    }
+}
 static u32 movrel_at(const void*, u32 n) {
     u32 lane = n % 64;
     switch (n / 64) {
@@ -4217,6 +4254,8 @@ void test_shader_lanes() {
         {"program J", k_spill_reuse_program, sizeof(k_spill_reuse_program), compute_info(64, 0),
          spill_reuse_at, k_spill_lanes},
         {"program L", k_round_program, sizeof(k_round_program), compute_info(64, 0), round_at, nullptr},
+        {"v_mul_legacy_f32", k_mul_legacy_program, sizeof(k_mul_legacy_program), compute_info(64, 0),
+         mul_legacy_at, nullptr},
         {"M0-relative VGPR moves", k_movrel_program, sizeof(k_movrel_program), movrel, movrel_at, nullptr},
         {"v_cvt_f32_f64", k_narrow_f64_program, sizeof(k_narrow_f64_program), narrow, narrow_f64_at, nullptr},
         {"v_cvt_norm_i16_f16 / u16", k_norm_f16_program, sizeof(k_norm_f16_program), compute_info(64, 0),
