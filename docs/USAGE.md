@@ -1,0 +1,123 @@
+# Usage
+
+Run a title directly from the command line, or with no arguments to open the
+launcher shipped beside `sludgemu.exe` (see [launcher/README.md](../launcher/README.md)):
+
+```powershell
+.\sludgemu.exe [options] PACKAGE_OR_EXE [-- title arguments]
+```
+
+`PACKAGE_OR_EXE` is a package directory or a title executable. Use `--`
+to separate the title's arguments from sludgemu's options.
+
+Fullscreen is `F11` or `Alt+Enter`. The emulated console model defaults to
+Series X on hosts with at least 24 GB RAM and 10 GB VRAM, and Series S
+otherwise (override with `--model=`).
+
+## Command-line options
+
+| Option | Description |
+|---|---|
+| `--model=series-x` \| `--model=series-s` | Force the emulated console profile |
+| `--console` | Open a live log console window |
+| `--log-level=LEVEL` | `trace`, `debug`, `info` (default), `warn`, or `error` |
+| `--frame-stats` | Log presents per second and the longest frame interval, every second |
+| `--profile` | Write a Chrome-trace profile to `sludgemu_profile.json` beside `sludgemu.exe` |
+| `--profile=PATH` | Write the profile trace to `PATH` |
+| `--gpu-debug` | Enable the D3D12 debug layer and device removal reports (DRED) |
+| `--gpu-dred` | Enable device removal reports without the D3D12 debug layer |
+| `--gpu-serialize` | Wait for the GPU after every title submission (timing diagnostics) |
+| `--gpu-warp` | Run on the WARP software rasterizer instead of the GPU |
+| `--upscaler=fsr` \| `--upscaler=dlss` | Upscaler for the title's upscale calls; default `fsr` (see [DLSS](#dlss)) |
+| `--no-warm-pipelines` | Start the title without preparing recorded pipelines first (see [Shader preparation](#shader-preparation)) |
+| `--frame-dump` | Enable frame dumps; press `F9` in the title window to dump the next frame |
+| `--frame-dump=DIR` | Frame dumps to `DIR` (relative paths resolve against the launch directory); default is `frame_dumps` beside `sludgemu.exe` |
+| `--frame-dump-at=SECONDS` | Also dump the frame presented that many seconds after the title's first present; implies `--frame-dump` |
+| `--break-on-stub` | Break into the debugger when an unimplemented import is called |
+| `--dump-threads-after=SECONDS` | Log every thread's backtrace every `SECONDS` seconds (hang diagnosis) |
+| `--watch-write=SPEC` | Log every write to an 8-byte-aligned location: `module.dll+0xRVA`, `0xADDRESS`, or `ldrentry:N` (the Nth, 1-based, entry of the native loader's load-order module list) |
+| `--trace-exec=SPEC[,SPEC...]` | Log registers when up to 3 code locations execute; each is `module.dll+0xRVA` or `0xADDRESS` |
+
+## Environment variables
+
+Set these for the `sludgemu.exe` process (PowerShell: `$env:NAME = "value"`).
+
+| Variable | Description |
+|---|---|
+| `SLUDGE_OVERLAY=1` | Show the in-game overlay from the first frame; see [OVERLAY.md](OVERLAY.md). Any value not starting with `0` enables it |
+| `SLUDGE_PROFILE=1` | Enable profiling, as `--profile` |
+| `SLUDGE_PROFILE_PATH=PATH` | Profile trace path, as `--profile=PATH` |
+| `SLUDGE_SHADER_CACHE=0` | Disable the persistent shader disk cache |
+| `SLUDGE_SHADER_BACKEND=dxil` \| `hlsl` | Shader backend (default `dxil`; `hlsl` sends every program through DXC; unknown values warn and use DXIL) |
+| `SLUDGE_DXIL_VALIDATE=1` | Validate every DXIL program with `dxil.dll` when present |
+| `SLUDGE_SHADER_DUMP=DIR` | Dump raw shader code and inputs (`.bin`, `.info`) plus translated HLSL (`.hlsl`) or the DXIL container (`.dxil`) there; retranslate offline with `shader_tool` |
+| `SLUDGE_TARGET_TILES=0` | Disable shared tile backing for render targets and depth textures (whole desktop textures) |
+| `SLUDGE_CAPTURE_FRAMES=FIRST[,COUNT[,STRIDE]]` | Save presented frames as BMP (`frame_NNNNNN.bmp`); `COUNT` defaults to 1, `STRIDE` to 1 |
+| `SLUDGE_CAPTURE_DIR=DIR` | Directory for `SLUDGE_CAPTURE_FRAMES` output (default: current directory) |
+| `SLUDGE_RENDERDOC_FRAME=N[,N...]` | Under RenderDoc or PIX, capture these frame numbers (up to 16). `F12` in the title window captures the next frame; PIX writes `sludgemu_frameN.wpix` beside `sludgemu.exe`, RenderDoc uses its own settings |
+| `SLUDGE_TRACE_TEXTURES=WxH` | Log the life of textures of that size; pair with the next variable to also dump what each load read |
+| `SLUDGE_TRACE_TEXTURES_DUMP=DIR` | Dump directory for `SLUDGE_TRACE_TEXTURES` loads |
+| `SLUDGE_TRACE_SKIP=N` | With `--trace-exec`, skip the first `N` hits of each location before logging |
+| `SLUDGE_TRACE_DUMP=BYTES` | With `--trace-exec`, also dump that many bytes at readable pointer registers |
+| `SLUDGE_VA_HISTORY_DUMP=PATH` | Stream the virtual-address ownership history CSV to `PATH`; analyze it with `tools/correlate_va_history.py` |
+| `SLUDGE_PAD_SCRIPT=SCRIPT` \| `@PATH` | Replay scripted virtual-gamepad input for deterministic testing (see below) |
+
+`SLUDGE_PAD_SCRIPT` tokens are `START_MS:BUTTON:HOLD_MS`, separated by
+commas and/or whitespace, with `#` comments to end of line. An empty or `0`
+hold means 200 ms. Buttons: `A B X Y MENU START VIEW BACK UP DOWN LEFT
+RIGHT LB RB LS RS LT RT LS_UP LS_DOWN LS_LEFT LS_RIGHT RS_UP RS_DOWN
+RS_LEFT RS_RIGHT`. Limits: 4096 events, 256 KiB script file.
+
+## Shader preparation
+
+Shaders are translated and compiled on first use, which can cause hitches
+or skipped draws; compiled shaders are cached for later runs.
+
+After a driver or emulator update, sludgemu may prepare previously recorded
+pipelines before starting the title. **Translating shaders** rebuilds shaders
+from cached title code. **Preparing shaders** compiles pipelines to populate
+the driver's cache. Use `--no-warm-pipelines` to skip preparation at startup
+and compile on demand instead.
+
+## Output locations
+
+Beside `sludgemu.exe`:
+
+- `sludgemu.log` — runtime log (share only relevant, redacted excerpts)
+- `sludgemu_crash.dmp` — crash dump, on crashes
+- `sludgemu_profile.json` — profile trace, with `--profile`
+- `frame_dumps\frame_YYYYMMDD_HHMMSS\` — frame dumps from `--frame-dump`, each with `index.txt`, `index.html`, and `thumbs.bin`
+- `sludgemu_frameN.wpix` — PIX captures
+
+Under `%LOCALAPPDATA%\sludgemu\TITLE_ID\`:
+
+- `saves\` — title saves
+- `storage\` — title storage
+- `shader_cache\` — shader cache, code store, and recorded-pipeline data for warm-up
+
+Frame BMP captures go to `SLUDGE_CAPTURE_DIR`, shader dumps to
+`SLUDGE_SHADER_DUMP`, and texture dumps to `SLUDGE_TRACE_TEXTURES_DUMP`.
+
+## DLSS
+
+`--upscaler=fsr` (default) uses AMD FidelityFX. On supported NVIDIA GPUs,
+`--upscaler=dlss` uses DLSS through Streamline and falls back to FidelityFX
+when DLSS is unavailable or can't process a frame.
+
+The build does not ship the Streamline runtime. To use DLSS, obtain the
+official Streamline SDK release, review its licenses, and place the
+production `sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll`, and
+`nvngx_dlss.dll` beside `sludgemu.exe` (not the `development` builds;
+only NVIDIA-signed runtimes are loaded). See
+[Third-Party notices](../THIRD_PARTY.md#fetched-at-build-time).
+
+## Sharing diagnostics safely
+
+Logs, crash dumps, profile traces, frame captures, shader dumps, and VA
+history files are diagnostic artifacts of a specific run: they can contain
+the title's rendered frames and shader code, memory contents (including
+save data), local paths, title IDs, and hardware details. Review a file
+before sharing it, and share only the artifact a report needs. Never
+include or link title files, keys, or GDK material; see
+[Contributing](../README.md#contributing) in the top-level README.
+

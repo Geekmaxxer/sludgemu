@@ -345,15 +345,16 @@ add_custom_command(OUTPUT ${translator_hash}
     COMMENT "Hashing the shader translator sources")
 target_sources(sludgemu PRIVATE ${translator_hash})
 
-# The overlay icon: sludgemu32.png (repo root) decoded at build time into RGBA
+# The overlay icon: sludgemu32.png decoded at build time into RGBA
 # bytes the overlay blits into its font atlas at first activation (see
 # gpu/overlay.cpp). Baked into the executable: no decoder linked, no file shipped.
+set(overlay_png ${PROJECT_SOURCE_DIR}/assets/icons/sludgemu32.png)
 set(overlay_icon ${CMAKE_CURRENT_BINARY_DIR}/generated/overlay_icon.h)
 add_custom_command(OUTPUT ${overlay_icon}
     COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
         -File ${PROJECT_SOURCE_DIR}/cmake/png_to_rgba_header.ps1
-        -Png ${PROJECT_SOURCE_DIR}/sludgemu32.png -Out ${overlay_icon}
-    DEPENDS ${PROJECT_SOURCE_DIR}/sludgemu32.png ${PROJECT_SOURCE_DIR}/cmake/png_to_rgba_header.ps1
+        -Png ${overlay_png} -Out ${overlay_icon}
+    DEPENDS ${overlay_png} ${PROJECT_SOURCE_DIR}/cmake/png_to_rgba_header.ps1
     COMMENT "Embedding sludgemu32.png as overlay icon pixels")
 target_sources(sludgemu PRIVATE ${overlay_icon})
 target_link_libraries(sludgemu PRIVATE sludge_shader agility sludge_options shell32 user32 winmm synchronization delayimp

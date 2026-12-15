@@ -99,7 +99,15 @@ native runtime: it only starts `sludgemu.exe` as a child process.
 
 ## Build and test
 
-From this directory:
+The normal build is the repository-root CMake build, which also builds
+this launcher: the default build produces `sludgemu.exe` and
+`sludgemu-launcher.exe` alongside each other and requires Node.js
+(with npm) and an MSVC-target Rust toolchain (`cargo`/`rustc` for
+`x86_64-pc-windows-msvc`). For a native-only build, pass
+`-DSLUDGE_BUILD_LAUNCHER=OFF` at configure time (for example
+`cmake --preset ninja-release -DSLUDGE_BUILD_LAUNCHER=OFF`).
+
+To build and test the launcher on its own, from this directory:
 
     npm install
     npm run typecheck
@@ -114,7 +122,10 @@ parsing, base64):
 
 ## Packaging
 
-`scripts/package.ps1` is standalone (it does not use CMake). It installs
+`scripts/package.ps1` is standalone (it does not use CMake and does not build
+the native runtime — build that first with CMake as above). Packaging is
+optional, only needed to assemble a redistributable folder; the CMake build
+output runs as-is. It installs
 dependencies reproducibly with `npm ci` from the committed lockfile,
 builds the launcher with `tauri build --no-bundle`, and assembles one
 folder containing `sludgemu-launcher.exe`, `sludgemu.exe`, an explicit
@@ -133,8 +144,9 @@ the whole runtime `assets/fonts` directory (Inter TTF files and their
     powershell -File scripts/package.ps1 -NativeDir C:\path\to\native\bin
     powershell -File scripts/package.ps1 -OverlayAssetsDir C:\path\to\overlay-bin -OutputDir build\my-package
 
-With no parameters it auto-detects the native output under
-`build/ninja-release/bin` (then the vs2026 output; overlay assets take
+With no parameters it auto-detects the native output in this order:
+`build/vs2026/bin/RelWithDebInfo`, `build/ninja-release/bin`,
+`build/vs2026/bin/Debug`, `build/ninja-debug/bin` (overlay assets take
 precedence for fonts/licenses) and writes to a fresh
 `build/launcher-package-<timestamp>` folder. The script never deletes
 an output directory: an explicitly given destination must be absent or
@@ -170,6 +182,7 @@ exactly in `src-tauri/Cargo.toml` with a committed `Cargo.lock`.
 The components in `src/components/ui/` are copied verbatim from the
 shadcn/ui registry (new-york style); see `THIRD_PARTY_LAUNCHER.md`.
 App icons are the project-supplied `sludgemu16/32/64/128.png` files kept
-at the repository root and referenced by `tauri.conf.json`; the
-generated `src-tauri/icons/icon.ico` embeds the supplied 16/32 PNGs, and
-the titlebar logo imports the supplied 32 px PNG from the root.
+in the shared `assets/icons/` directory at the repository root and
+referenced by `tauri.conf.json`; the generated
+`src-tauri/icons/icon.ico` embeds the supplied 16/32 PNGs, and the
+titlebar logo imports the supplied 128 px PNG from `assets/icons/`.

@@ -7,7 +7,6 @@ edition = "2021"
 
 [lib]
 name = "launcher_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "=2.8.1", features = [] }
@@ -20,7 +19,9 @@ rfd = "=0.18.0"
 base64 = "=0.23.1"
 
 [profile.release]
-opt-level = 3
-lto = true
-codegen-units = 1
+# The launcher only starts the emulator. Keep LLVM's whole-program link
+# out of the edit/build loop and let rustc parallelize code generation.
+opt-level = 1
+lto = "off"
+incremental = true
 strip = true

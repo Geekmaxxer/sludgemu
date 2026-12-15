@@ -2,8 +2,9 @@
 
 ## Process model
 
-`sludgemu.exe` is a normal GUI-subsystem Windows program. It maps the title into its own
-process; there is no separate launcher process and no hosted view. To the user the title looks
+With no arguments, `sludgemu.exe` opens `sludgemu-launcher.exe` and exits. Selecting Play
+starts `sludgemu.exe` with a title path, just like a direct command-line launch.
+The runtime maps the title into its own process. To the user the title looks
 like any native game: it creates its own top-level window, which we turn into a resizable
 desktop window with borderless fullscreen on F11 / Alt+Enter.
 
