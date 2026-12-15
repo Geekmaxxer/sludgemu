@@ -208,6 +208,10 @@ HRESULT frame_set_interval(u32 length_us, u32 period, u32 flags) {
     if (length_us == 0 || period < 1 || period > 4)
         return E_INVALIDARG;
     AcquireSRWLockExclusive(&g_pacer.lock);
+    // The current interval keeps its start: only what follows has the new length.
+    if (g_pacer.timeline_running)
+        g_pacer.timeline_start +=
+            (g_pacer.intervals_done - 1) * (us_to_qpc(g_pacer.length_us) - us_to_qpc(length_us));
     g_pacer.length_us = length_us;
     g_pacer.period = period;
     ReleaseSRWLockExclusive(&g_pacer.lock);

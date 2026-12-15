@@ -52,6 +52,7 @@ add_executable(sludgemu_tests
     pixel_link_test.cpp
     game_save_test.cpp
     profile_test.cpp
+    frame_pacing_test.cpp
     clzero_test.cpp
     overlay_test.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/overlay_telemetry.cpp
@@ -77,6 +78,7 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/gpu/reuse_order.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/ring_space.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/queue_backlog.cpp
+    ${PROJECT_SOURCE_DIR}/src/hle/d3d12/frame_pacing.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/shared_tiles.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/tile_classes.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/page_entries.cpp
