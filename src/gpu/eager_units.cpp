@@ -9,7 +9,7 @@
 #include "shaders/eager_compact_cs.h"
 #include "shaders/eager_flush_cs.h"
 #include "shaders/eager_mark_cs.h"
-#include "shaders/eager_merge_cs.h"
+#include "shaders/eager_sync_cs.h"
 
 // The shaders' copies of the layout (src/CMakeLists.txt, EAGER_DEFINES).
 static_assert(SHADER_EAGER_SUMMARY_OFFSET == 1056768 && SHADER_EAGER_BITS_OFFSET == 1064960 &&
@@ -24,10 +24,9 @@ static_assert(SHADER_EAGER_SUMMARY_OFFSET == 1056768 && SHADER_EAGER_BITS_OFFSET
 #define ROOT_SNAPSHOTS 4
 
 // Slots that can be live at once: each has a snapshot of its page in video memory (64 KiB), what the tile
-// and title memory last agreed on (see cs_merge). The translator's tables could name more.
+// and title memory last agreed on (see cs_sync). The translator's tables could name more.
 #define LIVE_SLOTS     1024u
 #define SNAPSHOT_BYTES 65536u
-#define SEED           0x80000000u
 static_assert(LIVE_SLOTS <= SHADER_EAGER_SLOTS, "live slots are slots the tables can name");
 static_assert(LIVE_SLOTS % 1024 == 0, "cs_compact's group takes slots 1024 at a time");
 
@@ -42,7 +41,8 @@ static_assert(LIVE_SLOTS % 1024 == 0, "cs_compact's group takes slots 1024 at a 
 #define CHUNK_ENTRIES   (BLOCK_ENTRIES / CHUNKS)
 
 // A slot's life: taken (gpu_eager_add) -> its bits cleared, snapshot seeded, info and entry put up by the
-// next gpu_eager_record -> removed (gpu_eager_remove): info and entry taken down, bits cleared by the next
+// next gpu_eager_record -> synced once the work handed before it was taken is done (`settle`), which may
+// have written the tile without noting it -> removed (gpu_eager_remove): info and entry taken down, bits cleared by the next
 // record, which takes `freed` -> free once `freed` is reached (no work handed before the entry went
 // down still runs). The flush passes find slots by their info (zero: none), so info only names a tile and
 // window the slot's bits belong to: up after its bits are cleared, down before it is reused.
@@ -50,6 +50,9 @@ struct Slot {
     u64 page;             // title address of the page, 0 where free
     u32 info[4];          // tile, window (desktop GPU addresses); zeros once removed
     ID3D12Resource* hold; // a reference on the window's buffer, or null
+    u32* seed;            // what the snapshot starts as (SNAPSHOT_BYTES), until it goes up
+    bool settling;        // synced once `settle` is reached
+    GpuRetirePoint settle;
     bool retiring;        // removed, not free yet
     bool point_taken;     // `freed` was taken
     GpuRetirePoint freed;
@@ -61,7 +64,7 @@ static struct {
     ID3D12RootSignature* signature;
     ID3D12PipelineState* compact;
     ID3D12PipelineState* flush;
-    ID3D12PipelineState* merge;
+    ID3D12PipelineState* sync;
     ID3D12PipelineState* mark;
     ID3D12CommandSignature* records; // constants, SRV, UAV, dispatch
     ID3D12Resource* eager;           // the miss record's buffer
@@ -82,14 +85,12 @@ static struct {
     u32* blocks[SHADER_EAGER_BLOCKS]; // block 0 stays all zeros (never allocated)
     u32 block_count;
     u32 dirty[SHADER_EAGER_BLOCKS]; // per block, a bit per chunk of CHUNK_ENTRIES entries
-    // Until the next record: slots whose bits go to zero (taken or removed), slots taken (seeded), merges.
+    // Until the next record: slots whose bits go to zero (taken or removed), slots to sync.
     u32 clears[LIVE_SLOTS];
     u32 clear_count;
-    u32 seeds[LIVE_SLOTS];
-    u32 seed_count;
-    u32 merges[LIVE_SLOTS];
-    u32 merge_count;
-    bool merged[LIVE_SLOTS];
+    u32 syncs[LIVE_SLOTS];
+    u32 sync_count;
+    bool synced[LIVE_SLOTS]; // in `syncs`
     EagerStats stats;
 } g_eager = {SRWLOCK_INIT};
 
@@ -133,14 +134,14 @@ void gpu_eager_init() {
     if (SUCCEEDED(hr)) {
         g_eager.compact = make_pipeline(k_eager_compact_cs, sizeof(k_eager_compact_cs));
         g_eager.flush = make_pipeline(k_eager_flush_cs, sizeof(k_eager_flush_cs));
-        g_eager.merge = make_pipeline(k_eager_merge_cs, sizeof(k_eager_merge_cs));
+        g_eager.sync = make_pipeline(k_eager_sync_cs, sizeof(k_eager_sync_cs));
         g_eager.mark = make_pipeline(k_eager_mark_cs, sizeof(k_eager_mark_cs));
         D3D12_INDIRECT_ARGUMENT_DESC arguments[4] = {};
         arguments[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
         arguments[0].Constant.RootParameterIndex = ROOT_PARAMS;
         arguments[0].Constant.Num32BitValuesToSet = 2;
-        arguments[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW;
-        arguments[1].ShaderResourceView.RootParameterIndex = ROOT_SRC;
+        arguments[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW;
+        arguments[1].UnorderedAccessView.RootParameterIndex = ROOT_SRC;
         arguments[2].Type = D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW;
         arguments[2].UnorderedAccessView.RootParameterIndex = ROOT_DST;
         arguments[3].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
@@ -155,7 +156,7 @@ void gpu_eager_init() {
     g_eager.snapshots =
         make_buffer(D3D12_HEAP_TYPE_DEFAULT, (u64)LIVE_SLOTS * SNAPSHOT_BYTES, "eager units: snapshots");
     void* zeros = nullptr;
-    if (FAILED(hr) || !g_eager.compact || !g_eager.flush || !g_eager.merge || !g_eager.mark || !g_eager.records ||
+    if (FAILED(hr) || !g_eager.compact || !g_eager.flush || !g_eager.sync || !g_eager.mark || !g_eager.records ||
         !g_eager.info ||
         !g_eager.zeros || !g_eager.snapshots || FAILED(g_eager.zeros->Map(0, nullptr, &zeros))) {
         LOG_W("gpu",
@@ -209,21 +210,26 @@ static void retire_slots() {
             continue;
         if (slot.hold)
             slot.hold->Release();
+        free(slot.seed);
         slot = {};
     }
 }
 
-u32 gpu_eager_add(u64 page, u64 tile, u64 window, ID3D12Resource* hold) {
+u32 gpu_eager_add(u64 page, u64 tile, u64 window, ID3D12Resource* hold, const void* contents) {
+    u32* seed = (u32*)malloc(SNAPSHOT_BYTES);
     if (!g_eager.ready || (page >> SHADER_DIRECTORY_GRANULE_SHIFT) >= SHADER_DIRECTORY_GRANULES || !tile ||
-        !window) {
+        !window || !seed) {
+        free(seed);
         if (hold)
             hold->Release();
         return 0;
     }
+    memcpy(seed, contents, SNAPSHOT_BYTES);
     AcquireSRWLockExclusive(&g_eager.lock);
     retire_slots();
     if (g_eager.stopped) {
         ReleaseSRWLockExclusive(&g_eager.lock);
+        free(seed);
         if (hold)
             hold->Release();
         return 0;
@@ -233,6 +239,7 @@ u32 gpu_eager_add(u64 page, u64 tile, u64 window, ID3D12Resource* hold) {
         s++;
     if (s == LIVE_SLOTS || !block_of((u32)(page >> SHADER_DIRECTORY_GRANULE_SHIFT), true)) {
         ReleaseSRWLockExclusive(&g_eager.lock);
+        free(seed);
         if (hold)
             hold->Release();
         return 0;
@@ -243,12 +250,16 @@ u32 gpu_eager_add(u64 page, u64 tile, u64 window, ID3D12Resource* hold) {
     slot = {};
     slot.page = page;
     slot.hold = hold;
+    slot.seed = seed;
+    // Work handed until now may write the tile without noting it (the entry isn't up yet): once it is
+    // done, a sync carries what it wrote.
+    slot.settling = true;
+    gpu_handed_point(&slot.settle);
     slot.info[0] = (u32)tile;
     slot.info[1] = (u32)(tile >> 32);
     slot.info[2] = (u32)window;
     slot.info[3] = (u32)(window >> 32);
     g_eager.clears[g_eager.clear_count++] = s;
-    g_eager.seeds[g_eager.seed_count++] = s;
     g_eager.info_dirty = true;
     set_entry(page, s + 1);
     InterlockedIncrement(&g_eager.live);
@@ -279,9 +290,11 @@ void gpu_eager_remove(u32 slot) {
         s.page = 0;
         s.retiring = true;
         s.point_taken = false;
-        // A seed or merge still waiting finds the slot gone (see gpu_eager_record); its bits go to zero.
+        // A sync still waiting finds the slot gone (see gpu_eager_record); its bits go to zero.
         g_eager.clears[g_eager.clear_count++] = slot;
-        g_eager.merged[slot] = false;
+        free(s.seed);
+        s.seed = nullptr;
+        s.settling = false;
         g_eager.info_dirty = true;
         InterlockedDecrement(&g_eager.live);
         g_eager.stats.removed++;
@@ -289,25 +302,44 @@ void gpu_eager_remove(u32 slot) {
     ReleaseSRWLockExclusive(&g_eager.lock);
 }
 
+// Lock held.
+static void queue_sync(u32 slot) {
+    if (g_eager.slots[slot].page && !g_eager.synced[slot]) {
+        g_eager.synced[slot] = true;
+        g_eager.syncs[g_eager.sync_count++] = slot;
+    }
+}
+
 void gpu_eager_merge(u32 slot) {
     if (slot >= LIVE_SLOTS)
         return;
     AcquireSRWLockExclusive(&g_eager.lock);
-    if (g_eager.slots[slot].page && !g_eager.merged[slot]) {
-        g_eager.merged[slot] = true;
-        g_eager.merges[g_eager.merge_count++] = slot;
-    }
+    queue_sync(slot);
     ReleaseSRWLockExclusive(&g_eager.lock);
+}
+
+// Slots whose work handed before they were taken is done get their sync. Lock held.
+static void settle_slots() {
+    for (u32 s = 0; s < g_eager.high; s++) {
+        Slot& slot = g_eager.slots[s];
+        if (slot.settling && !slot.seed && gpu_retire_point_reached(slot.settle)) {
+            slot.settling = false;
+            queue_sync(s);
+        }
+    }
 }
 
 bool gpu_eager_pending() {
     if (!g_eager.ready)
         return false;
-    AcquireSRWLockShared(&g_eager.lock);
-    bool pending = g_eager.granules_dirty || g_eager.info_dirty || g_eager.clear_count || g_eager.merge_count;
+    AcquireSRWLockExclusive(&g_eager.lock);
+    settle_slots();
+    bool pending = g_eager.granules_dirty || g_eager.info_dirty || g_eager.clear_count || g_eager.sync_count;
     for (u32 b = 1; b < g_eager.block_count && !pending; b++)
         pending = g_eager.dirty[b] != 0;
-    ReleaseSRWLockShared(&g_eager.lock);
+    for (u32 s = 0; s < g_eager.high && !pending; s++)
+        pending = g_eager.slots[s].seed != nullptr;
+    ReleaseSRWLockExclusive(&g_eager.lock);
     return pending;
 }
 
@@ -320,14 +352,14 @@ static void global_barrier(ID3D12GraphicsCommandList7* list, D3D12_BARRIER_SYNC 
     list->Barrier(1, &group);
 }
 
-// A dispatch record of cs_merge for `slot`: from `src` to `dst`, every 4 KiB, `flags` (SEED or 0).
-static void write_record(u32* r, u32 slot, u32 flags, u32 src_lo, u32 src_hi, u32 dst_lo, u32 dst_hi) {
+// A dispatch record of cs_sync for `slot`, every 4 KiB of its page.
+static void write_sync_record(u32* r, u32 slot, const u32* info) {
     r[0] = slot;
-    r[1] = flags | 0xFFFFu;
-    r[2] = src_lo;
-    r[3] = src_hi;
-    r[4] = dst_lo;
-    r[5] = dst_hi;
+    r[1] = 0xFFFFu;
+    r[2] = info[0]; // the tile
+    r[3] = info[1];
+    r[4] = info[2]; // title memory
+    r[5] = info[3];
     r[6] = 16;
     r[7] = 1;
     r[8] = 1;
@@ -340,22 +372,29 @@ bool gpu_eager_record(ID3D12GraphicsCommandList* list, GpuRing* staging) {
     if (FAILED(list->QueryInterface(IID_PPV_ARGS(&l7))))
         return false;
     AcquireSRWLockExclusive(&g_eager.lock);
-    // Seeds and merges of slots removed since they were asked for are dropped.
-    u32 seeds = 0, merges = 0;
-    for (u32 i = 0; i < g_eager.seed_count; i++)
-        if (g_eager.slots[g_eager.seeds[i]].page)
-            g_eager.seeds[seeds++] = g_eager.seeds[i];
-    for (u32 i = 0; i < g_eager.merge_count; i++)
-        if (g_eager.slots[g_eager.merges[i]].page)
-            g_eager.merges[merges++] = g_eager.merges[i];
-    u64 bytes = (g_eager.info_dirty ? INFO_BYTES : 0) + (g_eager.granules_dirty ? GRANULE_ENTRIES * 4 : 0);
+    settle_slots();
+    // Syncs of slots removed since they were asked for are dropped.
+    u32 syncs = 0, seeds = 0;
+    for (u32 i = 0; i < g_eager.sync_count; i++) {
+        u32 slot = g_eager.syncs[i];
+        g_eager.synced[slot] = false;
+        if (g_eager.slots[slot].page)
+            g_eager.syncs[syncs++] = slot;
+    }
+    for (u32 s = 0; s < g_eager.high; s++)
+        seeds += g_eager.slots[s].seed != nullptr;
+    u64 bytes = (g_eager.info_dirty ? INFO_BYTES : 0) + (g_eager.granules_dirty ? GRANULE_ENTRIES * 4 : 0) +
+                (u64)seeds * SNAPSHOT_BYTES;
     for (u32 b = 1; b < g_eager.block_count; b++)
         for (u32 c = 0; c < CHUNKS; c++)
             bytes += (g_eager.dirty[b] >> c & 1) ? CHUNK_ENTRIES * 4 : 0;
-    bytes = ALIGN_UP(bytes, 256) + (u64)(seeds + merges) * RECORD_BYTES;
+    bytes = ALIGN_UP(bytes, 256) + (u64)syncs * RECORD_BYTES;
     bool any = bytes > 0 || g_eager.clear_count;
     u64 at = 0;
     if (!any || !gpu_ring_alloc(staging, bytes ? bytes : 256, 256, &at)) {
+        g_eager.sync_count = 0;
+        for (u32 i = 0; i < syncs; i++) // asked for again
+            queue_sync(g_eager.syncs[i]);
         ReleaseSRWLockExclusive(&g_eager.lock);
         l7->Release();
         return false;
@@ -374,6 +413,17 @@ bool gpu_eager_record(ID3D12GraphicsCommandList* list, GpuRing* staging) {
                        D3D12_BARRIER_ACCESS_COPY_DEST);
     g_eager.clear_count = 0;
     u64 pos = at;
+    // New slots' snapshots: what title memory held when they were taken (the tile copied back).
+    for (u32 s = 0; s < g_eager.high; s++) {
+        Slot& slot = g_eager.slots[s];
+        if (!slot.seed)
+            continue;
+        memcpy(staging->mapped + pos, slot.seed, SNAPSHOT_BYTES);
+        l7->CopyBufferRegion(g_eager.snapshots, (u64)s * SNAPSHOT_BYTES, staging->buffer, pos, SNAPSHOT_BYTES);
+        pos += SNAPSHOT_BYTES;
+        free(slot.seed);
+        slot.seed = nullptr;
+    }
     if (g_eager.info_dirty) {
         u32* info = (u32*)(staging->mapped + pos);
         memset(info, 0, INFO_BYTES);
@@ -411,37 +461,23 @@ bool gpu_eager_record(ID3D12GraphicsCommandList* list, GpuRing* staging) {
             slot.point_taken = true;
         }
     }
-    if (seeds || merges) {
+    if (syncs) {
         u64 records = ALIGN_UP(pos, 256);
         u32* r = (u32*)(staging->mapped + records);
-        for (u32 i = 0; i < seeds; i++, r += RECORD_BYTES / 4) {
-            const u32* info = g_eager.slots[g_eager.seeds[i]].info;
-            write_record(r, g_eager.seeds[i], SEED, info[0], info[1], info[0], info[1]); // the tile
-        }
-        for (u32 i = 0; i < merges; i++, r += RECORD_BYTES / 4) {
-            const u32* info = g_eager.slots[g_eager.merges[i]].info;
-            write_record(r, g_eager.merges[i], 0, info[2], info[3], info[0], info[1]); // title memory -> tile
-            g_eager.merged[g_eager.merges[i]] = false;
-        }
-        // After this list's copies into tiles; before the title's work, which waits for the list.
+        for (u32 i = 0; i < syncs; i++, r += RECORD_BYTES / 4)
+            write_sync_record(r, g_eager.syncs[i], g_eager.slots[g_eager.syncs[i]].info);
+        // After this list's copies (snapshots, uploads into tiles); before the title's work, which waits
+        // for the list.
         global_barrier(l7, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST,
                        D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
         l7->SetComputeRootSignature(g_eager.signature);
-        l7->SetPipelineState(g_eager.merge);
+        l7->SetPipelineState(g_eager.sync);
         l7->SetComputeRootUnorderedAccessView(ROOT_EAGER, g_eager.eager_address);
         l7->SetComputeRootUnorderedAccessView(ROOT_SNAPSHOTS, g_eager.snapshots_address);
-        if (seeds)
-            l7->ExecuteIndirect(g_eager.records, seeds, staging->buffer, records, nullptr, 0);
-        if (seeds && merges)
-            global_barrier(l7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                           D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
-        if (merges)
-            l7->ExecuteIndirect(g_eager.records, merges, staging->buffer, records + (u64)seeds * RECORD_BYTES,
-                                nullptr, 0);
-        g_eager.stats.merges += merges;
+        l7->ExecuteIndirect(g_eager.records, syncs, staging->buffer, records, nullptr, 0);
+        g_eager.stats.merges += syncs;
     }
-    g_eager.seed_count = 0;
-    g_eager.merge_count = 0;
+    g_eager.sync_count = 0;
     ReleaseSRWLockExclusive(&g_eager.lock);
     l7->Release();
     return true;
@@ -476,7 +512,7 @@ bool gpu_eager_record_flush_at(ID3D12GraphicsCommandList7* list, ID3D12Resource*
     list->SetComputeRootSignature(g_eager.signature);
     list->SetPipelineState(g_eager.compact);
     list->SetComputeRoot32BitConstant(ROOT_PARAMS, LIVE_SLOTS, 0);
-    list->SetComputeRootShaderResourceView(ROOT_SRC, g_eager.info->GetGPUVirtualAddress());
+    list->SetComputeRootUnorderedAccessView(ROOT_SRC, g_eager.info->GetGPUVirtualAddress());
     list->SetComputeRootUnorderedAccessView(ROOT_DST, records);
     list->SetComputeRootUnorderedAccessView(ROOT_EAGER, g_eager.eager_address);
     list->SetComputeRootUnorderedAccessView(ROOT_SNAPSHOTS, g_eager.snapshots_address);

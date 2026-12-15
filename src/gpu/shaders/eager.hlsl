@@ -5,21 +5,22 @@
 // bitmap per slot (a bit per dword).
 //
 // cs_compact (one group): for each slot with a summary, takes the summary and writes a dispatch record for
-// cs_flush: the slot, its summary, its tile (root SRV), its window over title memory (root UAV), and 16
-// groups, one per 4 KiB. The record count goes first.
+// cs_flush: the slot, its summary, its tile (u3), its window over title memory (u0), and 16 groups, one
+// per 4 KiB. The record count goes first.
 // cs_flush (a dispatch per record, through ExecuteIndirect): takes the bits of its 4 KiB and copies the
-// dwords they name from the tile (t0) to title memory (u0) and the slot's snapshot (u2).
-// cs_merge (a dispatch per record, records written by the CPU): the dwords of its 4 KiB of title memory
-// (t0) that differ from the snapshot were written by the CPU since the tile and title memory last agreed:
-// those go to the tile (u0) and the snapshot. The rest stay as GPU work leaves them, which may write the
-// tile meanwhile (other queues' work runs while the page tables' queue does). With SEED in the summary
-// word, the snapshot takes t0 (the tile, then equal to title memory) instead: a slot just taken.
+// dwords they name from the tile (u3) to title memory (u0) and the slot's snapshot (u2).
+// cs_sync (a dispatch per record, records written by the CPU): the slot's snapshot holds what the tile (u3)
+// and title memory (u0) last agreed on. A dword of title memory that differs from it was written by the
+// CPU since: it goes to the tile. A dword of the tile that differs from it was written by GPU work (one
+// that noted nothing, or whose flush hasn't run yet): it goes to title memory. Either way the snapshot
+// takes the new value. GPU work running meanwhile on other queues (the page tables' queue doesn't wait
+// for it) loses nothing: a dword it writes later than the pass reads it still differs from the snapshot.
+// A dword both wrote is the CPU's (the title raced its own GPU work there).
 
 // cs_mark (written by copies and other non-shader writes): notes the dwords of [a + b << 32, + c bytes)
 // that are in eager units, as translated stores do.
 
-#define ROOT_SIGNATURE "RootConstants(num32BitConstants=3, b0), SRV(t0), UAV(u0), UAV(u1), UAV(u2)"
-#define SEED 0x80000000u
+#define ROOT_SIGNATURE "RootConstants(num32BitConstants=3, b0), UAV(u3), UAV(u0), UAV(u1), UAV(u2)"
 #define SNAPSHOT_BYTES 65536 // per slot
 
 // As SHADER_EAGER_SUMMARY_OFFSET, SHADER_EAGER_BITS_OFFSET and SHADER_EAGER_SLOT_BITS_BYTES, relative to
@@ -29,14 +30,14 @@
 #endif
 
 struct Params {
-    uint a; // cs_compact: slots to look at; cs_flush/cs_merge: the slot; cs_mark: address, low half
-    uint b; // cs_flush: the summary taken; cs_merge: the 4 KiB to merge, a bit each; cs_mark: high half
+    uint a; // cs_compact: slots to look at; cs_flush/cs_sync: the slot; cs_mark: address, low half
+    uint b; // cs_flush: the summary taken; cs_sync: the 4 KiB to sync, a bit each; cs_mark: high half
     uint c; // cs_mark: bytes
 };
 
 ConstantBuffer<Params> p : register(b0);
-ByteAddressBuffer src : register(t0);   // cs_compact: slot info (4 dwords per slot); cs_flush: the tile; cs_merge: title memory
-RWByteAddressBuffer dst : register(u0); // cs_compact: the records; cs_flush: title memory; cs_merge: the tile
+RWByteAddressBuffer src : register(u3); // cs_compact: slot info (4 dwords per slot); cs_flush, cs_sync: the tile
+RWByteAddressBuffer dst : register(u0); // cs_compact: the records; cs_flush, cs_sync: title memory
 RWByteAddressBuffer eager : register(u1);
 RWByteAddressBuffer snapshots : register(u2); // SNAPSHOT_BYTES per slot
 
@@ -95,22 +96,22 @@ void cs_flush(uint t : SV_GroupIndex, uint3 group : SV_GroupID) {
 
 [RootSignature(ROOT_SIGNATURE)]
 [numthreads(256, 1, 1)]
-void cs_merge(uint t : SV_GroupIndex, uint3 group : SV_GroupID) {
+void cs_sync(uint t : SV_GroupIndex, uint3 group : SV_GroupID) {
     uint part = group.x;
     if (((p.b >> part) & 1) == 0)
         return;
     uint at = part * 4096 + t * 16;
     uint snap = p.a * SNAPSHOT_BYTES + at;
-    uint4 v = src.Load4(at);
-    if (p.b & SEED) {
-        snapshots.Store4(snap, v);
-        return;
-    }
     uint4 s = snapshots.Load4(snap);
+    uint4 tile = src.Load4(at);
+    uint4 mem = dst.Load4(at);
     [unroll] for (uint k = 0; k < 4; k++) {
-        if (v[k] != s[k]) {
-            dst.Store(at + k * 4, v[k]);
-            snapshots.Store(snap + k * 4, v[k]);
+        if (mem[k] != s[k]) {
+            src.Store(at + k * 4, mem[k]);
+            snapshots.Store(snap + k * 4, mem[k]);
+        } else if (tile[k] != s[k]) {
+            dst.Store(at + k * 4, tile[k]);
+            snapshots.Store(snap + k * 4, tile[k]);
         }
     }
 }

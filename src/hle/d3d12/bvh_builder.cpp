@@ -248,6 +248,13 @@ static void bvh_get_prebuild_info(BvhBuilder* self,
     prebuild_info(self, inputs, info);
 }
 
+// Translates the title memory a top-level structure's stand-in nodes are written to by our passes, which
+// note what they write for eager units (list_note_written_at).
+static bool translate_nodes(ConsoleCommandList* list, u64 address, u64 bytes, u64* desktop) {
+    PtTrackedWrites tracked_writes;
+    return list_translate_gpu_address(list, address, bytes, GPU_WRITE, desktop);
+}
+
 // Writes a 64-bit value to title GPU memory from the list, in order with its other work, as the list's
 // own immediate writes do (command_list_work.cpp write_values): routed like any GPU access and translated
 // for writing, then also written to title memory through a window, which the title's CPU reads.
@@ -531,8 +538,7 @@ static bool prepare_build(BvhBuilder* self, ConsoleCommandList* list,
                    (unsigned long long)b.DestAccelerationStructureData,
                    (unsigned long long)told.ResultDataMaxSizeInBytes, (unsigned long long)nodes_bytes);
     } else if (top && nodes_bytes &&
-               !list_translate_gpu_address(list, b.DestAccelerationStructureData, nodes_bytes, GPU_WRITE,
-                                           &nodes)) {
+               !translate_nodes(list, b.DestAccelerationStructureData, nodes_bytes, &nodes)) {
         LOG_W_ONCE("d3d12",
                    "acceleration structure 0x%llx is not GPU-writable title memory; title code finds no "
                    "hit data in it",
@@ -598,6 +604,8 @@ static bool prepare_build(BvhBuilder* self, ConsoleCommandList* list,
         } else {
             d.Inputs.InstanceDescs = copy;
             *pass_ran = true;
+            if (instance_nodes == nodes)
+                list_note_written_at(list, b.DestAccelerationStructureData, nodes_bytes);
         }
     }
     out->address = b.DestAccelerationStructureData;
@@ -764,11 +772,14 @@ static void bvh_copy(BvhBuilder* self, ConsoleCommandList* list, u64 dest, u64 s
     if (top) {
         nodes_bytes = title_bytes;
         if (!list_translate_gpu_address(list, source, title_bytes, GPU_READ, &nodes_from) ||
-            !list_translate_gpu_address(list, dest, title_bytes, GPU_WRITE, &nodes_to))
+            !translate_nodes(list, dest, title_bytes, &nodes_to))
             nodes_bytes = 0;
     }
-    if (nodes_bytes && rt_nodes_copy_record(list->desktop, nodes_from, nodes_to, nodes_bytes))
+    if (nodes_bytes && rt_nodes_copy_record(list->desktop, nodes_from, nodes_to, nodes_bytes)) {
+        if (top)
+            list_note_written_at(list, dest, nodes_bytes);
         list_restore_state(list);
+    }
     barrier_after(list);
     if (top)
         name_structure(list, dest, location, nodes.title, lease, source_lease);

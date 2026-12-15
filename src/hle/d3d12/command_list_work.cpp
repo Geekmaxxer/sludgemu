@@ -942,7 +942,6 @@ static void WINAPI list_atomic_copy_buffer_uint64(ConsoleCommandList* self, void
     atomic_copy(self, true, dst, dst_offset, src, src_offset, count, dependents, ranges);
 }
 
-static void note_written_at(ConsoleCommandList* self, u64 address, u64 bytes);
 
 static void WINAPI list_copy_memory_to_memory_x(ConsoleCommandList* self, UINT64 dst, UINT64 src, UINT64 size,
                                                 UINT) {
@@ -959,7 +958,7 @@ static void WINAPI list_copy_memory_to_memory_x(ConsoleCommandList* self, UINT64
         d.buffer->Release();
     if (sok) {
         self->desktop->CopyBufferRegion(d.buffer, d.offset, s.buffer, s.offset, size);
-        note_written_at(self, dst, size);
+        list_note_written_at(self, dst, size);
         // The current segment consumes both leases: the recorded copies stay backed until the segment's
         // references retire (fence-deferred), however long submission takes.
         if (self->segments && self->segment_count) {
@@ -1136,7 +1135,7 @@ static void forget_compute_bindings(ConsoleCommandList* self) {
 // A copy or resolve just recorded wrote `bytes` at `at` in buffer `console_resource` (a range taken with
 // list_buffer_range): the dwords go into eager units' bits as translated stores' do (gpu/eager_units.h),
 // predicated as the write was.
-static void note_written_at(ConsoleCommandList* self, u64 address, u64 bytes) {
+void list_note_written_at(ConsoleCommandList* self, u64 address, u64 bytes) {
     if (self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE || self->type == D3D12_COMMAND_LIST_TYPE_COPY ||
         !gpu_eager_record_mark(self->desktop, address, bytes)) {
         gpu_page_tables_note_untracked(address, bytes);
@@ -1149,7 +1148,7 @@ void list_note_written(ConsoleCommandList* self, void* console_resource, u64 at,
     ConsoleResource* r = (ConsoleResource*)console_resource;
     if (!r || r->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || at >= r->desc.Width || !bytes)
         return;
-    note_written_at(self, r->gpu_address + at, bytes < r->desc.Width - at ? bytes : r->desc.Width - at);
+    list_note_written_at(self, r->gpu_address + at, bytes < r->desc.Width - at ? bytes : r->desc.Width - at);
 }
 
 // What GPU work wrote in eager units reaches title memory before a bottom-of-pipe write lets the title

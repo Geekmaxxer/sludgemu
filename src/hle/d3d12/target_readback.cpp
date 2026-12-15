@@ -236,8 +236,13 @@ bool target_readback_record(ConsoleCommandList* list, const ConsoleResource* r, 
         return false;
     GpuAddress to;
     // Retile destination VA baked into the recording list: allocator owns any page-table pin,
-    // windows keep escaped disposition.
-    if (!list_translate_gpu(list, r->gpu_address, rb->extent_end, GPU_WRITE, &to, true, false)) {
+    // windows keep escaped disposition. The pass's writes are noted for eager units below.
+    bool translated;
+    {
+        PtTrackedWrites tracked_writes;
+        translated = list_translate_gpu(list, r->gpu_address, rb->extent_end, GPU_WRITE, &to, true, false);
+    }
+    if (!translated) {
         LOG_W_ONCE("d3d12", "a texture write-back's title memory (0x%llx+0x%llx) isn't GPU memory",
                    (unsigned long long)r->gpu_address, (unsigned long long)rb->extent_end);
         return false;
@@ -263,6 +268,7 @@ bool target_readback_record(ConsoleCommandList* list, const ConsoleResource* r, 
     D3D12_BARRIER_GROUP group = {D3D12_BARRIER_TYPE_GLOBAL, 1};
     group.pGlobalBarriers = &g;
     desktop->Barrier(1, &group);
+    list_note_written_at(list, r->gpu_address, rb->extent_end);
     if (!to.permanent && to.buffer)
         to.buffer->Release(); // lease consumed; the escaped baseline keeps the window mapped
     return true; // (the heaps were set either way)

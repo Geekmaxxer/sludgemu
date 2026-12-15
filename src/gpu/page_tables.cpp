@@ -3034,10 +3034,10 @@ struct OnTakenProfScope {
     }
 };
 
-// Makes a unit just copied back (tile and title memory alike, its writers done) eager, where every GPU
-// write that may reach it notes its dwords: a page of one address (a frame shown at one only), reached by
-// no write that notes nothing. Page tables and download locks held.
-static void make_eager(Unit* u, u64 key) {
+// Makes a unit just copied back eager (`contents`: what was copied back, all title memory holds of it now),
+// where every GPU write that may reach it notes its dwords: a page of one address (a frame shown at one
+// only), reached by no write that notes nothing. Page tables and download locks held.
+static void make_eager(Unit* u, u64 key, const void* contents) {
     if (u->eager || !gpu_eager_available() || u->tile == GPU_NO_TILE || !(u->flags & UNIT_HOST) || !u->va)
         return;
     u64 page = ALIGN_DOWN(u->va, MEM_PAGE_SIZE);
@@ -3054,7 +3054,7 @@ static void make_eager(Unit* u, u64 key) {
     if (!view || !gpu_window_translate_escaped(page, MEM_PAGE_SIZE, true, &w))
         return;
     u32 slot = gpu_eager_add(page, view->GetGPUVirtualAddress() + offset, w.desktop_address,
-                             !w.permanent ? w.buffer : nullptr);
+                             !w.permanent ? w.buffer : nullptr, contents);
     if (slot)
         u->eager = (u16)slot;
 }
@@ -3181,8 +3181,10 @@ static void on_taken(const void* addr) {
             u->copybacks_since = now;
             u->copybacks = 0;
         }
-        if (++u->copybacks >= EAGER_COPYBACKS && (u->flags & UNIT_HOST_CURRENT))
-            make_eager(u, key);
+        // Work still running may write the tile after the copy: the slot syncs the page once it is done.
+        u16 writable = u->write_4k ? u->write_4k : 0xFFFFu;
+        if (++u->copybacks >= EAGER_COPYBACKS && cur_host && (taken_mask & writable) == writable)
+            make_eager(u, key, g_pt.readback_mapped);
     }
     if (!u || !(u->flags & UNIT_TAKEN))
         give_subpages(va, give_mask);
@@ -3260,6 +3262,7 @@ void gpu_page_tables_init() {
     desc.MipLevels = 1;
     desc.SampleDesc.Count = 1;
     desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS; // eager units' passes write tiles through them
     HRESULT hr = S_OK;
     for (u32 v = 0; v < POOL_VIEWS && SUCCEEDED(hr); v++) {
         u32 heaps = GPU_TILE_MAX_HEAPS - v * POOL_VIEW_HEAPS;

@@ -15,9 +15,9 @@
 //   dword); before every signal of a queue (which is how the title learns work is done, see
 //   hle/d3d12/command_queue.cpp), a flush pass on that queue copies the noted dwords from the tile to title
 //   memory, through a window over it, and clears them.
-// - CPU writes: watched as for any page with a tile; at the next submission, the page tables' queue copies
-//   title memory into the tile through the window, as it is when that runs, leaving out dwords the GPU
-//   wrote that no flush has carried yet.
+// - CPU writes: watched as for any page with a tile; at the next submission, the page tables' queue syncs
+//   the tile and title memory (gpu/shaders/eager.hlsl cs_sync): against a snapshot of what both last
+//   agreed on, dwords title memory changed go to the tile and dwords the tile changed to title memory.
 // Only memory whose GPU writes all come from translated stores through descriptors can be eager: root views,
 // copies, clears and other writes the GPU makes on our behalf note nothing (the page tables keep such pages
 // lazy, see gpu_page_tables_tracked_writes).
@@ -36,14 +36,16 @@ u32 gpu_eager_stop(u64* pages, u32 max);
 
 // For the page tables, under their lock. Makes the page at title address `page` (64 KiB aligned) eager,
 // with its tile at desktop GPU address `tile` and title memory at desktop GPU address `window` (`hold`, if
-// not null, a reference on the window's buffer, released once the slot is retired). Returns the slot + 1,
-// or 0 when there is none free (the reference is released then).
-u32 gpu_eager_add(u64 page, u64 tile, u64 window, ID3D12Resource* hold);
+// not null, a reference on the window's buffer, released once the slot is retired). `contents`: what
+// title memory holds now (64 KiB, the tile as copied back). Work already handed to the queues may still
+// write the tile without noting it: once it is done, the page is synced. Returns the slot + 1, or 0 when
+// there is none free (the reference is released then).
+u32 gpu_eager_add(u64 page, u64 tile, u64 window, ID3D12Resource* hold, const void* contents);
 // The unit is lazy again: its entry goes at the next gpu_eager_record, and its slot keeps carrying what work
 // submitted until then writes, until that work is done.
 void gpu_eager_remove(u32 slot);
-// The CPU wrote the unit in `slot` since the last flush of the page tables: its tile takes title memory
-// with the next gpu_eager_record (instead of an upload).
+// The CPU wrote the unit in `slot` since the last flush of the page tables: it is synced with the next
+// gpu_eager_record (instead of an upload).
 void gpu_eager_merge(u32 slot);
 
 // For the page tables' flush: whether gpu_eager_record has anything to record.

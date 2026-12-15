@@ -44,6 +44,9 @@ void list_segment_note_ref(ConsoleCommandList* self, IUnknown* object);
 // A copy or resolve just recorded wrote `bytes` at `at` in buffer `console_resource`: noted for eager
 // units (gpu/eager_units.h).
 void list_note_written(ConsoleCommandList* self, void* console_resource, u64 at, u64 bytes);
+// The same for `bytes` of title memory at title GPU address `address`, written by a pass of our own
+// recorded just before. The list's compute bindings are set again for the title's next work.
+void list_note_written_at(ConsoleCommandList* self, u64 address, u64 bytes);
 // GPU writes through a buffer range: noted by the caller with list_note_written after recording them.
 ID3D12Resource* list_buffer_range(ConsoleCommandList* self, void* console_resource, u64 at, u64 size,
                                   GpuAccess access,
