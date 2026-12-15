@@ -180,6 +180,7 @@ add_executable(sludgemu WIN32
     hle/fidelityfx/fidelityfx.cpp
     hle/dstorage/bcpack.cpp
     hle/dstorage/dstorage.cpp
+    hle/dstorage/swizzle.cpp
 
     gpu/agility.cpp
     gpu/streamline.h

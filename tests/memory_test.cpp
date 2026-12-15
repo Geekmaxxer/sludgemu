@@ -3836,6 +3836,7 @@ void test_xdsp();
 void test_xma();
 void test_layout_addressing();
 void test_bcpack();
+void test_dstorage_swizzle();
 void test_shader_translate();
 void test_console_pipeline();
 void test_shader_lanes();
@@ -3944,6 +3945,7 @@ int main(int argc, char** argv) {
     test_xma();
     test_layout_addressing();
     test_bcpack();
+    test_dstorage_swizzle();
     test_shader_ir();
     test_shader_translate_ir();
     test_shader_translate();

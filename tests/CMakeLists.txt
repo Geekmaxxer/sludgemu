@@ -7,6 +7,7 @@ add_executable(sludgemu_tests
     xma_test.cpp
     layout_test.cpp
     bcpack_test.cpp
+    swizzle_test.cpp
     shader_translate_test.cpp
     console_pipeline_test.cpp
     shader_lanes_test.cpp
@@ -84,6 +85,7 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/gpu/page_entries.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/page_write.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/dstorage/bcpack.cpp
+    ${PROJECT_SOURCE_DIR}/src/hle/dstorage/swizzle.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/descriptor_shadow.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/view_records.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/placed_targets.cpp
