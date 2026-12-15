@@ -441,7 +441,7 @@ static CheckRecorded check_indirect_records(ConsoleCommandList* self, const Indi
         console_allocator_upload(self->allocator, rows * INDIRECT_CHECK_BATCH_ROW, INDIRECT_CHECK_BATCH_ROW,
                                  &cpu, &table, &offset) &&
         cpu == b.table + INDIRECT_CHECK_BATCH_HEADER + (u64)b.rows * INDIRECT_CHECK_BATCH_ROW) {
-        gpu_indirect_check_batch_put(&b, c);
+        gpu_indirect_check_batch_put(&b, c, false);
         return CHECK_BATCHED;
     }
     list_end_indirect_batch(self);
@@ -492,12 +492,13 @@ static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signatu
     }
     if (!max_count)
         return;
-    u64 args_off = 0, count_off = 0;
+    u64 args_off = 0, count_off = 0, args_va = 0, count_va = 0;
     u64 args_bytes = (u64)max_count * sig->byte_stride;
-    ID3D12Resource* args =
-        list_buffer_range(self, arguments, arguments_offset, args_bytes ? args_bytes : 1, GPU_READ, &args_off);
+    ID3D12Resource* args = list_buffer_range(self, arguments, arguments_offset, args_bytes ? args_bytes : 1,
+                                             GPU_READ, &args_off, &args_va);
     ID3D12Resource* count =
-        count_buffer ? list_buffer_range(self, count_buffer, count_offset, 4, GPU_READ, &count_off) : nullptr;
+        count_buffer ? list_buffer_range(self, count_buffer, count_offset, 4, GPU_READ, &count_off, &count_va)
+                     : nullptr;
     if (!args || (count_buffer && !count)) {
         LOG_W_ONCE("d3d12", "ExecuteIndirect with arguments outside GPU-visible memory skipped");
         return;
@@ -539,11 +540,11 @@ static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signatu
              : mesh                             ? INDIRECT_CHECK_DISPATCH_MESH
                                                 : INDIRECT_CHECK_DISPATCH;
     c.records_buffer = args;
-    c.records = args->GetGPUVirtualAddress() + args_off;
+    c.records = args_va;
     c.stride = sig->byte_stride;
     c.max_count = max_count;
     c.count_buffer = count;
-    c.count = count ? count->GetGPUVirtualAddress() + count_off : 0;
+    c.count = count ? count_va : 0;
     c.index_limit = index_limit(self->state);
     CheckRecorded recorded = CHECK_FAILED;
     u64 it0 = prof_enabled() ? prof_now_qpc() : 0;
@@ -603,7 +604,8 @@ static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signatu
         self->prof_ticks[CL_PROF_DRAW_CALL] += prof_now_qpc() - dt0;
         self->prof_counts[CL_PROF_DRAW_CALL]++;
     }
-    gpu_indirect_check_report(self->desktop, false);
+    if (recorded == CHECK_PASS)
+        gpu_indirect_check_report(self->desktop, false);
 }
 
 // --- copies ------------------------------------------------------------------------------------------

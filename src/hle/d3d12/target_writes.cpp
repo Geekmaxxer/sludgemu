@@ -296,7 +296,8 @@ void list_targets_layer_copy(ConsoleCommandList* self, const ConsoleResource* r,
 }
 
 // Notes the layout a barrier leaves a target texture in.
-static void note_layout(ConsoleCommandList* self, const ConsoleResource* r, D3D12_BARRIER_LAYOUT layout) {
+void list_targets_note_layout(ConsoleCommandList* self, const ConsoleResource* r,
+                              D3D12_BARRIER_LAYOUT layout) {
     u32 target = target_tiles_id(r);
     if (!target)
         return;
@@ -309,33 +310,6 @@ static void note_layout(ConsoleCommandList* self, const ConsoleResource* r, D3D1
     if (make_room((void**)&self->target_layouts, self->target_layout_count, &self->target_layout_capacity,
                   sizeof(TargetLayout)))
         self->target_layouts[self->target_layout_count++] = {target, layout};
-}
-
-void list_targets_resource_barriers(ConsoleCommandList* self, u32 count,
-                                    const D3D12_RESOURCE_BARRIER* barriers) {
-    for (u32 i = 0; i < count; i++) {
-        const D3D12_RESOURCE_BARRIER& b = barriers[i];
-        if (b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ||
-            (b.Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY))
-            continue;
-        const ConsoleResource* r = (const ConsoleResource*)b.Transition.pResource;
-        if (r && r->target)
-            note_layout(self, r,
-                        console_texture_layout(r, console_layout_from_state(b.Transition.StateAfter)));
-    }
-}
-
-void list_targets_barrier_groups(ConsoleCommandList* self, u32 count, const D3D12_BARRIER_GROUP* groups) {
-    for (u32 g = 0; g < count; g++) {
-        if (groups[g].Type != D3D12_BARRIER_TYPE_TEXTURE)
-            continue;
-        for (u32 i = 0; i < groups[g].NumBarriers; i++) {
-            const D3D12_TEXTURE_BARRIER& b = groups[g].pTextureBarriers[i];
-            const ConsoleResource* r = (const ConsoleResource*)b.pResource;
-            if (r && r->target)
-                note_layout(self, r, console_texture_layout(r, console_desktop_layout(b.LayoutAfter)));
-        }
-    }
 }
 
 // --- submission ------------------------------------------------------------------------------------

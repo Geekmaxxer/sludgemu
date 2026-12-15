@@ -114,6 +114,7 @@ struct IndirectCheckBatch {
     ID3D12Resource* destination;
     u64 records_base; // what rows' offsets count from
     u64 count_base;
+    u32 pending_count; // checks appended with count_stats=false, flushed on batch end
 };
 
 // Whether batched checks can be recorded (the pass's pipeline and command signature exist).
@@ -125,8 +126,12 @@ u32 gpu_indirect_check_batch_rows(const IndirectCheck& c);
 // Whether the open batch `b` (if it is) can take the check of `c`.
 bool gpu_indirect_check_batch_takes(const IndirectCheckBatch& b, const IndirectCheck& c);
 
-// Puts the check of `c`, which `b` takes, in its table.
-void gpu_indirect_check_batch_put(IndirectCheckBatch* b, const IndirectCheck& c);
+// Puts the check of `c`, which `b` takes, in its table. When `count_stats` is false, increments
+// `b->pending_count` locally instead of updating the global atomic counter per call (call
+// gpu_indirect_check_batch_note when ending the batch).
+void gpu_indirect_check_batch_put(IndirectCheckBatch* b, const IndirectCheck& c, bool count_stats = true);
+// Adds `count` deferred batched-check counts to the global stats counter.
+void gpu_indirect_check_batch_note(u32 count);
 
 // Opens `b` with the check of `c` in the table at `offset` in `table` (an upload heap buffer, mapped at
 // `cpu` there; the header and `capacity` rows long), and records on `list` the pass checking its rows,

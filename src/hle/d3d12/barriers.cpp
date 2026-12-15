@@ -1,6 +1,9 @@
 // Console barriers on desktop enhanced barriers.
 
 #include "hle/d3d12/barriers.h"
+
+#include <intrin.h>
+
 #include "hle/d3d12/depth_twins.h"
 #include "hle/d3d12/target_writes.h"
 #include "hle/d3d12/texture_sync.h"
@@ -22,7 +25,8 @@
 #define CONSOLE_STATE_PRESERVE_MASK 0x7e000000u // keep console compression metadata as is
 
 // Barriers recorded per desktop Barrier call; longer lists are split.
-#define BARRIER_BATCH 64
+// Sized to keep BarrierBatch and EnhancedBarrierBatch well below a 4 KiB stack page (zero __chkstk).
+#define BARRIER_BATCH 20
 
 // Accesses that apply to textures and to buffers.
 static const u32 k_texture_access =
@@ -83,13 +87,13 @@ static bool shader_read_layout(D3D12_BARRIER_LAYOUT layout) {
 }
 
 D3D12_BARRIER_LAYOUT console_texture_layout(const ConsoleResource* r, D3D12_BARRIER_LAYOUT layout) {
-    if (texture_sync_tracks(r->desc))
+    if (r->sync_tracks)
         return D3D12_BARRIER_LAYOUT_COMMON; // contents come from title memory (texture_sync.h)
     if (shader_read_layout(layout)) {
         bool depth = r->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
         return depth ? D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ : D3D12_BARRIER_LAYOUT_GENERIC_READ;
     }
-    if (!console_texture_loses_uav(r->desc))
+    if (!r->loses_uav)
         return layout;
     switch (layout) {
     case D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS:
@@ -104,10 +108,19 @@ D3D12_BARRIER_LAYOUT console_texture_layout(const ConsoleResource* r, D3D12_BARR
 }
 
 // The accesses a texture's desktop counterpart can have.
-static D3D12_BARRIER_ACCESS texture_access(const ConsoleResource* r, u32 access) {
-    if (console_texture_loses_uav(r->desc))
+static inline D3D12_BARRIER_ACCESS texture_access(const ConsoleResource* r, u32 access) {
+    if (r->loses_uav)
         access &= ~(u32)D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
     return (D3D12_BARRIER_ACCESS)access;
+}
+
+static inline ID3D12Resource* texture_desktop_fast(ConsoleResource* r) {
+    ID3D12Resource* tex = *(ID3D12Resource* volatile*)&r->texture;
+    _ReadBarrier();
+    if (tex)
+        return tex;
+    u64 offset;
+    return console_resource_desktop(r, &offset, GPU_READ);
 }
 
 D3D12_BARRIER_LAYOUT console_layout_from_state(u32 state) {
@@ -143,34 +156,40 @@ D3D12_BARRIER_LAYOUT console_layout_from_state(u32 state) {
 
 // Every access a state allows, before narrowing to what a resource type can do.
 static u32 access_from_state(u32 state) {
-    static const struct {
-        u32 state;
-        u32 access;
-    } k_map[] = {
-        {D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
-         D3D12_BARRIER_ACCESS_VERTEX_BUFFER | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER},
-        {D3D12_RESOURCE_STATE_INDEX_BUFFER, D3D12_BARRIER_ACCESS_INDEX_BUFFER},
-        {D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_BARRIER_ACCESS_RENDER_TARGET},
-        {D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS},
-        {D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE},
-        {D3D12_RESOURCE_STATE_DEPTH_READ, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ},
-        {D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE},
-        {D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE},
-        {D3D12_RESOURCE_STATE_STREAM_OUT, D3D12_BARRIER_ACCESS_STREAM_OUTPUT},
-        {D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT},
-        {D3D12_RESOURCE_STATE_COPY_DEST, D3D12_BARRIER_ACCESS_COPY_DEST},
-        {D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_BARRIER_ACCESS_COPY_SOURCE},
-        {D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_BARRIER_ACCESS_RESOLVE_DEST},
-        {D3D12_RESOURCE_STATE_RESOLVE_SOURCE, D3D12_BARRIER_ACCESS_RESOLVE_SOURCE},
-        {D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-         D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ |
-             D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE},
-        {D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE, D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE},
-    };
+    if (!state)
+        return 0;
     u32 access = 0;
-    for (u32 i = 0; i < ARRAY_COUNT(k_map); i++)
-        if (state & k_map[i].state)
-            access |= k_map[i].access;
+    if (state & D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER)
+        access |= D3D12_BARRIER_ACCESS_VERTEX_BUFFER | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER;
+    if (state & D3D12_RESOURCE_STATE_INDEX_BUFFER)
+        access |= D3D12_BARRIER_ACCESS_INDEX_BUFFER;
+    if (state & D3D12_RESOURCE_STATE_RENDER_TARGET)
+        access |= D3D12_BARRIER_ACCESS_RENDER_TARGET;
+    if (state & D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+        access |= D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+    if (state & D3D12_RESOURCE_STATE_DEPTH_WRITE)
+        access |= D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE;
+    if (state & D3D12_RESOURCE_STATE_DEPTH_READ)
+        access |= D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ;
+    if (state & (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE))
+        access |= D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+    if (state & D3D12_RESOURCE_STATE_STREAM_OUT)
+        access |= D3D12_BARRIER_ACCESS_STREAM_OUTPUT;
+    if (state & D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)
+        access |= D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT;
+    if (state & D3D12_RESOURCE_STATE_COPY_DEST)
+        access |= D3D12_BARRIER_ACCESS_COPY_DEST;
+    if (state & D3D12_RESOURCE_STATE_COPY_SOURCE)
+        access |= D3D12_BARRIER_ACCESS_COPY_SOURCE;
+    if (state & D3D12_RESOURCE_STATE_RESOLVE_DEST)
+        access |= D3D12_BARRIER_ACCESS_RESOLVE_DEST;
+    if (state & D3D12_RESOURCE_STATE_RESOLVE_SOURCE)
+        access |= D3D12_BARRIER_ACCESS_RESOLVE_SOURCE;
+    if (state & D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)
+        access |= D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ |
+                  D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE;
+    if (state & D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE)
+        access |= D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE;
     return access;
 }
 
@@ -240,7 +259,7 @@ static u32 twin_barriers(ConsoleResource* r, D3D12_BARRIER_LAYOUT before, D3D12_
                          const D3D12_TEXTURE_BARRIER& mapped, D3D12_TEXTURE_BARRIER out[3], TwinCopy* copy) {
     copy->copy = DEPTH_TWIN_COPY_NONE;
     out[0] = mapped;
-    if (!console_texture_loses_uav(r->desc))
+    if (!r->loses_uav)
         return 1;
     DepthTwinPlan plan = depth_twin_plan(before, after, (u32)mapped.Flags);
     if (!plan.from_uav && !plan.to_uav)
@@ -594,23 +613,22 @@ static void check_depth_read_queue(const ConsoleCommandList* self, D3D12_BARRIER
 
 static bool add_transition(BarrierBatch* b, const D3D12_RESOURCE_TRANSITION_BARRIER& t) {
     ConsoleResource* r = (ConsoleResource*)t.pResource;
-    bool reads_window = false;
-    D3D12_BARRIER_ACCESS buf_before = D3D12_BARRIER_ACCESS_COMMON;
-    D3D12_BARRIER_ACCESS buf_after = D3D12_BARRIER_ACCESS_COMMON;
-    if (r && r->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-        buf_before = narrowed_access(t.StateBefore, k_buffer_access);
-        buf_after = narrowed_access(t.StateAfter, k_buffer_access);
-        if (console_barrier_is_read_only_buffer(buf_before) && console_barrier_is_read_only_buffer(buf_after))
-            return false;
-        reads_window = (((u32)buf_before | (u32)buf_after) & k_buffer_write_access) != 0;
-    }
-    u64 offset;
-    ID3D12Resource* desktop = r ? console_resource_desktop(r, &offset, GPU_READ, reads_window) : nullptr;
-    if (!desktop) {
+    if (!r) {
         LOG_W_ONCE("d3d12", "ResourceBarrier: transition of a resource without desktop backing skipped");
         return false;
     }
     if (r->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        D3D12_BARRIER_ACCESS buf_before = narrowed_access(t.StateBefore, k_buffer_access);
+        D3D12_BARRIER_ACCESS buf_after = narrowed_access(t.StateAfter, k_buffer_access);
+        if (console_barrier_is_read_only_buffer(buf_before) && console_barrier_is_read_only_buffer(buf_after))
+            return false;
+        bool reads_window = (((u32)buf_before | (u32)buf_after) & k_buffer_write_access) != 0;
+        u64 offset;
+        ID3D12Resource* desktop = console_resource_desktop(r, &offset, GPU_READ, reads_window);
+        if (!desktop) {
+            LOG_W_ONCE("d3d12", "ResourceBarrier: transition of a resource without desktop backing skipped");
+            return false;
+        }
         D3D12_BUFFER_BARRIER o;
         o.SyncBefore = console_barrier_state_sync(t.StateBefore, b->self->type);
         o.SyncAfter = console_barrier_state_sync(t.StateAfter, b->self->type);
@@ -626,7 +644,11 @@ static bool add_transition(BarrierBatch* b, const D3D12_RESOURCE_TRANSITION_BARR
         add_batch_buffer_barrier(b, o);
         return false;
     }
-    target_tiles_touch(r);
+    ID3D12Resource* desktop = texture_desktop_fast(r);
+    if (!desktop) {
+        LOG_W_ONCE("d3d12", "ResourceBarrier: transition of a resource without desktop backing skipped");
+        return false;
+    }
     D3D12_BARRIER_LAYOUT before = console_layout_from_state(t.StateBefore);
     D3D12_BARRIER_LAYOUT after = console_layout_from_state(t.StateAfter);
     D3D12_TEXTURE_BARRIER o;
@@ -634,6 +656,10 @@ static bool add_transition(BarrierBatch* b, const D3D12_RESOURCE_TRANSITION_BARR
     o.SyncAfter = console_barrier_state_sync(t.StateAfter, b->self->type);
     o.LayoutBefore = console_texture_layout(r, before);
     o.LayoutAfter = console_texture_layout(r, after);
+    if (r->target) {
+        target_tiles_touch(r);
+        list_targets_note_layout(b->self, r, o.LayoutAfter);
+    }
     check_depth_read_queue(b->self, o.LayoutBefore, o.LayoutAfter);
     o.AccessBefore = texture_access(r, narrowed_access(t.StateBefore, k_texture_access));
     o.AccessAfter = texture_access(r, narrowed_access(t.StateAfter, k_texture_access));
@@ -643,8 +669,7 @@ static bool add_transition(BarrierBatch* b, const D3D12_RESOURCE_TRANSITION_BARR
     o.Flags = D3D12_TEXTURE_BARRIER_FLAG_NONE;
     bool snapshot = needs_snapshot(b->self, r, o.LayoutAfter, before, after, o.Subresources);
     if (o.LayoutBefore == o.LayoutAfter && o.LayoutBefore != D3D12_BARRIER_LAYOUT_UNDEFINED &&
-        !console_texture_loses_uav(r->desc) && !snapshot &&
-        console_barrier_is_read_only_texture(o.AccessBefore) &&
+        !r->loses_uav && !snapshot && console_barrier_is_read_only_texture(o.AccessBefore) &&
         console_barrier_is_read_only_texture(o.AccessAfter))
         return false;
     // Room for the entry barriers of a possible twin copy.
@@ -681,13 +706,12 @@ static void add_uav_barrier(BarrierBatch* b, const D3D12_RESOURCE_UAV_BARRIER& u
         add_batch_buffer_barrier(b, o);
         return;
     }
-    if (r && r->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+    if (r && r->target)
         target_tiles_touch(r);
     b->uav_global = true;
 }
 
 void console_record_resource_barriers(ConsoleCommandList* self, u32 count, const D3D12_RESOURCE_BARRIER* barriers) {
-    depth_twins_report();
     BarrierBatch b;
     b.self = self;
     b.buffer_count = 0;
@@ -761,7 +785,6 @@ static void flush_enhanced_batch(ConsoleCommandList* self, EnhancedBarrierBatch*
 }
 
 void console_record_barrier_groups(ConsoleCommandList* self, u32 count, const D3D12_BARRIER_GROUP* groups) {
-    depth_twins_report();
     EnhancedBarrierBatch eb;
     eb.gn = eb.bn = eb.tn = 0;
     bool snapped = false;
@@ -840,36 +863,36 @@ void console_record_barrier_groups(ConsoleCommandList* self, u32 count, const D3
         case D3D12_BARRIER_TYPE_TEXTURE:
             for (u32 i = 0; i < g.NumBarriers; i++) {
                 D3D12_TEXTURE_BARRIER b = g.pTextureBarriers[i];
-                const ConsoleResource* r = (const ConsoleResource*)b.pResource;
-                u64 offset;
-                b.pResource = r ? console_resource_desktop((ConsoleResource*)r, &offset, GPU_READ) : nullptr;
+                ConsoleResource* r = (ConsoleResource*)b.pResource;
+                b.pResource = r ? texture_desktop_fast(r) : nullptr;
                 if (!b.pResource) {
                     LOG_W_ONCE("d3d12", "Barrier: texture without desktop backing skipped");
                     continue;
                 }
-                target_tiles_touch(r);
-                b.LayoutBefore = console_texture_layout(r, console_desktop_layout(b.LayoutBefore));
-                b.LayoutAfter = console_texture_layout(r, console_desktop_layout(b.LayoutAfter));
+                D3D12_BARRIER_LAYOUT title_before = console_desktop_layout(b.LayoutBefore);
+                D3D12_BARRIER_LAYOUT title_after = console_desktop_layout(b.LayoutAfter);
+                b.LayoutBefore = console_texture_layout(r, title_before);
+                b.LayoutAfter = console_texture_layout(r, title_after);
+                if (r->target) {
+                    target_tiles_touch(r);
+                    list_targets_note_layout(self, r, b.LayoutAfter);
+                }
                 check_depth_read_queue(self, b.LayoutBefore, b.LayoutAfter);
                 b.AccessBefore = texture_access(r, b.AccessBefore);
                 b.AccessAfter = texture_access(r, b.AccessAfter);
                 b.SyncBefore = console_barrier_sync(b.SyncBefore, b.AccessBefore);
                 b.SyncAfter = console_barrier_sync(b.SyncAfter, b.AccessAfter);
-                if (texture_sync_tracks(r->desc))
+                if (r->sync_tracks)
                     b.Flags &= ~D3D12_TEXTURE_BARRIER_FLAG_DISCARD; // their contents are kept
                 // Room for the entry barriers of a possible twin copy.
                 if (eb.tn + 3 > BARRIER_BATCH)
                     flush_enhanced_batch(self, &eb);
                 TwinCopy copy;
-                D3D12_BARRIER_LAYOUT title_before =
-                    console_desktop_layout(g.pTextureBarriers[i].LayoutBefore);
-                D3D12_BARRIER_LAYOUT title_after = console_desktop_layout(g.pTextureBarriers[i].LayoutAfter);
                 bool snapshot =
                     needs_snapshot(self, r, b.LayoutAfter, title_before, title_after, b.Subresources);
                 if (b.SyncBefore != D3D12_BARRIER_SYNC_NONE && b.SyncAfter != D3D12_BARRIER_SYNC_NONE &&
                     b.LayoutBefore == b.LayoutAfter && b.LayoutBefore != D3D12_BARRIER_LAYOUT_UNDEFINED &&
-                    !(b.Flags & D3D12_TEXTURE_BARRIER_FLAG_DISCARD) && !snapshot &&
-                    !console_texture_loses_uav(r->desc) &&
+                    !(b.Flags & D3D12_TEXTURE_BARRIER_FLAG_DISCARD) && !snapshot && !r->loses_uav &&
                     console_barrier_is_read_only_texture(b.AccessBefore) &&
                     console_barrier_is_read_only_texture(b.AccessAfter))
                     continue;
