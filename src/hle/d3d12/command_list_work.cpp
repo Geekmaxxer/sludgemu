@@ -6,9 +6,11 @@
 
 #include "common/log.h"
 #include "common/profile.h"
+#include "gpu/eager_units.h"
 #include "gpu/formats.h"
 #include "gpu/gpu.h"
 #include "gpu/gpu_window.h"
+#include "gpu/page_tables.h"
 #include "gpu/indirect_check.h"
 #include "gpu/shader_programs.h"
 #include "gpu/timestamps.h"
@@ -735,6 +737,17 @@ static void WINAPI list_copy_buffer_region(ConsoleCommandList* self, void* dst, 
         return;
     }
     self->desktop->CopyBufferRegion(d, dst_off, s, src_off, size);
+    list_note_written(self, dst, dst_offset, size);
+}
+
+// Bytes of memory a buffer footprint spans.
+static u64 footprint_bytes(const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& p) {
+    const D3D12_SUBRESOURCE_FOOTPRINT& f = p.Footprint;
+    FormatInfo fi = format_info(f.Format);
+    u32 bh = fi.block_height ? fi.block_height : 1;
+    u64 rows = ((u64)f.Height + bh - 1) / bh;
+    u64 bytes = (u64)f.RowPitch * rows * (f.Depth ? f.Depth : 1);
+    return bytes ? bytes : 1;
 }
 
 // Buffer footprints move by where the console buffer starts in its desktop buffer.
@@ -743,13 +756,8 @@ static bool copy_location(ConsoleCommandList* self, const D3D12_TEXTURE_COPY_LOC
     *out = *in;
     u64 base;
     if (in->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) {
-        const D3D12_SUBRESOURCE_FOOTPRINT& f = in->PlacedFootprint.Footprint;
-        FormatInfo fi = format_info(f.Format);
-        u32 bh = fi.block_height ? fi.block_height : 1;
-        u64 rows = ((u64)f.Height + bh - 1) / bh;
-        u64 bytes = (u64)f.RowPitch * rows * (f.Depth ? f.Depth : 1);
-        out->pResource =
-            list_buffer_range(self, in->pResource, in->PlacedFootprint.Offset, bytes ? bytes : 1, access, &base);
+        out->pResource = list_buffer_range(self, in->pResource, in->PlacedFootprint.Offset,
+                                           footprint_bytes(in->PlacedFootprint), access, &base);
     } else {
         out->pResource = list_resource(in->pResource, &base, access);
     }
@@ -788,6 +796,8 @@ static void WINAPI list_copy_texture_region(ConsoleCommandList* self, const D3D1
     if (dst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
         PlacedCopy c = {PLACED_COPY_REGION, dst->SubresourceIndex, x, y, z, &s, box};
         copy_to_placed_views(self, dst->pResource, c);
+    } else {
+        list_note_written(self, dst->pResource, dst->PlacedFootprint.Offset, footprint_bytes(dst->PlacedFootprint));
     }
 }
 
@@ -915,6 +925,7 @@ static void atomic_copy(ConsoleCommandList* self, bool wide, void* dst, u64 dst_
         self->desktop->AtomicCopyBufferUINT64(d, dst_off, s, src_off, count, resources, moved);
     else
         self->desktop->AtomicCopyBufferUINT(d, dst_off, s, src_off, count, resources, moved);
+    list_note_written(self, dst, dst_offset, elem);
 }
 
 static void WINAPI list_atomic_copy_buffer_uint(ConsoleCommandList* self, void* dst, UINT64 dst_offset,
@@ -931,17 +942,24 @@ static void WINAPI list_atomic_copy_buffer_uint64(ConsoleCommandList* self, void
     atomic_copy(self, true, dst, dst_offset, src, src_offset, count, dependents, ranges);
 }
 
+static void note_written_at(ConsoleCommandList* self, u64 address, u64 bytes);
+
 static void WINAPI list_copy_memory_to_memory_x(ConsoleCommandList* self, UINT64 dst, UINT64 src, UINT64 size,
                                                 UINT) {
     ClBucketScope prof_scope(self, CL_PROF_OTHER_CMD);
     list_end_indirect_batch(self);
     GpuAddress d, s;
-    bool dok = translate(self, dst, size, GPU_WRITE, &d) != 0;
+    bool dok;
+    {
+        PtTrackedWrites tracked_writes; // noted below
+        dok = translate(self, dst, size, GPU_WRITE, &d) != 0;
+    }
     bool sok = dok && translate(self, src, size, GPU_READ, &s) != 0;
     if (dok && !sok && !d.permanent && d.buffer)
         d.buffer->Release();
     if (sok) {
         self->desktop->CopyBufferRegion(d.buffer, d.offset, s.buffer, s.offset, size);
+        note_written_at(self, dst, size);
         // The current segment consumes both leases: the recorded copies stay backed until the segment's
         // references retire (fence-deferred), however long submission takes.
         if (self->segments && self->segment_count) {
@@ -1069,7 +1087,14 @@ static void write_values(ConsoleCommandList* self, u64 address, const u32* value
         return;
     }
     // Baked immediate-write VA: escaped disposition atomically with the exact window (see gpu_window.h).
-    if (!translate(self, address, bytes, GPU_WRITE, &a, true)) {
+    // The values go to title memory as well (below), so eager units need no note of them (an eager
+    // unit's tile and title memory get the same values).
+    bool translated;
+    {
+        PtTrackedWrites tracked_writes;
+        translated = translate(self, address, bytes, GPU_WRITE, &a, true);
+    }
+    if (!translated) {
         LOG_W_ONCE("d3d12", "immediate write of %u values at 0x%llx isn't GPU-visible; dropped", count,
                    address);
         return;
@@ -1077,6 +1102,8 @@ static void write_values(ConsoleCommandList* self, u64 address, const u32* value
     // Without a window (frames mapped out of order; logged), the CPU sees the values once the page
     // tables copy the page back.
     bool windowed = console_translate_coherent(address, bytes, &coherent);
+    if (!windowed)
+        gpu_page_tables_note_untracked(address, bytes); // only the tile gets them
     bool both = windowed && coherent != a.desktop_address;
     u32 n = 0;
     for (u32 i = 0; i < count; i++) {
@@ -1096,7 +1123,58 @@ static void write_values(ConsoleCommandList* self, u64 address, const u32* value
 // goes to memory for title code polling it, and 64-bit writes also signal the desktop fence
 // following the counter, for GPU waits on it: the list splits there and the queue signals in
 // between. The low half is written first, so a reader never sees a counter ahead of its value.
+// Our own compute passes set a pipeline and signature of their own: the title's are set again for its work.
+static void forget_compute_bindings(ConsoleCommandList* self) {
+    ListState& s = self->state;
+    s.bound = nullptr;
+    s.bound_signature[1] = nullptr;
+    s.emitted_user_data[1].valid = false;
+    s.root_dirty_mask[1] = ~0ull;
+    s.user_data_dirty[1] = true;
+}
+
+// A copy or resolve just recorded wrote `bytes` at `at` in buffer `console_resource` (a range taken with
+// list_buffer_range): the dwords go into eager units' bits as translated stores' do (gpu/eager_units.h),
+// predicated as the write was.
+static void note_written_at(ConsoleCommandList* self, u64 address, u64 bytes) {
+    if (self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE || self->type == D3D12_COMMAND_LIST_TYPE_COPY ||
+        !gpu_eager_record_mark(self->desktop, address, bytes)) {
+        gpu_page_tables_note_untracked(address, bytes);
+        return;
+    }
+    forget_compute_bindings(self);
+}
+
+void list_note_written(ConsoleCommandList* self, void* console_resource, u64 at, u64 bytes) {
+    ConsoleResource* r = (ConsoleResource*)console_resource;
+    if (!r || r->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || at >= r->desc.Width || !bytes)
+        return;
+    note_written_at(self, r->gpu_address + at, bytes < r->desc.Width - at ? bytes : r->desc.Width - at);
+}
+
+// What GPU work wrote in eager units reaches title memory before a bottom-of-pipe write lets the title
+// see the work done (gpu/eager_units.h). Recorded whether or not units are eager now: a list may run
+// (again) after some are made eager. The pass sets a compute pipeline and signature of its own, set again
+// for the title's work after it, and runs unpredicated.
+static void flush_eager_units(ConsoleCommandList* self) {
+    if (self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE || !self->allocator || !gpu_eager_available())
+        return;
+    ID3D12Resource* scratch = nullptr;
+    u64 offset = 0;
+    if (!console_allocator_scratch(self->allocator, gpu_eager_flush_bytes(), &scratch, &offset))
+        return;
+    ListState& s = self->state;
+    if (s.predication)
+        self->desktop->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+    bool recorded = gpu_eager_record_flush_at(self->desktop, scratch, offset);
+    if (s.predication)
+        self->desktop->SetPredication(s.predication, s.predication_offset, s.predication_op);
+    if (recorded)
+        forget_compute_bindings(self);
+}
+
 static void write_bottom_of_pipe(ConsoleCommandList* self, u64 dst, u64 value, u32 words) {
+    flush_eager_units(self);
     u32 halves[2] = {(u32)value, (u32)(value >> 32)};
     write_values(self, dst, halves, words, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT);
     ID3D12Fence* fence = words == 2 ? console_sync_fence(dst) : nullptr;
@@ -1120,9 +1198,16 @@ static bool write_timestamp(ConsoleCommandList* self, u64 dst, bool system) {
         return false;
     }
     GpuAddress a, w;
-    if (!translate(self, dst, 8, GPU_WRITE, &a, true))
+    bool translated;
+    {
+        PtTrackedWrites tracked_writes; // title memory gets the value too, as with write_values
+        translated = translate(self, dst, 8, GPU_WRITE, &a, true);
+    }
+    if (!translated)
         return false;
     bool w_ok = gpu_window_translate_escaped(dst, 8, true, &w);
+    if (!w_ok)
+        gpu_page_tables_note_untracked(dst, 8);
     bool both = w_ok && w.desktop_address != a.desktop_address;
     ID3D12Resource* scratch = nullptr;
     u64 scratch_offset = 0;
@@ -1323,6 +1408,10 @@ static void WINAPI list_resolve_query_data(ConsoleCommandList* self, ConsoleQuer
         return;
     if (!count || !occlusion_query(heap, type, start) || start + count > heap->desc.Count) {
         self->desktop->ResolveQueryData(heap->desktop, type, start, count, d, dst_off);
+        if (bytes)
+            list_note_written(self, dst, dst_offset, bytes);
+        else if (count) // results of other sizes: their pages are left lazy
+            gpu_page_tables_note_untracked(((ConsoleResource*)dst)->gpu_address + dst_offset, 1);
         return;
     }
     u64 visible = console_visible_query_result(type);
@@ -1351,6 +1440,7 @@ static void WINAPI list_resolve_query_data(ConsoleCommandList* self, ConsoleQuer
         }
         i = run_end;
     }
+    list_note_written(self, dst, dst_offset, bytes);
     report_counts();
 }
 

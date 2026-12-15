@@ -21,6 +21,7 @@
 #include <string.h>
 
 #include "common/log.h"
+#include "gpu/page_tables.h"
 #include "gpu/address_directory.h"
 #include "gpu/rt_structures.h"
 #include "hle/d3d12/command_list.h"
@@ -253,12 +254,19 @@ static void bvh_get_prebuild_info(BvhBuilder* self,
 static void write_u64(ConsoleCommandList* list, u64 address, u64 value) {
     list_end_indirect_batch(list); // a write like the list's own (see list_execute_indirect)
     u64 desktop, coherent = 0;
-    if (!list_translate_gpu_address(list, address, sizeof(u64), GPU_WRITE, &desktop)) {
+    bool translated;
+    {
+        PtTrackedWrites tracked_writes; // title memory gets the value too (eager units need no note)
+        translated = list_translate_gpu_address(list, address, sizeof(u64), GPU_WRITE, &desktop);
+    }
+    if (!translated) {
         LOG_W_ONCE("d3d12", "acceleration structure postbuild info at 0x%llx is not GPU-visible; dropped",
                    address);
         return;
     }
     bool windowed = console_translate_coherent(address, sizeof(u64), &coherent);
+    if (!windowed)
+        gpu_page_tables_note_untracked(address, sizeof(u64));
     D3D12_WRITEBUFFERIMMEDIATE_PARAMETER params[4] = {{desktop, (u32)value},
                                                       {desktop + 4, (u32)(value >> 32)},
                                                       {coherent, (u32)value},

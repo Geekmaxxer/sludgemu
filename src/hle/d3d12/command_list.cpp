@@ -140,6 +140,8 @@ ID3D12Resource* list_buffer_range(ConsoleCommandList* self, void* console_resour
     u64 bytes = (!size || size > rem) ? rem : size;
     GpuAddress a;
     bool reads_window = (r->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
+    // Writes here are copies and resolves, whose callers note what they wrote (list_note_written).
+    PtTrackedWrites tracked_writes;
     // Baked into the recording: allocator owns any page-table pin for the lifetime of the recording.
     if (!list_translate_gpu(self, r->gpu_address + at, bytes, access, &a, false, reads_window))
         return nullptr;

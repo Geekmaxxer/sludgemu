@@ -908,6 +908,7 @@ static bool try_write_native_buffer(const DescriptorSlot& slot, u64 address, u64
 // A shader resource view the title made of buffer memory at `address`.
 static void write_title_buffer_srv(const DescriptorSlot& slot, u64 address,
                                    const D3D12_SHADER_RESOURCE_VIEW_DESC& d, bool reads_window = false) {
+    PtTrackedWrites tracked_writes; // stores through the view note eager units (gpu/eager_units.h)
     bool raw = (d.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0;
     u32 stride = d.Buffer.StructureByteStride;
     GpuAddress private_addr = {};
@@ -1090,6 +1091,7 @@ bool write_raw_buffer_view(u64 address, u64 bytes, GpuAccess access, bool reads_
 
 void native_buffer_view_key(u64 q0, u64 q1, ViewKey* key, ID3D12Resource** leased_out, u64* pt_base_out,
                             u64* pt_bytes_out) {
+    PtTrackedWrites tracked_writes; // stores through the view note eager units (gpu/eager_units.h)
     u64 base = q0 & NATIVE_CBV_ADDRESS_MASK;
     u32 stride = (u32)(q0 >> 48) & 0x3FFFu;
     u32 records = (u32)q1;
@@ -1333,6 +1335,7 @@ static ID3D12Resource* depth_twin_uav(ConsoleResource* r, D3D12_UNORDERED_ACCESS
 
 void WINAPI device_create_unordered_access_view(ConsoleDevice* self, void* resource, void* counter,
                                                 const void* desc, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    PtTrackedWrites tracked_writes; // stores through the view note eager units (gpu/eager_units.h)
     ViewProfScope prof_scope(false);
     DescriptorSlot slot;
     if (!console_descriptor_slots(dest.ptr, 1, &slot))
@@ -1622,6 +1625,7 @@ void WINAPI device_create_placed_raw_srv_x(ConsoleDevice* self, const D3D12_RESO
 
 void WINAPI device_create_placed_raw_uav_x(ConsoleDevice* self, const D3D12_RESOURCE_DESC* resource_desc,
                                            const ConsoleUavDescX* desc, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    PtTrackedWrites tracked_writes; // stores through the view note eager units (gpu/eager_units.h)
     ViewProfScope prof_scope(false);
     DescriptorSlot slot;
     if (!resource_desc || !desc || !console_descriptor_slots(dest.ptr, 1, &slot))

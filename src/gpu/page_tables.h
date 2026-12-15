@@ -32,6 +32,19 @@ enum GpuAccess {
 
 void gpu_page_tables_init();
 
+// GPU writes the translated programs note in eager units' bits (gpu/eager_units.h) are stores and atomics
+// through descriptors: translations for descriptors' write views run in a PtTrackedWrites scope on their
+// thread. Every other write translation (root views, copies, clears, writes made on our behalf) marks the
+// pages it may reach as never eager, and makes eager units there lazy again.
+void gpu_page_tables_tracked_writes(bool on);
+// Marks [address, address + size) as reached by GPU writes that note nothing (see above), for writers
+// translating in a tracked scope that then can't note what they wrote.
+void gpu_page_tables_note_untracked(u64 address, u64 size);
+struct PtTrackedWrites {
+    PtTrackedWrites() { gpu_page_tables_tracked_writes(true); }
+    ~PtTrackedWrites() { gpu_page_tables_tracked_writes(false); }
+};
+
 // Translates title GPU addresses [address, address + size). Fails (logged) if the range isn't graphics
 // memory or reaches past a segment (accesses of up to 2 GiB always fit). Pages of the range not mapped
 // in the title read as zero, as for the console's GPU.
@@ -127,11 +140,6 @@ u32 gpu_page_tables_demote_generation();
 // from the next submission on: for pages only translated programs reach (gpu/address_directory.h). False if
 // it isn't graphics memory.
 bool gpu_page_tables_route(u64 address);
-
-// Hints that unrouted pages of [address, address + size) belong to a GPU-writable buffer so that a read
-// view created before the first write view routes CPU-accessible memory to a coherent GPU window instead
-// of trapping later writes on VRAM tiles. Allocates no tiles and opens no windows.
-void gpu_page_tables_prefer_window(u64 address, u64 size);
 
 // Memory reports.
 struct PageTableUsage {

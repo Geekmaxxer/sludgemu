@@ -595,10 +595,18 @@ static bool translate_program(const ShaderProgram* p, TranslatedShader* t) {
     return translated;
 }
 
+// Set once a program is built through HLSL, whose stores don't note eager units (gpu/eager_units.h).
+static volatile long g_built_hlsl;
+
+bool shader_programs_built_hlsl() {
+    return g_built_hlsl != 0;
+}
+
 // Compiles the translation into `out` using `compiler`; false (logged) if it can't be.
 static bool compile_program_with(IDxcCompiler3* compiler, const ShaderProgram* p, const TranslatedShader& t,
                                  ShaderBinary* out) {
     ProfActivityGuard act("shader_dxc_compile", p->key);
+    InterlockedExchange(&g_built_hlsl, 1);
     u64 t0 = prof_now_qpc();
     DxcBuffer source = {t.hlsl.data, t.hlsl.length, DXC_CP_UTF8};
     const wchar_t* args[SHADER_BUILD_OPTIONS];

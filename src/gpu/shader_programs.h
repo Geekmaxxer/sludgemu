@@ -175,3 +175,7 @@ ShaderSchedule shader_programs_schedule();
 
 // The job the calling worker runs (nonzero), or 0 for threads outside the pool.
 u32 gpu_job_worker();
+
+// Whether a program was built through the HLSL backend (whose stores don't note eager units, see
+// gpu/eager_units.h).
+bool shader_programs_built_hlsl();

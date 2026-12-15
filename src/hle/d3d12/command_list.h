@@ -41,6 +41,10 @@ ID3D12Resource* list_resource(void* console_resource, u64* offset, GpuAccess acc
 // Records a strong reference on the current segment (deduped); cowardly no-op without a live segment.
 void list_segment_note_ref(ConsoleCommandList* self, IUnknown* object);
 
+// A copy or resolve just recorded wrote `bytes` at `at` in buffer `console_resource`: noted for eager
+// units (gpu/eager_units.h).
+void list_note_written(ConsoleCommandList* self, void* console_resource, u64 at, u64 bytes);
+// GPU writes through a buffer range: noted by the caller with list_note_written after recording them.
 ID3D12Resource* list_buffer_range(ConsoleCommandList* self, void* console_resource, u64 at, u64 size,
                                   GpuAccess access,
                                   u64* out_offset);

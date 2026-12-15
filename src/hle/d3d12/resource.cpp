@@ -1239,9 +1239,6 @@ HRESULT console_create_committed_resource(ConsoleDevice* device, const D3D12_HEA
           desc->MipLevels, desc->Format, desc->Flags);
     ConsoleResource* r =
         new_resource((u64)memory, desc, *heap, heap_flags, initial_layout, clear, 0, false, info.SizeInBytes);
-    if (desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
-        (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && desc->Width)
-        gpu_page_tables_prefer_window((u64)memory, desc->Width);
     r->owned_memory = memory;
     r->owned_attributes = attributes;
     if (written_texture(r))
@@ -1276,9 +1273,6 @@ HRESULT console_create_placed_resource(ConsoleDevice* device, u64 gpu_address,
     }
     ConsoleResource* r = new_resource(gpu_address, desc, heap, D3D12_HEAP_FLAG_NONE, initial_layout, clear, 0,
                                       false, console_bytes);
-    if (desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
-        (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && desc->Width)
-        gpu_page_tables_prefer_window(gpu_address, desc->Width);
     if (written_texture(r)) {
         add_written_texture(r);
     } else if (texture_sync_tracks(r->desc)) {

@@ -2192,6 +2192,7 @@ static bool mirror_native_buffer(ConsoleDescriptorHeap* heap, u32 desktop_index,
                                  u64 q1, u32 kind, u32 generation, DescriptorCopyBatch* batch = nullptr,
                                  PendingShowBatch* psb = nullptr, ShowRecordBatch* sb = nullptr,
                                  WindowCache* wc = nullptr) {
+    PtTrackedWrites tracked_writes; // stores through the view note eager units (gpu/eager_units.h)
     ConsoleDescriptorHeap::NativeView* seen = heap->native ? &heap->native[desktop_index] : nullptr;
     u64 t0, t1;
     memcpy(&t0, console + 16, 8);
@@ -2849,6 +2850,7 @@ void console_descriptor_write_cbv(const DescriptorSlot& slot, u64 cbv_addr, u64 
 void console_descriptor_write_native_buffer(const DescriptorSlot& slot, u64 q0, u64 q1,
                                             const GpuAddress* pretranslated, u32 pretranslated_gen,
                                             bool pretranslated_is_pt) {
+    PtTrackedWrites tracked_writes; // stores through the view note eager units (gpu/eager_units.h)
     ConsoleDescriptorHeap* heap = slot.heap;
     u32 index = slot.index;
     u64 native[2] = {q0, q1};

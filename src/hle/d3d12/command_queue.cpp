@@ -17,6 +17,7 @@
 #include "core/cpu_compat.h"
 #include "core/memory.h"
 #include "gpu/address_directory.h"
+#include "gpu/eager_units.h"
 #include "gpu/frame_dump.h"
 #include "gpu/gpu.h"
 #include "gpu/page_tables.h"
@@ -1089,6 +1090,10 @@ static void write_fence_value(ConsoleCommandQueue* self, ConsoleFence* fence, u6
         gpu_list_pool_begin(&self->writers, gpu_queue_completed(self->slot), &entry);
     if (!list)
         return;
+    // What GPU work wrote in eager units reaches title memory before the title can see the work done
+    // (gpu/eager_units.h). Copy queues run no translated programs: nothing to carry.
+    if (self->type != D3D12_COMMAND_LIST_TYPE_COPY)
+        gpu_eager_record_flush(list, self->slot);
     D3D12_WRITEBUFFERIMMEDIATE_PARAMETER params[2] = {{fence->value_desktop, (u32)value},
                                                       {fence->value_desktop + 4, (u32)(value >> 32)}};
     D3D12_WRITEBUFFERIMMEDIATE_MODE modes[2] = {D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT,
