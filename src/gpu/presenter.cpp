@@ -27,6 +27,7 @@ struct Presenter {
     IDXGISwapChain4* native_swap_chain; // aliases swap_chain unless Streamline supplies a proxy
     UINT swap_flags;
     bool tearing;
+    bool hdr; // the swap chain's color space is HDR10 instead of SDR
     u32 width;
     u32 height;
     ID3D12Resource* buffers[FRAME_COUNT];
@@ -321,6 +322,50 @@ static bool fit_window(Presenter* p) {
     return true;
 }
 
+// Shows HDR10 frames as such: Windows converts them where the display isn't in HDR mode.
+static void set_output_hdr(Presenter* p, bool hdr) {
+    if (hdr == p->hdr)
+        return;
+    DXGI_COLOR_SPACE_TYPE space =
+        hdr ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    HRESULT hr = p->swap_chain->SetColorSpace1(space);
+    if (FAILED(hr)) {
+        LOG_W_ONCE("present", "cannot present in color space %d (0x%08lx)", space, (unsigned long)hr);
+        return;
+    }
+    p->hdr = hdr;
+    LOG_I("present", "output is %s", hdr ? "HDR10" : "SDR");
+}
+
+bool presenter_display_hdr(DisplayLuminance* out) {
+    // A new factory: an older one keeps the outputs as they were when it was made.
+    IDXGIFactory1* factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
+        return false;
+    HMONITOR monitor = MonitorFromWindow(window_main(), MONITOR_DEFAULTTOPRIMARY);
+    bool hdr = false;
+    IDXGIAdapter1* adapter;
+    for (u32 a = 0; SUCCEEDED(factory->EnumAdapters1(a, &adapter)); a++) {
+        IDXGIOutput* output;
+        for (u32 o = 0; SUCCEEDED(adapter->EnumOutputs(o, &output)); o++) {
+            IDXGIOutput6* output6 = nullptr;
+            DXGI_OUTPUT_DESC1 d;
+            if (SUCCEEDED(output->QueryInterface(IID_PPV_ARGS(&output6))) &&
+                SUCCEEDED(output6->GetDesc1(&d)) && d.Monitor == monitor &&
+                d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
+                *out = {d.MinLuminance, d.MaxLuminance, d.MaxFullFrameLuminance};
+                hdr = true;
+            }
+            if (output6)
+                output6->Release();
+            output->Release();
+        }
+        adapter->Release();
+    }
+    factory->Release();
+    return hdr;
+}
+
 // A view that reads the stored values as they are: the swap chain shows them unconverted.
 static DXGI_FORMAT plane_view_format(DXGI_FORMAT f) {
     switch (f) {
@@ -364,13 +409,19 @@ static void draw_plane(Presenter* p, u32 frame, u32 index, const PresentPlane& p
     f32 tw = (f32)desc.Width, th = (f32)desc.Height;
     const D3D12_RECT& s = plane.source;
     bool whole = s.right <= s.left || s.bottom <= s.top;
-    f32 constants[8] = {
-        x0 / p->width * 2.0f - 1.0f,  1.0f - y0 / p->height * 2.0f, x1 / p->width * 2.0f - 1.0f,
-        1.0f - y1 / p->height * 2.0f, whole ? 0.0f : s.left / tw,   whole ? 0.0f : s.top / th,
-        whole ? 1.0f : s.right / tw,  whole ? 1.0f : s.bottom / th,
+    f32 constants[9] = {
+        x0 / p->width * 2.0f - 1.0f,
+        1.0f - y0 / p->height * 2.0f,
+        x1 / p->width * 2.0f - 1.0f,
+        1.0f - y1 / p->height * 2.0f,
+        whole ? 0.0f : s.left / tw,
+        whole ? 0.0f : s.top / th,
+        whole ? 1.0f : s.right / tw,
+        whole ? 1.0f : s.bottom / th,
+        p->hdr && !plane.hdr ? PRESENT_SDR_WHITE_NITS : 0.0f,
     };
     p->list->SetPipelineState(index == 0 ? p->opaque : p->blend);
-    p->list->SetGraphicsRoot32BitConstants(0, 8, constants, 0);
+    p->list->SetGraphicsRoot32BitConstants(0, ARRAY_COUNT(constants), constants, 0);
     p->list->SetGraphicsRootDescriptorTable(1, gpu);
     p->list->DrawInstanced(4, 1, 0, 0);
 }
@@ -635,6 +686,10 @@ u64 presenter_present(ID3D12CommandQueue* queue, u32 slot, u64 number, const Pre
         return 0;
     }
     frame = p->swap_chain->GetCurrentBackBufferIndex(); // resizing starts the buffers over
+    bool hdr = false;
+    for (u32 i = 0; i < count && i < PRESENT_MAX_PLANES; i++)
+        hdr |= planes[i].texture && planes[i].hdr;
+    set_output_hdr(p, hdr);
     p->allocators[frame]->Reset();
     p->list->Reset(p->allocators[frame], nullptr);
 
@@ -668,7 +723,7 @@ u64 presenter_present(ID3D12CommandQueue* queue, u32 slot, u64 number, const Pre
     // On top of the planes, before the optional capture copy below (so captures show the HUD).
     // Same list and queue slot: the presenter's fence signal after Close covers the overlay too.
     if (overlay_active())
-        overlay_draw(p->list, queue, BACK_FORMAT, p->width, p->height, g_last_present_us);
+        overlay_draw(p->list, queue, BACK_FORMAT, p->hdr, p->width, p->height, g_last_present_us);
     u64 capture_index = g_capture.presented;
     bool capture = capture_this_frame(buffer);
     if (capture)

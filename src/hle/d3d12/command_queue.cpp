@@ -1244,7 +1244,8 @@ static HRESULT WINAPI queue_present_x(ConsoleCommandQueue* self, UINT plane_coun
         const ConsolePresentPlane& in = planes[i];
         if (!in.resource_count || !in.resources || !in.resources[0])
             continue;
-        if (in.color_space != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)
+        out[i].hdr = in.color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        if (!out[i].hdr && in.color_space != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)
             LOG_W_ONCE("present", "plane color space %d is shown as SDR", in.color_space);
         u64 offset;
         out[i].texture = console_resource_desktop(in.resources[0], &offset, GPU_READ);
@@ -1297,11 +1298,11 @@ static HRESULT WINAPI queue_resume_x(ConsoleCommandQueue*) {
 // tile mappings take effect in queue order without that.
 static void WINAPI queue_invalidate_graphics_tlb_x(ConsoleCommandQueue*) {}
 
-// The display hardware's HDR tone mapping table. Presentation shows SDR (see queue_present_x), so the
-// table has nothing to apply to.
+// The display hardware's HDR tone mapping table. HDR planes are presented as they are, and Windows maps
+// them to the display.
 static HRESULT WINAPI queue_set_hdr_tone_mapper_x(ConsoleCommandQueue*, void* tone_mapper) {
     if (tone_mapper)
-        LOG_W_ONCE("present", "SetHDRToneMapperX: HDR output isn't supported; the tone mapper is ignored");
+        LOG_W_ONCE("present", "SetHDRToneMapperX: the tone mapper is ignored");
     return S_OK;
 }
 

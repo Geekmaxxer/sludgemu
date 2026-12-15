@@ -15,9 +15,19 @@ struct PresentPlane {
     ID3D12Resource* texture; // desktop texture, in a layout shaders can read (common)
     D3D12_RECT source;       // texels to show; empty for the whole texture
     f32 dest[4];             // left, top, right, bottom, normalized to the display
+    bool hdr;                // HDR10 (BT.2020 primaries, ST 2084) instead of SDR
 };
 
 #define PRESENT_MAX_PLANES 2
+
+// Where SDR white goes in HDR output (BT.2408's reference white).
+#define PRESENT_SDR_WHITE_NITS 203.0f
+
+// Whether the display the window is on shows HDR now, and then its luminance range in nits.
+struct DisplayLuminance {
+    f32 min, max, max_full_frame;
+};
+bool presenter_display_hdr(DisplayLuminance* out);
 
 // Draws `count` planes (bottom first) on `queue` after its earlier work and presents. The swap chain
 // is created on the first call's queue, which must be a direct queue. The drawing is a submission of the

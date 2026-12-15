@@ -59,7 +59,7 @@ bool overlay_window_message(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 // presents it will actually submit). `now_us` is the presenter's entry timestamp for this
 // present; the frametime ring records successful draws only, never dropped presents. `queue`
 // must be the queue the list executes on: draws arriving on any other queue are skipped (the
-// backend's frame ring is single-queue by construction, see overlay.cpp). Returns false
-// (recording nothing) when skipped or unavailable.
+// backend's frame ring is single-queue by construction, see overlay.cpp). `hdr`: the target holds
+// HDR10. Returns false (recording nothing) when skipped or unavailable.
 bool overlay_draw(ID3D12GraphicsCommandList* list, ID3D12CommandQueue* queue, DXGI_FORMAT rtv_format,
-                  u32 width, u32 height, u64 now_us);
+                  bool hdr, u32 width, u32 height, u64 now_us);
