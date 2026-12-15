@@ -271,6 +271,7 @@ static HRESULT WINAPI device_unregister_page_pool_x(ConsoleDevice*, HANDLE handl
 }
 
 static const ConsoleEntry k_device_impl[] = {
+    CONSOLE_ENTRY(0, console_device_query),
     CONSOLE_ENTRY(7, device_get_node_count),
     CONSOLE_ENTRY(8, device_create_command_queue),
     CONSOLE_ENTRY(9, device_create_command_allocator),
@@ -362,6 +363,7 @@ HRESULT console_create_device(void* adapter, const ConsoleDeviceParams* params, 
         g_device->out_of_line_flags[0] = 1;
         g_device->desktop = desktop;
         console_set_device(g_device);
+        console_dxgi_init(g_device);
         console_command_queue_init();
         console_fence_init();
         console_command_allocator_init();
@@ -383,5 +385,5 @@ HRESULT console_create_device(void* adapter, const ConsoleDeviceParams* params, 
     }
     if (!out)
         return S_FALSE; // capability check only
-    return console_query(g_device, iid, out);
+    return console_device_query(g_device, iid, out);
 }

@@ -65,6 +65,17 @@ void window_toggle_fullscreen() {
     }
 }
 
+u32 window_refresh_rate() {
+    MONITORINFOEXW mi = {};
+    mi.cbSize = sizeof(mi);
+    DEVMODEW mode = {};
+    mode.dmSize = sizeof(mode);
+    if (!GetMonitorInfoW(MonitorFromWindow(g_window.hwnd, MONITOR_DEFAULTTOPRIMARY), &mi) ||
+        !EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &mode))
+        return 60;
+    return mode.dmDisplayFrequency;
+}
+
 static volatile long g_capture_requests; // F12 presses not taken yet
 
 bool window_take_capture_request() {

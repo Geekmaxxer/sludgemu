@@ -461,3 +461,54 @@ const char* const k_dma_command_list_entries[34] = {
     "EnqueueDwordsX",
     "KickoffX",
 };
+
+const char* const k_dxgi_device_entries[17] = {
+    "QueryInterface",
+    "AddRef",
+    "Release",
+    "SetPrivateData",
+    "SetPrivateDataInterface",
+    "GetPrivateData",
+    "GetParent",
+    "GetAdapter",
+    "CreateSurface",
+    "QueryResourceResidency",
+    "SetGPUThreadPriority",
+    "GetGPUThreadPriority",
+    "SetMaximumFrameLatency",
+    "GetMaximumFrameLatency",
+    "OfferResources",
+    "ReclaimResources",
+    "EnqueueSetEvent",
+};
+
+const char* const k_dxgi_adapter_entries[12] = {
+    "QueryInterface", "AddRef",    "Release",     "SetPrivateData", "SetPrivateDataInterface",
+    "GetPrivateData", "GetParent", "EnumOutputs", "GetDesc",        "CheckInterfaceSupport",
+    "GetDesc1",       "GetDesc2",
+};
+
+const char* const k_dxgi_output_entries[22] = {
+    "QueryInterface",
+    "AddRef",
+    "Release",
+    "SetPrivateData",
+    "SetPrivateDataInterface",
+    "GetPrivateData",
+    "GetParent",
+    "GetDesc",
+    "GetDisplayModeList",
+    "FindClosestMatchingMode",
+    "WaitForVBlank",
+    "TakeOwnership",
+    "ReleaseOwnership",
+    "GetGammaControlCapabilities",
+    "SetGammaControl",
+    "GetGammaControl",
+    "SetDisplaySurface",
+    "GetDisplaySurfaceData",
+    "GetFrameStatistics",
+    "GetRefreshRate",
+    "GetAspectRatio",
+    "GetDisplayModeListX",
+};

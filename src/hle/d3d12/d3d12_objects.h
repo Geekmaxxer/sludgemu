@@ -535,10 +535,14 @@ struct ConsoleQueueDescX {
 };
 
 // Builds each type's function table; called once when the device is created.
+void console_dxgi_init(ConsoleDevice* device);
 void console_command_queue_init();
 void console_fence_init();
 void console_command_allocator_init();
 void console_command_list_init();
+
+// QueryInterface on the device, which answers for its DXGI device too (dxgi.cpp).
+HRESULT console_device_query(ConsoleDevice* device, REFIID iid, void** out);
 
 HRESULT console_create_command_queue(ConsoleDevice* device, const D3D12_COMMAND_QUEUE_DESC* desc, REFIID iid,
                                      void** out);
