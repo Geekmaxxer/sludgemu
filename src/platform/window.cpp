@@ -96,6 +96,12 @@ bool window_take_overlay_panel_toggle() {
     return n > 0 && InterlockedCompareExchange(&g_overlay_panel_toggles, n - 1, n) == n;
 }
 
+// Text in messages is in the encoding the title registered the window's class with.
+static LRESULT call_title_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto call = IsWindowUnicode(hwnd) ? CallWindowProcW : CallWindowProcA;
+    return call(g_window.title_proc, hwnd, msg, wp, lp);
+}
+
 static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_KEYDOWN:
@@ -141,7 +147,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (hwnd == g_window.hwnd) {
             // Console titles never expect their window to go away; treat it as quitting the game.
             LOG_I("window", "main window destroyed, exiting");
-            CallWindowProcA(g_window.title_proc, hwnd, msg, wp, lp);
+            call_title_proc(hwnd, msg, wp, lp);
             prof_dump_summary("window_destroy");
             // Overlay resources are process-lifetime (gpu/overlay.cpp): exiting now is their teardown.
             log_shutdown();
@@ -162,7 +168,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     if (overlay_panel_open() && overlay_window_message(hwnd, msg, wp, lp))
         return 0;
-    return CallWindowProcA(g_window.title_proc, hwnd, msg, wp, lp);
+    return call_title_proc(hwnd, msg, wp, lp);
 }
 
 // Picks a windowed client size: the title's requested size, shrunk (keeping aspect) to fit 85%
@@ -185,11 +191,13 @@ static void initial_client_size(int req_w, int req_h, int* out_w, int* out_h) {
     *out_h = (int)(req_h * scale);
 }
 
-static HWND WINAPI hk_CreateWindowExA(DWORD ex_style, LPCSTR class_name, LPCSTR window_name, DWORD style, int x,
-                                      int y, int w, int h, HWND parent, HMENU menu, HINSTANCE instance, LPVOID param) {
+// `create`: CreateWindowExA or CreateWindowExW, whichever the title called.
+template <typename Create, typename Str>
+static HWND create_window(Create create, DWORD ex_style, Str class_name, Str window_name, DWORD style, int x,
+                          int y, int w, int h, HWND parent, HMENU menu, HINSTANCE instance, LPVOID param) {
     bool top_level = !(style & WS_CHILD) && !parent;
     if (!top_level || g_window.hwnd)
-        return CreateWindowExA(ex_style, class_name, window_name, style, x, y, w, h, parent, menu, instance, param);
+        return create(ex_style, class_name, window_name, style, x, y, w, h, parent, menu, instance, param);
 
     LOG_I("window", "title creates top-level window: style=0x%08lx ex=0x%08lx %dx%d", style, ex_style, w, h);
 
@@ -205,13 +213,14 @@ static HWND WINAPI hk_CreateWindowExA(DWORD ex_style, LPCSTR class_name, LPCSTR 
     int wx = work.left + ((work.right - work.left) - ww) / 2;
     int wy = work.top + ((work.bottom - work.top) - wh) / 2;
 
-    HWND hwnd = CreateWindowExA(new_ex, class_name, window_name, new_style, wx, wy, ww, wh, nullptr, menu, instance, param);
+    HWND hwnd = create(new_ex, class_name, window_name, new_style, wx, wy, ww, wh, nullptr, menu, instance, param);
     if (!hwnd) {
-        LOG_E("window", "CreateWindowExA failed (%lu)", GetLastError());
+        LOG_E("window", "cannot create the main window (%lu)", GetLastError());
         return nullptr;
     }
     g_window.hwnd = hwnd;
-    g_window.title_proc = (WNDPROC)SetWindowLongPtrA(hwnd, GWLP_WNDPROC, (LONG_PTR)&window_proc);
+    g_window.title_proc = (WNDPROC)(IsWindowUnicode(hwnd) ? SetWindowLongPtrW : SetWindowLongPtrA)(
+        hwnd, GWLP_WNDPROC, (LONG_PTR)&window_proc);
     if (g_window.display_name[0])
         SetWindowTextW(hwnd, g_window.display_name);
     RECT cr;
@@ -220,6 +229,19 @@ static HWND WINAPI hk_CreateWindowExA(DWORD ex_style, LPCSTR class_name, LPCSTR 
     g_window.client_height = cr.bottom;
     LOG_I("window", "main window %p, client %ldx%ld", hwnd, cr.right, cr.bottom);
     return hwnd;
+}
+
+static HWND WINAPI hk_CreateWindowExA(DWORD ex_style, LPCSTR class_name, LPCSTR window_name, DWORD style, int x,
+                                      int y, int w, int h, HWND parent, HMENU menu, HINSTANCE instance, LPVOID param) {
+    return create_window(CreateWindowExA, ex_style, class_name, window_name, style, x, y, w, h, parent, menu,
+                         instance, param);
+}
+
+static HWND WINAPI hk_CreateWindowExW(DWORD ex_style, LPCWSTR class_name, LPCWSTR window_name, DWORD style,
+                                      int x, int y, int w, int h, HWND parent, HMENU menu, HINSTANCE instance,
+                                      LPVOID param) {
+    return create_window(CreateWindowExW, ex_style, class_name, window_name, style, x, y, w, h, parent, menu,
+                         instance, param);
 }
 
 static BOOL WINAPI hk_ShowWindow(HWND hwnd, int cmd) {
@@ -245,6 +267,7 @@ void window_ensure_visible() {
 
 const HleExport g_window_overrides[] = {
     HLE_EXPORT_AS(hk_CreateWindowExA, "CreateWindowExA"),
+    HLE_EXPORT_AS(hk_CreateWindowExW, "CreateWindowExW"),
     HLE_EXPORT_AS(hk_ShowWindow, "ShowWindow"),
 };
 const u32 g_window_override_count = ARRAY_COUNT(g_window_overrides);
