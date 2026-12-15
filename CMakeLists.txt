@@ -221,6 +221,16 @@ set(SLUDGE_INTER_FONTS
 set(SLUDGE_INTER_LICENSE ${inter_SOURCE_DIR}/LICENSE.txt)
 
 add_subdirectory(src)
+
+# The Tauri launcher (launcher/): cargo builds it and the copy lands next to sludgemu.exe
+# (see launcher/CMakeLists.txt). Default on, so a plain build produces the runnable pair;
+# off builds the native runtime alone and needs no Node/npm/Rust.
+option(SLUDGE_BUILD_LAUNCHER "Build the launcher next to sludgemu.exe" ON)
+if(SLUDGE_BUILD_LAUNCHER)
+    add_subdirectory(launcher)
+    add_dependencies(sludgemu sludgemu-launcher)
+endif()
+
 add_subdirectory(tools)
 
 enable_testing()

@@ -28,7 +28,8 @@ Runs console x64 binaries natively on Windows by reimplementing the console plat
 - **OS:** Windows 10 or 11 (x64)
 - **Toolchain:** Visual Studio 2026 (v18) with *Desktop development with C++* and *C++ Clang Compiler for Windows* (`clang-cl` / `lld-link`)
 - **Build Tools:** CMake 3.25+ and Ninja *(CMake 4.2+ if using the VS 2026 IDE preset)*
-- **Internet Access:** Needed on first configure to fetch dependencies (Agility SDK, DirectStorage, DXC, FidelityFX, Streamline SDK headers, libdeflate, Opus, addrlib)
+- **Launcher Tooling:** Node.js (with `npm`) and an MSVC-target Rust toolchain (`cargo`/`rustc` for `x86_64-pc-windows-msvc`) — required by the default CMake build, which also builds the Tauri launcher; skip it with `-DSLUDGE_BUILD_LAUNCHER=OFF` at configure time (see below)
+- **Internet Access:** Needed on first configure to fetch dependencies (Agility SDK, DirectStorage, DXC, FidelityFX, Streamline SDK headers, libdeflate, Opus, addrlib), and by the launcher build (`npm`/`cargo`) unless already cached
 
 ### Build & Test
 
@@ -43,19 +44,22 @@ cmake --build --preset ninja-release
 ctest --preset ninja-release
 ```
 
-Binaries are written to `build/ninja-<config>/bin/`. Keep the copied runtime DLLs (`dstorage*.dll`, `dxcompiler.dll`, `dxil.dll`, `amd_fidelityfx_*.dll`, and `D3D12\D3D12Core.dll`) alongside `sludgemu.exe` if relocating the build.
+Both `sludgemu.exe` and `sludgemu-launcher.exe` are written to `build/ninja-<config>/bin/`. Keep the copied runtime DLLs (`dstorage*.dll`, `dxcompiler.dll`, `dxil.dll`, `amd_fidelityfx_*.dll`, and `D3D12\D3D12Core.dll`) alongside `sludgemu.exe` if relocating the build.
 
 > **Tip:** Pass `-DSLUDGE_LTO_JOBS=N` to limit ThinLTO link threads, or run `cmake --preset vs2026` to generate a Visual Studio solution (`build/vs2026/sludgemu.slnx`).
 
-### One-command build + launcher package
+> **Native-only build:** Pass `-DSLUDGE_BUILD_LAUNCHER=OFF` at configure time to skip the launcher (and its Node.js/Rust requirements), for example `cmake --preset ninja-release -DSLUDGE_BUILD_LAUNCHER=OFF`. The option is evaluated at configure time, so set it on the `cmake --preset` configure command, not the build command.
 
-From the repository root, build the native runtime and package it with the launcher in one command:
+### Distribution packaging (optional)
+
+The CMake build above is enough to run from the build tree — `sludgemu.exe` with no arguments opens the launcher beside it. Only to assemble a redistributable folder, run the standalone packaging script afterwards (it does not build the native runtime; build first with CMake as above):
 
 ```powershell
-powershell -File launcher\scripts\package.ps1 -BuildNative
+powershell -File launcher\scripts\package.ps1
+powershell -File launcher\scripts\package.ps1 -NativeDir C:\path\to\native\bin
 ```
 
-`-BuildNative` first builds the `-NativePreset` preset (default `vs2026-release`; also `ninja-release`, `ninja-debug`, `vs2026-debug`) and then packages that preset's output into a fresh timestamped folder under `build\`. The two CMake commands above remain the fast native-only path, and `package.ps1` without `-BuildNative` still packages an existing build (auto-detected, or via its `-NativeDir` argument).
+It auto-detects the native output in this order — `build\vs2026\bin\RelWithDebInfo`, then `build\ninja-release\bin`, `build\vs2026\bin\Debug`, `build\ninja-debug\bin` — or takes `-NativeDir`. It builds the launcher reproducibly from its lockfile (`npm ci` plus the Tauri build) and assembles one folder with both executables, the allowlisted runtime DLLs, the runtime `assets/fonts` and `assets/licenses`, and the dependency notices, under a fresh timestamped folder in `build\`. See [launcher/README.md](launcher/README.md) for details.
 
 ## Usage
 
@@ -63,7 +67,7 @@ powershell -File launcher\scripts\package.ps1 -BuildNative
 sludgemu.exe [options] <package directory | title exe> [-- title arguments]
 ```
 
-Running `sludgemu.exe` with **no arguments** opens the separate sludgemu launcher (`launcher/`, packaged by `launcher/scripts/package.ps1`) where titles can be added and launched with per-game profiles. Passing any argument keeps the direct invocation above unchanged.
+Running `sludgemu.exe` with **no arguments** opens the separate sludgemu launcher (`launcher/`, built alongside it by the default CMake build) where titles can be added and launched with per-game profiles. Passing any argument keeps the direct invocation above unchanged.
 
 - **Fullscreen:** `F11` or `Alt+Enter`
 - **Console Model:** Defaults to **Series X** on systems with at least **24 GB RAM and 10 GB VRAM**, and **Series S** otherwise. Override with `--model=series-x` or `--model=series-s`.
