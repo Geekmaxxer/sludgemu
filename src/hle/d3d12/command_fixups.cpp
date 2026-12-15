@@ -228,6 +228,24 @@ bool console_barrier_is_read_only_texture(D3D12_BARRIER_ACCESS access) {
            ((u32)access & writes) == 0;
 }
 
+static bool unordered_access(D3D12_BARRIER_LAYOUT l) {
+    return l == D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS ||
+           l == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS ||
+           l == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS;
+}
+
+static bool writes_texture(D3D12_BARRIER_LAYOUT l) {
+    return l == D3D12_BARRIER_LAYOUT_RENDER_TARGET || l == D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE ||
+           l == D3D12_BARRIER_LAYOUT_COPY_DEST || l == D3D12_BARRIER_LAYOUT_RESOLVE_DEST ||
+           unordered_access(l);
+}
+
+bool console_barrier_ends_write(D3D12_BARRIER_LAYOUT before, D3D12_BARRIER_LAYOUT after, bool cpu_reads) {
+    if (!writes_texture(before) || after == D3D12_BARRIER_LAYOUT_UNDEFINED)
+        return false;
+    return !writes_texture(after) || (cpu_reads && unordered_access(before) && unordered_access(after));
+}
+
 D3D12_CLEAR_FLAGS console_clear_flags(u32 flags) {
     return (D3D12_CLEAR_FLAGS)(flags & (D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL));
 }

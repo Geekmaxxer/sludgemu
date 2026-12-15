@@ -738,14 +738,21 @@ static ID3D12Resource* materialize_texture(ConsoleResource* r, bool allow_whole)
     _ReadBarrier();
     if (texture)
         return texture;
+    bool made = false;
     AcquireSRWLockExclusive(&r->lock);
     texture = r->texture;
     if (!texture) {
         texture = create_texture(r, allow_whole);
         if (texture)
             InterlockedExchangePointer((PVOID volatile*)&r->texture, texture);
+        made = texture != nullptr;
     }
     ReleaseSRWLockExclusive(&r->lock);
+    // Titles lay a texture out linearly to address its texels themselves: the CPU reads what the GPU writes
+    // there, without a Map.
+    if (made && written_texture(r) &&
+        ((u32)r->desc.Layout & CONSOLE_LAYOUT_SWIZZLE_MASK) == CONSOLE_LAYOUT_SWIZZLE)
+        target_readback_register(r);
     return texture;
 }
 
