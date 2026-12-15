@@ -235,3 +235,167 @@ inline void pt_pin_cache_insert(u32 hash[PT_PIN_HASH_SLOTS], u64 page_base, u32 
         hash[base_slot + w] = hash[base_slot + w - 1];
     hash[base_slot] = one_based_idx;
 }
+
+// Canonicalizes a valid single-segment range [address, address + bytes) to its inclusive
+// 64 KiB page-aligned span [pbase, pbase + pbytes). False if invalid or crossing a segment.
+inline bool pt_canonical_span(u64 address, u64 bytes, u64* pbase_out, u64* pbytes_out) {
+    if (!address || !bytes)
+        return false;
+    u64 seg = address >> PT_SEGMENT_SHIFT;
+    if (seg >= PT_MAX_SEGMENTS)
+        return false;
+    u64 seg_base = seg << PT_SEGMENT_SHIFT;
+    if (address + bytes < address || address + bytes > seg_base + PT_SEGMENT_SIZE)
+        return false;
+    u64 pbase = address & ~(PT_PAGE_SIZE - 1);
+    u64 end_raw = address + bytes;
+    if (end_raw > ~0ull - (PT_PAGE_SIZE - 1))
+        return false;
+    u64 pend = (end_raw + PT_PAGE_SIZE - 1) & ~(PT_PAGE_SIZE - 1);
+    *pbase_out = pbase;
+    *pbytes_out = pend - pbase;
+    return true;
+}
+
+// 16-bit mask of 4 KiB host sub-pages of the 64 KiB page at `page_va` overlapped by [req_va,
+// req_va + req_size). `req_size == 0` means the caller doesn't know the byte span (e.g. stale
+// re-resolve) -> full 64 KiB mask.
+inline u16 pt_subpage_mask_4k(u64 page_va, u64 req_va, u64 req_size) {
+    if (!req_size)
+        return 0xFFFFu;
+    u64 lo = req_va > page_va ? req_va - page_va : 0;
+    u64 req_end = req_va + req_size;
+    u64 page_end = page_va + PT_PAGE_SIZE;
+    u64 hi = req_end < page_end ? req_end - page_va : PT_PAGE_SIZE;
+    if (hi <= lo)
+        return 0;
+    u32 h0 = (u32)(lo >> 12);
+    u32 h1 = (u32)((hi - 1) >> 12);
+    u32 bits = h1 - h0 + 1;
+    return bits >= 16 ? 0xFFFFu : (u16)(((1u << bits) - 1u) << h0);
+}
+
+// Stack-local per-pass pin batch for descriptor mirroring: defers and coalesces view_refs unpins,
+// transfers pending unpins directly to matching acquires with zero atomics, and pre-acquires a small
+// credit batch on repeat hits to the same single-page span. Entries always match exact page-aligned
+// (base, bytes) spans so the hierarchical l0/l1/l2 refcount tree stays exact.
+#define PT_PIN_BATCH_SLOTS  16u
+#define PT_PIN_BULK_ACQUIRE 16u
+#define PT_PIN_CREDIT_MAX   4096u
+
+struct PtPinBatchEntry {
+    u64 base;
+    u64 bytes;
+    u32 credits; // live view_refs pins currently owned by this batch for (base, bytes)
+    u16 hits;    // repeated single-page acquires observed in this pass
+};
+
+struct PtPinBatch {
+    PtPinBatchEntry entries[PT_PIN_BATCH_SLOTS];
+    u32 count;
+    u32 evict;
+};
+
+inline u32 pt_pin_batch_find(const PtPinBatch* b, u64 pbase, u64 pbytes) {
+    for (u32 i = 0; i < b->count; i++) {
+        if (b->entries[i].base == pbase && b->entries[i].bytes == pbytes)
+            return i;
+    }
+    return PT_PIN_BATCH_SLOTS;
+}
+
+inline bool pt_pin_batch_take_credit(PtPinBatch* b, u32 idx) {
+    if (idx >= b->count || b->entries[idx].credits == 0)
+        return false;
+    b->entries[idx].credits--;
+    return true;
+}
+
+template <typename UnpinFn> inline void pt_pin_batch_flush(PtPinBatch* b, UnpinFn&& unpin) {
+    for (u32 i = 0; i < b->count; i++) {
+        if (b->entries[i].credits)
+            unpin(b->entries[i].base, b->entries[i].bytes, b->entries[i].credits);
+    }
+    b->count = 0;
+    b->evict = 0;
+}
+
+template <typename UnpinFn>
+inline void pt_pin_batch_release(PtPinBatch* b, u64 pbase, u64 pbytes, UnpinFn&& unpin) {
+    u32 idx = pt_pin_batch_find(b, pbase, pbytes);
+    if (idx < PT_PIN_BATCH_SLOTS) {
+        PtPinBatchEntry& e = b->entries[idx];
+        if (e.credits < PT_PIN_CREDIT_MAX) {
+            e.credits++;
+        } else {
+            u32 n = e.credits + 1;
+            e.credits = 0;
+            unpin(pbase, pbytes, n);
+        }
+        return;
+    }
+    u32 slot = PT_PIN_BATCH_SLOTS;
+    if (b->count < PT_PIN_BATCH_SLOTS) {
+        slot = b->count++;
+    } else {
+        for (u32 i = 0; i < PT_PIN_BATCH_SLOTS; i++) {
+            if (b->entries[i].credits == 0) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot == PT_PIN_BATCH_SLOTS) {
+            slot = b->evict++ & (PT_PIN_BATCH_SLOTS - 1);
+            if (b->entries[slot].credits)
+                unpin(b->entries[slot].base, b->entries[slot].bytes, b->entries[slot].credits);
+        }
+    }
+    b->entries[slot] = {pbase, pbytes, 1, 0};
+}
+
+template <typename UnpinFn>
+inline void pt_pin_batch_note_acquired(PtPinBatch* b, u64 pbase, u64 pbytes, u32 extra_credits,
+                                       UnpinFn&& unpin) {
+    u32 idx = pt_pin_batch_find(b, pbase, pbytes);
+    if (idx < PT_PIN_BATCH_SLOTS) {
+        PtPinBatchEntry& e = b->entries[idx];
+        if (pbytes == PT_PAGE_SIZE && e.hits < 0xFFFFu)
+            e.hits++;
+        if (extra_credits) {
+            u64 total = (u64)e.credits + extra_credits;
+            if (total <= PT_PIN_CREDIT_MAX) {
+                e.credits = (u32)total;
+            } else {
+                u32 flush_n = (u32)(total - PT_PIN_CREDIT_MAX);
+                e.credits = PT_PIN_CREDIT_MAX;
+                unpin(pbase, pbytes, flush_n);
+            }
+        }
+        return;
+    }
+    if (!extra_credits && pbytes != PT_PAGE_SIZE)
+        return;
+    u32 slot = PT_PIN_BATCH_SLOTS;
+    if (b->count < PT_PIN_BATCH_SLOTS) {
+        slot = b->count++;
+    } else {
+        for (u32 i = 0; i < PT_PIN_BATCH_SLOTS; i++) {
+            if (b->entries[i].credits == 0) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot == PT_PIN_BATCH_SLOTS) {
+            if (!extra_credits)
+                return;
+            slot = b->evict++ & (PT_PIN_BATCH_SLOTS - 1);
+            if (b->entries[slot].credits)
+                unpin(b->entries[slot].base, b->entries[slot].bytes, b->entries[slot].credits);
+        }
+    }
+    if (extra_credits > PT_PIN_CREDIT_MAX) {
+        unpin(pbase, pbytes, extra_credits - PT_PIN_CREDIT_MAX);
+        extra_credits = PT_PIN_CREDIT_MAX;
+    }
+    b->entries[slot] = {pbase, pbytes, extra_credits, (u16)(pbytes == PT_PAGE_SIZE ? 1 : 0)};
+}

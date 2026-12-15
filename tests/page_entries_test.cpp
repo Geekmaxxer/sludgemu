@@ -621,6 +621,178 @@ static void test_pt_pin_cache_and_segment_bounds() {
     free(l2);
 }
 
+static void test_pt_pin_batch() {
+    // pt_canonical_span validity, alignment, bounds, and equivalence with pt_same_page_span.
+    u64 pbase = 0, pbytes = 0;
+    CHECK(!pt_canonical_span(0, 64, &pbase, &pbytes));
+    CHECK(!pt_canonical_span(PT_PAGE_SIZE, 0, &pbase, &pbytes));
+    CHECK(!pt_canonical_span((u64)PT_MAX_SEGMENTS << PT_SEGMENT_SHIFT, 64, &pbase, &pbytes));
+    CHECK(!pt_canonical_span(PT_PAGE_SIZE, PT_SEGMENT_SIZE, &pbase, &pbytes));
+    CHECK(!pt_canonical_span(~0ull - 16, 64, &pbase, &pbytes));
+
+    const u64 seg2 = 2ull << PT_SEGMENT_SHIFT;
+    CHECK(pt_canonical_span(seg2 + 0x1234, 256, &pbase, &pbytes));
+    CHECK(pbase == seg2 && pbytes == PT_PAGE_SIZE);
+    u64 pbase2 = 0, pbytes2 = 0;
+    CHECK(pt_canonical_span(seg2 + PT_PAGE_SIZE - 16, 32, &pbase2, &pbytes2));
+    CHECK(pbase2 == seg2 && pbytes2 == 2 * PT_PAGE_SIZE);
+    CHECK(pt_same_page_span(seg2 + 0x1234, 256, pbase, pbytes));
+    CHECK(pt_same_page_span(seg2 + PT_PAGE_SIZE - 16, 32, pbase2, pbytes2));
+    CHECK(!pt_same_page_span(seg2 + 0x1234, 256, pbase2, pbytes2));
+
+    // Credit transfer: deferred release cancelled by subsequent acquire performs zero unpins.
+    PtPinBatch batch = {};
+    u32 unpin_calls = 0;
+    u64 unpin_total = 0;
+    auto count_unpin = [&](u64, u64, u32 n) {
+        unpin_calls++;
+        unpin_total += n;
+    };
+    const u64 page0 = seg2 + 10 * PT_PAGE_SIZE;
+    pt_pin_batch_release(&batch, page0, PT_PAGE_SIZE, count_unpin);
+    u32 idx = pt_pin_batch_find(&batch, page0, PT_PAGE_SIZE);
+    CHECK(idx < PT_PIN_BATCH_SLOTS && batch.entries[idx].credits == 1);
+    CHECK(pt_pin_batch_take_credit(&batch, idx));
+    CHECK(batch.entries[idx].credits == 0);
+    pt_pin_batch_flush(&batch, count_unpin);
+    CHECK(unpin_calls == 0 && unpin_total == 0);
+
+    // Repeat single-page acquire bulk credits + exact leftover flush; multi-page spans never bulk-acquire.
+    const u64 multi = seg2 + 64 * PT_PAGE_SIZE;
+    pt_pin_batch_note_acquired(&batch, multi, 3 * PT_PAGE_SIZE, 0, count_unpin);
+    CHECK(pt_pin_batch_find(&batch, multi, 3 * PT_PAGE_SIZE) == PT_PIN_BATCH_SLOTS);
+    pt_pin_batch_note_acquired(&batch, page0, PT_PAGE_SIZE, 0, count_unpin);
+    idx = pt_pin_batch_find(&batch, page0, PT_PAGE_SIZE);
+    CHECK(idx < PT_PIN_BATCH_SLOTS && batch.entries[idx].credits == 0 && batch.entries[idx].hits == 1);
+    pt_pin_batch_note_acquired(&batch, page0, PT_PAGE_SIZE, PT_PIN_BULK_ACQUIRE - 1u, count_unpin);
+    CHECK(batch.entries[idx].credits == PT_PIN_BULK_ACQUIRE - 1u);
+    CHECK(pt_pin_batch_take_credit(&batch, idx));
+    CHECK(batch.entries[idx].credits == PT_PIN_BULK_ACQUIRE - 2u);
+    pt_pin_batch_flush(&batch, count_unpin);
+    CHECK(unpin_calls == 1 && unpin_total == PT_PIN_BULK_ACQUIRE - 2u);
+
+    // Eviction when > PT_PIN_BATCH_SLOTS distinct spans are released flushes evicted credits cleanly.
+    unpin_calls = 0;
+    unpin_total = 0;
+    for (u32 i = 0; i < PT_PIN_BATCH_SLOTS + 6; i++)
+        pt_pin_batch_release(&batch, seg2 + (u64)i * PT_PAGE_SIZE, PT_PAGE_SIZE, count_unpin);
+    CHECK(unpin_calls == 6 && unpin_total == 6);
+    pt_pin_batch_flush(&batch, count_unpin);
+    CHECK(unpin_calls == 6 + PT_PIN_BATCH_SLOTS && unpin_total == PT_PIN_BATCH_SLOTS + 6);
+
+    // PT_PIN_CREDIT_MAX cap flushes without overflow.
+    unpin_calls = 0;
+    unpin_total = 0;
+    for (u32 i = 0; i < PT_PIN_CREDIT_MAX + 5; i++)
+        pt_pin_batch_release(&batch, page0, PT_PAGE_SIZE, count_unpin);
+    CHECK(unpin_calls == 1 && unpin_total == PT_PIN_CREDIT_MAX + 1);
+    pt_pin_batch_flush(&batch, count_unpin);
+    CHECK(unpin_total == PT_PIN_CREDIT_MAX + 5);
+
+    // Randomized 2,000-op stress loop against a real hierarchical l0/l1/l2 refcount model.
+    s32* l0 = (s32*)calloc(PT_SEGMENT_PAGES, sizeof(s32));
+    s32* l1 = (s32*)calloc(PT_VIEW_REF_L1_COUNT, sizeof(s32));
+    s32* l2 = (s32*)calloc(PT_VIEW_REF_L2_COUNT, sizeof(s32));
+    CHECK(l0 && l1 && l2);
+    if (l0 && l1 && l2) {
+        auto add_span = [&](u64 base, u64 bytes, s32 delta) {
+            u32 first = (u32)((base - seg2) >> PT_PAGE_SHIFT);
+            u32 last = (u32)((base + bytes - 1 - seg2) >> PT_PAGE_SHIFT);
+            pt_view_ref_walk(first, last, [&](u32 level, u32 i) {
+                s32* slot = level == 2 ? &l2[i] : (level == 1 ? &l1[i] : &l0[i]);
+                *slot += delta;
+                CHECK(*slot >= 0);
+            });
+        };
+        auto unpin_model = [&](u64 base, u64 bytes, u32 n) { add_span(base, bytes, -(s32)n); };
+
+        struct LiveSlot {
+            u64 base;
+            u64 bytes;
+        };
+        LiveSlot slots[64] = {};
+        const LiveSlot pool[] = {
+            {seg2 + 0 * PT_PAGE_SIZE, PT_PAGE_SIZE},       {seg2 + 1 * PT_PAGE_SIZE, PT_PAGE_SIZE},
+            {seg2 + 2 * PT_PAGE_SIZE, PT_PAGE_SIZE},       {seg2 + 3 * PT_PAGE_SIZE, PT_PAGE_SIZE},
+            {seg2 + 4 * PT_PAGE_SIZE, PT_PAGE_SIZE},       {seg2 + 16 * PT_PAGE_SIZE, 16 * PT_PAGE_SIZE},
+            {seg2 + 32 * PT_PAGE_SIZE, 3 * PT_PAGE_SIZE},  {seg2 + 256 * PT_PAGE_SIZE, 256 * PT_PAGE_SIZE},
+            {seg2 + 512 * PT_PAGE_SIZE, PT_PAGE_SIZE},     {seg2 + 513 * PT_PAGE_SIZE, PT_PAGE_SIZE},
+            {seg2 + 514 * PT_PAGE_SIZE, 2 * PT_PAGE_SIZE}, {seg2 + 600 * PT_PAGE_SIZE, PT_PAGE_SIZE},
+            {seg2 + 601 * PT_PAGE_SIZE, PT_PAGE_SIZE},     {seg2 + 602 * PT_PAGE_SIZE, PT_PAGE_SIZE},
+            {seg2 + 603 * PT_PAGE_SIZE, PT_PAGE_SIZE},     {seg2 + 604 * PT_PAGE_SIZE, PT_PAGE_SIZE},
+            {seg2 + 605 * PT_PAGE_SIZE, PT_PAGE_SIZE},     {seg2 + 606 * PT_PAGE_SIZE, PT_PAGE_SIZE},
+            {seg2 + 607 * PT_PAGE_SIZE, PT_PAGE_SIZE},     {seg2 + 608 * PT_PAGE_SIZE, PT_PAGE_SIZE},
+        };
+        u32 rng = 0x12345678u;
+        auto next_u32 = [&]() {
+            rng = rng * 1664525u + 1013904223u;
+            return rng;
+        };
+        for (u32 step = 0; step < 2000; step++) {
+            u32 s = next_u32() % ARRAY_COUNT(slots);
+            if ((next_u32() & 7u) == 0) {
+                // Clear slot
+                if (slots[s].bytes) {
+                    pt_pin_batch_release(&batch, slots[s].base, slots[s].bytes, unpin_model);
+                    slots[s] = {};
+                }
+            } else {
+                const LiveSlot& target = pool[next_u32() % ARRAY_COUNT(pool)];
+                if (slots[s].base != target.base || slots[s].bytes != target.bytes) {
+                    u32 bidx = pt_pin_batch_find(&batch, target.base, target.bytes);
+                    if (bidx < PT_PIN_BATCH_SLOTS && batch.entries[bidx].credits > 0) {
+                        CHECK(pt_pin_batch_take_credit(&batch, bidx));
+                    } else if (bidx < PT_PIN_BATCH_SLOTS && target.bytes == PT_PAGE_SIZE) {
+                        add_span(target.base, target.bytes, (s32)PT_PIN_BULK_ACQUIRE);
+                        pt_pin_batch_note_acquired(&batch, target.base, target.bytes,
+                                                   PT_PIN_BULK_ACQUIRE - 1u, unpin_model);
+                    } else {
+                        add_span(target.base, target.bytes, 1);
+                        pt_pin_batch_note_acquired(&batch, target.base, target.bytes, 0, unpin_model);
+                    }
+                    if (slots[s].bytes)
+                        pt_pin_batch_release(&batch, slots[s].base, slots[s].bytes, unpin_model);
+                    slots[s] = target;
+                }
+            }
+            if ((step & 127u) == 127u)
+                pt_pin_batch_flush(&batch, unpin_model);
+        }
+        for (u32 s = 0; s < ARRAY_COUNT(slots); s++) {
+            if (slots[s].bytes)
+                pt_pin_batch_release(&batch, slots[s].base, slots[s].bytes, unpin_model);
+        }
+        pt_pin_batch_flush(&batch, unpin_model);
+        for (u32 p = 0; p < PT_SEGMENT_PAGES; p++)
+            CHECK(l0[p] == 0);
+        for (u32 i = 0; i < PT_VIEW_REF_L1_COUNT; i++)
+            CHECK(l1[i] == 0);
+        for (u32 i = 0; i < PT_VIEW_REF_L2_COUNT; i++)
+            CHECK(l2[i] == 0);
+    }
+    free(l0);
+    free(l1);
+    free(l2);
+}
+
+static void test_pt_subpage_mask_4k() {
+    const u64 page_va = 0x100000000ull;
+    // req_size == 0 -> full 64 KiB page mask.
+    CHECK(pt_subpage_mask_4k(page_va, page_va + 0x1234, 0) == 0xFFFFu);
+    // Single 4 KiB sub-pages at start, middle, and end.
+    CHECK(pt_subpage_mask_4k(page_va, page_va, 64) == 0x0001u);
+    CHECK(pt_subpage_mask_4k(page_va, page_va + 0x3000, 256) == 0x0008u);
+    CHECK(pt_subpage_mask_4k(page_va, page_va + 0xF000, 4096) == 0x8000u);
+    // Straddling a 4 KiB boundary sets both adjacent bits.
+    CHECK(pt_subpage_mask_4k(page_va, page_va + 0x0FF0, 32) == 0x0003u);
+    // Multi-page span clipped to page.
+    CHECK(pt_subpage_mask_4k(page_va, page_va - 0x4000, PT_PAGE_SIZE + 0x8000) == 0xFFFFu);
+    CHECK(pt_subpage_mask_4k(page_va, page_va - 0x1000, 0x3001) == 0x0007u);
+    // Disjoint ranges before and after page_va return 0.
+    CHECK(pt_subpage_mask_4k(page_va, page_va - 0x2000, 0x2000) == 0u);
+    CHECK(pt_subpage_mask_4k(page_va, page_va + PT_PAGE_SIZE, 64) == 0u);
+}
+
 void test_page_entries() {
     test_copyback_source();
     test_page_diff();
@@ -628,6 +800,8 @@ void test_page_entries() {
     test_route_pin_and_clear_to_zero();
     test_view_ref_walk_and_same_span();
     test_pt_pin_cache_and_segment_bounds();
+    test_pt_pin_batch();
+    test_pt_subpage_mask_4k();
     test_counts_across_segments_and_aliases();
     test_moves_and_replacements();
     test_visit_geometry();

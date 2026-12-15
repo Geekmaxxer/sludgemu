@@ -72,6 +72,22 @@ bool gpu_page_tables_view_pin(u64 address, u64 size);
 
 // Releases a per-page view pin acquired via gpu_translate(..., pin_view = true) over [address, address + size).
 void gpu_page_tables_view_unpin(u64 address, u64 size);
+// Releases `count` per-page view pins over [address, address + size) in one hierarchical walk.
+void gpu_page_tables_view_unpin_n(u64 address, u64 size, u32 count);
+
+enum GpuPtFastKind : u32 {
+    GPU_PT_FAST_UNKNOWN = 0, // cold, stale, unmapped, partial-write, untracked write, or Dekker retry
+    GPU_PT_FAST_READY = 1, // all pages page_ready_fast for `access`; `out` filled (and pinned by `pin_delta`)
+    GPU_PT_FAST_WINDOW = 2, // all pages routed to PT_ENTRY_WINDOW
+};
+
+// Single-pass lock-free classification of [address, address + size) for descriptor mirroring.
+// When every page is already ready for `access`, fills `*out`, acquires `pin_delta` (>= 0) view_refs
+// pins with a Dekker re-check when `pin_delta > 0`, and returns GPU_PT_FAST_READY (guaranteed graphics
+// memory; no locks taken). When every page is PT_ENTRY_WINDOW, returns GPU_PT_FAST_WINDOW. Otherwise
+// returns GPU_PT_FAST_UNKNOWN (with no pins held) so the caller falls back to full gpu_translate().
+GpuPtFastKind gpu_page_tables_classify_fast(u64 address, u64 size, GpuAccess access, LONG pin_delta,
+                                            GpuAddress* out);
 
 // Lock-free Dekker attempt to pin [address, address + size) if every page is already ready for `access`.
 // Returns true if the pin was acquired and verified (filling `*out` when non-null); returns false (with no

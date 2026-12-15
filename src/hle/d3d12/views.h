@@ -25,8 +25,9 @@ struct GpuAddress;
 // `out_is_pt` is non-null, reports whether a live page-table view was written.
 void write_constant_buffer_view(u64 address, u64 size, D3D12_CPU_DESCRIPTOR_HANDLE dest,
                                 bool pin_view = false, bool* out_is_pt = nullptr);
-// Same as write_constant_buffer_view, using a live translated GpuAddress covering [address, address + size).
-void write_constant_buffer_view_translated(u64 address, u64 size, const GpuAddress& translated,
+// Same as write_constant_buffer_view, using a live translated GpuAddress covering [address, address + size);
+// returns true if a live (non-null) view was written.
+bool write_constant_buffer_view_translated(u64 address, u64 size, const GpuAddress& translated,
                                            D3D12_CPU_DESCRIPTOR_HANDLE dest);
 // Writes a raw unordered access view of [address, address + bytes) at `dest` using a live translated
 // GpuAddress; returns true if a live (non-null) view was written.
