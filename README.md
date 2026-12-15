@@ -47,13 +47,23 @@ Binaries are written to `build/ninja-<config>/bin/`. Keep the copied runtime DLL
 
 > **Tip:** Pass `-DSLUDGE_LTO_JOBS=N` to limit ThinLTO link threads, or run `cmake --preset vs2026` to generate a Visual Studio solution (`build/vs2026/sludgemu.slnx`).
 
+### One-command build + launcher package
+
+From the repository root, build the native runtime and package it with the launcher in one command:
+
+```powershell
+powershell -File launcher\scripts\package.ps1 -BuildNative
+```
+
+`-BuildNative` first builds the `-NativePreset` preset (default `vs2026-release`; also `ninja-release`, `ninja-debug`, `vs2026-debug`) and then packages that preset's output into a fresh timestamped folder under `build\`. The two CMake commands above remain the fast native-only path, and `package.ps1` without `-BuildNative` still packages an existing build (auto-detected, or via its `-NativeDir` argument).
+
 ## Usage
 
 ```powershell
 sludgemu.exe [options] <package directory | title exe> [-- title arguments]
 ```
 
-Running `sludgemu.exe` with **no arguments** opens the separate sludgemu launcher (`launcher/`, built by `launcher/scripts/package.ps1`) where titles can be added and launched with per-game profiles. Passing any argument keeps the direct invocation above unchanged.
+Running `sludgemu.exe` with **no arguments** opens the separate sludgemu launcher (`launcher/`, packaged by `launcher/scripts/package.ps1`) where titles can be added and launched with per-game profiles. Passing any argument keeps the direct invocation above unchanged.
 
 - **Fullscreen:** `F11` or `Alt+Enter`
 - **Console Model:** Defaults to **Series X** on systems with at least **24 GB RAM and 10 GB VRAM**, and **Series S** otherwise. Override with `--model=series-x` or `--model=series-s`.

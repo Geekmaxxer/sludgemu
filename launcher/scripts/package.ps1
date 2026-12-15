@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
-  Standalone sludgemu package assembler. Independent of CMake: builds the
-  Tauri launcher and lays out one self-contained folder with
+  Standalone sludgemu package assembler. Builds the Tauri launcher
+  (independent of CMake) and lays out one self-contained folder with
   sludgemu-launcher.exe, sludgemu.exe, an explicit allowlist of required
   runtime DLLs, the whole runtime assets/fonts and assets/licenses
   directories, and dependency notices. Missing required files fail the
@@ -15,7 +15,19 @@
 
 .PARAMETER NativeDir
   Folder with sludgemu.exe and runtime DLLs. Auto-detected under build
-  when omitted (vs2026 release first, then ninja-release).
+  when omitted (vs2026 release first, then ninja-release). Cannot be
+  combined with -BuildNative.
+
+.PARAMETER BuildNative
+  Build the native runtime first (cmake configure + build for
+  -NativePreset), then package that preset's output: the one-command
+  native build plus launcher package. Without this switch the script
+  behaves exactly as before and only packages an existing build.
+
+.PARAMETER NativePreset
+  Build preset to use with -BuildNative: vs2026-release (default, the
+  same preset auto-detection prefers), vs2026-debug, ninja-release or
+  ninja-debug.
 
 .PARAMETER OverlayAssetsDir
   Optional root whose assets/fonts and assets/licenses take precedence
@@ -26,6 +38,8 @@
 #>
 param(
     [string]$NativeDir = "",
+    [switch]$BuildNative,
+    [string]$NativePreset = "vs2026-release",
     [string]$OverlayAssetsDir = "",
     [string]$OutputDir = ""
 )
@@ -34,6 +48,46 @@ $ErrorActionPreference = "Stop"
 
 $LauncherRoot = Split-Path -Parent $PSScriptRoot
 $RepoRoot = Split-Path -Parent $LauncherRoot
+
+# Optional one-command native build. The preset table maps each build
+# preset to its configure preset (the vs2026 build presets configure
+# through the shared "vs2026" preset) and to its bin directory, so the
+# result of a -BuildNative run is packaged deterministically instead of
+# going through Find-NativeDir auto-detection (which could pick a stale
+# output from another preset).
+$NativePresets = @{
+    "ninja-release"  = @{ Configure = "ninja-release"; Bin = "build\ninja-release\bin" }
+    "ninja-debug"    = @{ Configure = "ninja-debug";   Bin = "build\ninja-debug\bin" }
+    "vs2026-release" = @{ Configure = "vs2026";        Bin = "build\vs2026\bin\RelWithDebInfo" }
+    "vs2026-debug"   = @{ Configure = "vs2026";        Bin = "build\vs2026\bin\Debug" }
+}
+if ($BuildNative) {
+    if ($NativeDir -ne "") {
+        throw "-NativeDir cannot be combined with -BuildNative: when building, the native output is taken from -NativePreset. Drop -BuildNative to package a prebuilt runtime from -NativeDir."
+    }
+    $preset = $NativePresets[$NativePreset]
+    if (-not $preset) {
+        throw "Unknown -NativePreset '$NativePreset'. Valid values: $(($NativePresets.Keys | Sort-Object) -join ', ')."
+    }
+    Write-Host "Building native runtime (cmake --preset $($preset.Configure); cmake --build --preset $NativePreset)..."
+    # CMake finds CMakePresets.json from the current directory, so run
+    # configure/build from the repo root regardless of the caller's cwd
+    # (this script is documented to be runnable from launcher\).
+    Push-Location $RepoRoot
+    try {
+        & cmake --preset $preset.Configure
+        if ($LASTEXITCODE -ne 0) { throw "cmake configure failed for preset '$($preset.Configure)'" }
+        & cmake --build --preset $NativePreset
+        if ($LASTEXITCODE -ne 0) { throw "cmake build failed for preset '$NativePreset'" }
+    }
+    finally {
+        Pop-Location
+    }
+    $NativeDir = Join-Path $RepoRoot $preset.Bin
+}
+elseif ($PSBoundParameters.ContainsKey("NativePreset")) {
+    throw "-NativePreset only applies with -BuildNative (without it, the native runtime is auto-detected or taken from -NativeDir)."
+}
 
 function Find-NativeDir {
     $candidates = @(
@@ -54,7 +108,7 @@ if ($NativeDir -eq "") {
     $NativeDir = Find-NativeDir
 }
 if ($NativeDir -eq "" -or -not (Test-Path (Join-Path $NativeDir "sludgemu.exe"))) {
-    throw "sludgemu.exe not found. Build the native runtime first (for example cmake --preset ninja-release) or pass -NativeDir."
+    throw "sludgemu.exe not found. Build the native runtime first (for example cmake --preset ninja-release, or pass -BuildNative to build and package in one command) or pass -NativeDir."
 }
 $NativeDir = (Resolve-Path $NativeDir).Path
 Write-Host "Native runtime: $NativeDir"
