@@ -10,7 +10,7 @@ import {
   Settings as SettingsIcon,
   Trash2,
 } from "lucide-react";
-import logoUrl from "../../sludgemu128.png";
+import logoUrl from "../../assets/icons/sludgemu128.png";
 import type { LauncherState, Profile, TitleEntry } from "@/lib/types";
 import {
   addTitleFromPicker,

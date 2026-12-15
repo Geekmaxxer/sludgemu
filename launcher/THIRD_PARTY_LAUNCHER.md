@@ -50,9 +50,10 @@ overlay.
 
 The application icon set (16/32/64/128 px) and the titlebar logo are the
 project-supplied sludgemu16.png / sludgemu32.png / sludgemu64.png /
-sludgemu128.png files kept at the repository root. The launcher build
-references them in place; `src-tauri/icons/icon.ico` is generated from
-the supplied 16 and 32 px PNGs.
+sludgemu128.png files kept in the shared `assets/icons/` directory at
+the repository root (the titlebar logo is the supplied 128 px PNG).
+The launcher build references them in place; `src-tauri/icons/icon.ico`
+is generated from the supplied 16 and 32 px PNGs.
 
 ## Runtime binaries redistributed in the package
 

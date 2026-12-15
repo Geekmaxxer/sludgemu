@@ -182,6 +182,7 @@ exactly in `src-tauri/Cargo.toml` with a committed `Cargo.lock`.
 The components in `src/components/ui/` are copied verbatim from the
 shadcn/ui registry (new-york style); see `THIRD_PARTY_LAUNCHER.md`.
 App icons are the project-supplied `sludgemu16/32/64/128.png` files kept
-at the repository root and referenced by `tauri.conf.json`; the
-generated `src-tauri/icons/icon.ico` embeds the supplied 16/32 PNGs, and
-the titlebar logo imports the supplied 32 px PNG from the root.
+in the shared `assets/icons/` directory at the repository root and
+referenced by `tauri.conf.json`; the generated
+`src-tauri/icons/icon.ico` embeds the supplied 16/32 PNGs, and the
+titlebar logo imports the supplied 128 px PNG from `assets/icons/`.

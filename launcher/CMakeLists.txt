@@ -32,7 +32,7 @@ add_custom_command(OUTPUT "${launcher_exe}"
     DEPENDS "${install_stamp}" "${CMAKE_CURRENT_BINARY_DIR}/launcher-inputs.txt" ${sources}
         index.html vite.config.ts tsconfig.json scripts/check-bundle.mjs
         src-tauri/Cargo.toml src-tauri/Cargo.lock src-tauri/build.rs src-tauri/tauri.conf.json
-        ../sludgemu16.png ../sludgemu32.png ../sludgemu64.png ../sludgemu128.png
+        ../assets/icons/sludgemu16.png ../assets/icons/sludgemu32.png ../assets/icons/sludgemu64.png ../assets/icons/sludgemu128.png
     COMMENT "Building sludgemu launcher"
     VERBATIM)
 
