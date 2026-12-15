@@ -463,22 +463,13 @@ struct DumpCandidate {
     D3D12_BARRIER_LAYOUT title_after;
 };
 
-// Layouts work writes a texture in: leaving one for a read layout ends a pass that wrote it (copies and
-// resolves included: titles copy targets into textures the CPU reads).
-static bool writes_texture(D3D12_BARRIER_LAYOUT l) {
-    return l == D3D12_BARRIER_LAYOUT_RENDER_TARGET || l == D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE ||
-           l == D3D12_BARRIER_LAYOUT_COPY_DEST || l == D3D12_BARRIER_LAYOUT_RESOLVE_DEST ||
-           l == D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS || l == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS ||
-           l == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS;
-}
-
 static bool needs_snapshot(const ConsoleCommandList* self, const ConsoleResource* r,
                            D3D12_BARRIER_LAYOUT layout, D3D12_BARRIER_LAYOUT before, D3D12_BARRIER_LAYOUT after,
                            const D3D12_BARRIER_SUBRESOURCE_RANGE& s) {
     if ((!frame_dump_armed() && !r->readback) || self->type == D3D12_COMMAND_LIST_TYPE_COPY ||
         self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE)
         return false;
-    if (!writes_texture(before) || writes_texture(after) || after == D3D12_BARRIER_LAYOUT_UNDEFINED ||
+    if (!console_barrier_ends_write(before, after, r->readback != nullptr) ||
         layout == D3D12_BARRIER_LAYOUT_UNDEFINED || layout == D3D12_BARRIER_LAYOUT_RENDER_TARGET ||
         layout == D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE)
         return false;

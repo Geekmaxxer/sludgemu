@@ -290,6 +290,24 @@ static void test_barrier_scopes() {
     CHECK(!console_barrier_is_read_only_texture(D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE));
     CHECK(!console_barrier_is_read_only_texture(D3D12_BARRIER_ACCESS_COPY_DEST));
     CHECK(!console_barrier_is_read_only_texture(D3D12_BARRIER_ACCESS_RESOLVE_DEST));
+
+    // The end of a pass writing a texture: leaving its layout, or, for one the CPU reads, staying in the
+    // unordered access one.
+    const D3D12_BARRIER_LAYOUT target = D3D12_BARRIER_LAYOUT_RENDER_TARGET;
+    const D3D12_BARRIER_LAYOUT uav = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS;
+    const D3D12_BARRIER_LAYOUT read = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE;
+    const bool either[2] = {false, true};
+    for (bool cpu_reads : either) {
+        CHECK(console_barrier_ends_write(target, read, cpu_reads));
+        CHECK(console_barrier_ends_write(uav, read, cpu_reads));
+        CHECK(console_barrier_ends_write(D3D12_BARRIER_LAYOUT_COPY_DEST, D3D12_BARRIER_LAYOUT_COMMON,
+                                         cpu_reads));
+        CHECK(!console_barrier_ends_write(read, uav, cpu_reads));
+        CHECK(!console_barrier_ends_write(read, read, cpu_reads));
+        CHECK(!console_barrier_ends_write(target, uav, cpu_reads));
+        CHECK(!console_barrier_ends_write(uav, D3D12_BARRIER_LAYOUT_UNDEFINED, cpu_reads));
+        CHECK(console_barrier_ends_write(uav, uav, cpu_reads) == cpu_reads);
+    }
 }
 
 void test_command_fixups() {

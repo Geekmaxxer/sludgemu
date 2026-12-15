@@ -2165,6 +2165,11 @@ static IrVal simplify_select(IrModule* m, IrVal c, IrVal* t, IrVal* f, bool crea
         }
         break;
     }
+    // The condition itself is true in the first arm and false in the second.
+    if (*t == c)
+        *t = ir_const_bool(m, true);
+    if (*f == c)
+        *f = ir_const_bool(m, false);
     if (*t == *f)
         return *t;
     if (is_undef(m, *t))
@@ -2173,6 +2178,12 @@ static IrVal simplify_select(IrModule* m, IrVal c, IrVal* t, IrVal* f, bool crea
         return *t;
     if (ir_type(m, *t) == IR_I1 && is_const(m, *t) && is_const(m, *f))
         return const_bits(m, *t) ? c : make_not(m, c, create);
+    if (create && ir_type(m, *t) == IR_I1) {
+        if (is_const(m, *f) && !const_bits(m, *f))
+            return ir_binop(m, IR_AND, c, *t);
+        if (is_const(m, *t) && const_bits(m, *t))
+            return ir_binop(m, IR_OR, c, *f);
+    }
     if (create && ir_type(m, *t) == IR_I32) {
         const Inst* ci = def_of(m, resolve(m, c));
         if (ci && ci->opcode == IR_OP_ICMP) {

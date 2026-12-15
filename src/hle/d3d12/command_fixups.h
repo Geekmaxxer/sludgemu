@@ -45,6 +45,11 @@ D3D12_BARRIER_SYNC console_barrier_uav_sync(D3D12_COMMAND_LIST_TYPE list_type);
 // neither COMMON nor NO_ACCESS).
 bool console_barrier_is_read_only_buffer(D3D12_BARRIER_ACCESS access);
 bool console_barrier_is_read_only_texture(D3D12_BARRIER_ACCESS access);
+// True when a barrier between these layouts ends a pass that wrote the texture and keeps what it wrote: it
+// leaves a layout work writes in for one it doesn't (copies and resolves included: titles copy targets into
+// textures the CPU reads). A texture only unordered access and the CPU reach never needs another layout, so
+// with `cpu_reads` a barrier from the unordered access layout to itself ends a pass too.
+bool console_barrier_ends_write(D3D12_BARRIER_LAYOUT before, D3D12_BARRIER_LAYOUT after, bool cpu_reads);
 
 // --- depth-stencil clears ----------------------------------------------------------------------------
 
