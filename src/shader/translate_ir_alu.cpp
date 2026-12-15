@@ -1372,8 +1372,8 @@ static IrVal mul_legacy(IrTranslator& x, IrVal a, IrVal b) {
         is_z = x.fcmp(IR_FCMP_OEQ, b, zero);
     else if ((pb & IR_F32_NEVER_ZERO) || ((pa & k_fin_nn) == k_fin_nn && (pb & IR_F32_NEVER_NEG_ZERO)))
         is_z = x.fcmp(IR_FCMP_OEQ, a, zero);
-    else
-        is_z = x.lor(x.fcmp(IR_FCMP_OEQ, a, zero), x.fcmp(IR_FCMP_OEQ, b, zero));
+    else // one compare: two compares joined by an OR combine lane masks on the host's scalar unit
+        is_z = x.fcmp(IR_FCMP_OEQ, x.fmin(x.fabs(a), x.fabs(b)), zero); // FMin of a NaN gives the other
     return x.sel(is_z, zero, x.fmul(a, b));
 }
 
