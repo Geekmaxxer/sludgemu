@@ -828,17 +828,18 @@ bool rt_nodes_copy_record(ID3D12GraphicsCommandList* list, u64 src, u64 dst, u64
 }
 
 bool rt_vertices_record(ID3D12GraphicsCommandList* list, u64 src, u32 stride, RtVertexKind kind, u32 count,
-                        u64 dst) {
+                        u64 transform, u64 dst) {
     if (!count)
         return true;
     if (!pass_ready(g_vertex_pass))
         return false;
-    u32 params[4] = {count, stride, (u32)kind, (u32)(src & 3)};
+    u32 params[5] = {count, stride, (u32)kind, (u32)(src & 3), transform ? 1u : 0u};
     list->SetComputeRootSignature(g_vertex_pass.signature);
     list->SetPipelineState(g_vertex_pass.pipeline);
-    list->SetComputeRoot32BitConstants(0, 4, params, 0);
+    list->SetComputeRoot32BitConstants(0, 5, params, 0);
     list->SetComputeRootShaderResourceView(1, src & ~3ull);
-    list->SetComputeRootUnorderedAccessView(2, dst);
+    list->SetComputeRootShaderResourceView(2, transform ? transform : (src & ~3ull));
+    list->SetComputeRootUnorderedAccessView(3, dst);
     list->Dispatch((count + 63) / 64, 1, 1);
     return true;
 }

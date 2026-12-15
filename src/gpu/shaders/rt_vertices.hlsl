@@ -12,7 +12,7 @@
 //
 // One thread per vertex.
 
-#define ROOT_SIGNATURE "RootConstants(num32BitConstants=4, b0), SRV(t0), UAV(u0)"
+#define ROOT_SIGNATURE "RootConstants(num32BitConstants=5, b0), SRV(t0), SRV(t1), UAV(u0)"
 
 // Kinds, as RtVertexKind in gpu/rt_structures.h.
 #define KIND_FLOAT3    0
@@ -29,10 +29,12 @@ struct Params {
     uint stride;
     uint kind;
     uint bias; // bytes from the source view's start to the first vertex (to the header of quantized ones)
+    uint has_transform; // nonzero: apply the row-major 3x4 affine transform in `xform`
 };
 
 ConstantBuffer<Params> p : register(b0);
 ByteAddressBuffer src : register(t0);
+ByteAddressBuffer xform : register(t1);
 RWByteAddressBuffer dst : register(u0);
 
 // The 32 bits at byte `at` (2-byte aligned).
@@ -78,7 +80,16 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
             v.z = snorm16(load_at(at + 4));
     }
     // On the bits: infinities and NaNs compare above every finite value (the compiler may assume no NaNs).
-    if (any((asuint(v) & 0x7FFFFFFFu) > asuint(MAX_COORDINATE)))
+    bool bad = any((asuint(v) & 0x7FFFFFFFu) > asuint(MAX_COORDINATE));
+    if (!bad && p.has_transform != 0) {
+        float4 r0 = asfloat(xform.Load4(0));
+        float4 r1 = asfloat(xform.Load4(16));
+        float4 r2 = asfloat(xform.Load4(32));
+        float4 p4 = float4(v, 1.0);
+        v = float3(dot(r0, p4), dot(r1, p4), dot(r2, p4));
+        bad = any((asuint(v) & 0x7FFFFFFFu) > asuint(MAX_COORDINATE));
+    }
+    if (bad)
         v.x = asfloat(0x7FC00000u);
     dst.Store3(i * 12, asuint(v));
 }

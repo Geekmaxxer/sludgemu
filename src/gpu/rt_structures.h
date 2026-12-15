@@ -359,11 +359,12 @@ enum RtVertexKind : u32 {
     RT_VERTEX_SNORM2,
 };
 // Records the copy of `count` vertex positions of `kind`, `stride` bytes apart from desktop address `src`
-// (title memory, 2-byte aligned), to `dst` (4-byte aligned unordered access memory) as packed float3, on
-// `list`: sets its compute pipeline and root signature, which the caller restores. False (logged once) if the
-// pass can't run.
+// (title memory, 2-byte aligned), to `dst` (4-byte aligned unordered access memory) as packed float3,
+// baking the row-major 3x4 affine transform at desktop address `transform` (0 for none) so both the desktop
+// build and stand-in leaf nodes see transformed positions, on `list`: sets its compute pipeline and root
+// signature, which the caller restores. False (logged once) if the pass can't run.
 bool rt_vertices_record(ID3D12GraphicsCommandList* list, u64 src, u32 stride, RtVertexKind kind, u32 count,
-                        u64 dst);
+                        u64 transform, u64 dst);
 
 // Bytes of video memory held for desktop structures (memory reports).
 u64 rt_structures_bytes();
