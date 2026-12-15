@@ -349,11 +349,10 @@ static void follow_fills(ID3D12CommandQueue* desktop) {
 
 // Publishes target tiles, page tables, and pending texture fills before non-internal lists run.
 // Inside one queue_execute_command_lists() call (after hoisted descriptor mirroring) or one
-// backlog_run() drain, CPU writes made before submission are already published by the first
-// gpu_page_tables_submit(), and any mid-call CPU-to-GPU fence signal flushes page tables
-// synchronously via gpu_page_tables_release(); subsequent flushes only need
-// gpu_page_tables_wait_submitted() unless rt_structure_publish_bottom() updates the address
-// directory, non-hoisted mirroring runs, or work falls onto the backlog. Queue lock held.
+// backlog_run() drain, device writes were polled by the first gpu_page_tables_submit(): later flushes
+// skip that poll, but still flush, so work that came up since (pages a CPU fault gave back, which GPU
+// work must take again before it writes them) is never left out; with nothing pending, the flush only
+// makes `desktop` wait for the last page-table submission. Queue lock held.
 static void submit_tiles_and_pt(ID3D12CommandQueue* desktop, bool* pt_synced = nullptr) {
     if (prof_enabled()) {
         u64 t0 = prof_now_qpc();
@@ -363,7 +362,7 @@ static void submit_tiles_and_pt(ID3D12CommandQueue* desktop, bool* pt_synced = n
         target_tiles_submit(); // textures recorded into the lists get their tiles first
     }
     if (pt_synced && *pt_synced) {
-        gpu_page_tables_wait_submitted(desktop);
+        gpu_page_tables_submit_polled(desktop);
     } else {
         gpu_page_tables_submit(desktop);
         if (pt_synced)
