@@ -40,6 +40,7 @@ static_assert(GRANULE_DWORD + SHADER_DIRECTORY_GRANULES + 1 <= HEADER_DWORDS, "t
 #define REPORT_INTERVAL_MS 1000
 
 static_assert(SHADER_MISS_RECORD_BYTES <= REPORT_SLOT_BYTES, "a copy of the miss record fits a slot");
+static_assert(SHADER_MISS_RECORD_BYTES <= SHADER_EAGER_OFFSET, "the miss record ends before the eager units' part");
 // Translated programs bound heap slots to view 0 of the directory, the null view (SHADER_HEAP_NULL_SLOT).
 static_assert(GPU_DIRECTORY_VIEW_BASE == SHADER_HEAP_NULL_SLOT, "the heap's null slot is directory view 0");
 static_assert(GPU_DIRECTORY_VIEWS <= SHADER_DIRECTORY_DESCRIPTORS,
@@ -146,7 +147,7 @@ void gpu_directory_init() {
                                      D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
     ID3D12Resource* directory = create_buffer(D3D12_HEAP_TYPE_DEFAULT, DIRECTORY_BYTES,
                                               D3D12_RESOURCE_FLAG_NONE, "address directory");
-    g_dir.misses = create_buffer(D3D12_HEAP_TYPE_DEFAULT, REPORT_SLOT_BYTES,
+    g_dir.misses = create_buffer(D3D12_HEAP_TYPE_DEFAULT, SHADER_MISS_BUFFER_BYTES,
                                  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, "address directory misses");
     g_dir.misses_zeros = create_buffer(D3D12_HEAP_TYPE_UPLOAD, REPORT_SLOT_BYTES, D3D12_RESOURCE_FLAG_NONE,
                                        "address directory miss record zeros");
@@ -208,6 +209,10 @@ void gpu_directory_init() {
 
 u64 gpu_directory_address() {
     return g_dir.directory ? g_dir.directory->GetGPUVirtualAddress() : 0;
+}
+
+ID3D12Resource* gpu_directory_misses_buffer() {
+    return g_dir.directory ? g_dir.misses : nullptr;
 }
 
 u64 gpu_directory_misses_address() {

@@ -277,6 +277,51 @@ static void note_read_only_store(IrTranslator& x, u32 reg, u32 site, bool whole_
     ir_set_block(x.m, join);
 }
 
+// Notes a store or atomic of `bytes` bytes (1 to 16) at title GPU address (lo, hi), in the lanes of `exec` (EXEC
+// as the write saw it, taken before the write's own guard), where its
+// page is eager (SHADER_EAGER_OFFSET): ORs its dwords into the slot's bits and its 4 KiB into the slot's
+// summary. The two table reads run in every lane (the granule's entry, then the page's, through block 0 where
+// the granule has none, which reads 0); only lanes writing an eager page reach the atomics.
+static void mark_eager(IrTranslator& x, IrVal lo, IrVal hi, IrVal bytes, IrVal exec) {
+    u64 c = 0;
+    if (ir_const_value(x.m, exec, &c) && !c)
+        return; // no lane runs the write
+    IrVal handle = ti_directory_misses(x);
+    IrVal undef = ir_undef(x.m, IR_I32);
+    IrVal granule = x.sel(x.icmp(IR_ICMP_ULT, hi, x.k(SHADER_DIRECTORY_GRANULES / 2)),
+                          x.bor(x.shli(hi, 1), x.lshri(lo, 31)), x.k(SHADER_DIRECTORY_GRANULES));
+    IrVal block = ir_extract(x.m, ti_raw_load(x, handle, x.add(x.k(SHADER_EAGER_GRANULES_OFFSET), x.shli(granule, 2)), 1), 0);
+    IrVal entry_at = x.add(x.add(x.k(SHADER_EAGER_BLOCKS_OFFSET), x.mul(block, x.k(SHADER_DIRECTORY_BLOCK_BYTES))),
+                           x.band(x.lshri(lo, 14), x.k(0x1FFFCu)));
+    IrVal entry = ir_extract(x.m, ti_raw_load(x, handle, entry_at, 1), 0);
+    IrVal cond = x.land(exec, x.ne(entry, x.k(0)));
+    IrVal pred = ir_write_predicate(x.m);
+    if (pred != IR_NONE)
+        cond = x.land(cond, pred);
+    ti_begin_guard(x, cond);
+    IrVal slot = x.sub(entry, x.k(1));
+    IrVal in_page = x.band(lo, x.k(0xFFFFu));
+    IrVal first = x.lshri(in_page, 2);
+    IrVal last = x.umin(x.lshri(x.add(in_page, x.sub(bytes, x.k(1))), 2), x.k(0x3FFFu));
+    IrVal count = x.add(x.sub(last, first), x.k(1)); // 1 to 5 dwords
+    IrVal ones = x.sub(x.shl(x.k(1), count), x.k(1));
+    IrVal bit = x.band(first, x.k(31));
+    IrVal word_at = x.add(x.add(x.k(SHADER_EAGER_BITS_OFFSET), x.mul(slot, x.k(SHADER_EAGER_SLOT_BITS_BYTES))),
+                          x.shli(x.lshri(first, 5), 2));
+    IrVal low[6] = {handle, x.k(DX_ATOMIC_OR), word_at, undef, undef, x.shl(ones, bit)};
+    ir_dxop(x.m, DXOP_AtomicBinOp, IR_I32, low, 6);
+    // Past the word: the rest of the dwords in the next one (none but for stores crossing a word's end).
+    IrVal spill = x.sel(x.icmp(IR_ICMP_UGT, x.add(bit, count), x.k(32)), x.lshr(ones, x.sub(x.k(32), bit)), x.k(0));
+    IrVal next_at = x.sel(x.icmp(IR_ICMP_ULT, x.lshri(first, 5), x.k(SHADER_EAGER_SLOT_BITS_BYTES / 4 - 1)),
+                          x.add(word_at, x.k(4)), word_at);
+    IrVal high[6] = {handle, x.k(DX_ATOMIC_OR), next_at, undef, undef, spill};
+    ir_dxop(x.m, DXOP_AtomicBinOp, IR_I32, high, 6);
+    IrVal summary[6] = {handle, x.k(DX_ATOMIC_OR), x.add(x.k(SHADER_EAGER_SUMMARY_OFFSET), x.shli(slot, 2)),
+                        undef, undef, x.shl(x.k(1), x.lshri(in_page, 12))};
+    ir_dxop(x.m, DXOP_AtomicBinOp, IR_I32, summary, 6);
+    ti_end_guard(x);
+}
+
 // Every cube view is a cube array on desktop (see k_texture_types in translate_memory.cpp); read-write views
 // by dimension: a cube's is an array of its faces, multisampled images have none.
 static const DxilResourceKind k_texture_kinds[8] = {
@@ -1941,6 +1986,7 @@ static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
         ViewAccess access = VIEW_READ_WRITE; // every buffer view is one (see ShadowViewKind)
         u32 comps = 0;
         IrVal address = IR_NONE;
+        IrVal written_at = IR_NONE, written_bytes = IR_NONE; // a write's console offset and size (mark_eager)
         if (typed) {
             const RdnaOperand& so = in.src[2];
             bool no_soffset = (so.kind == OPND_SPECIAL && so.reg == SRC_NULL) ||
@@ -1957,6 +2003,10 @@ static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
                 translator_fail(t, "%s at 0x%x: bad component count", rdna_op_name(in.op), in.offset);
                 return false;
             }
+            // An element: the descriptor's stride (its size), 4 bytes where a program left it 0.
+            IrVal element = x.band(x.lshri(ti_sgpr_data(x, rsrc + 1), 16), x.k(0x3FFFu));
+            written_bytes = x.umin(x.sel(x.eq(element, x.k(0)), x.k(4), element), x.k(16));
+            written_at = x.mul(index, element);
         } else {
             // Indexed: the console's stride, from the descriptor's second dword as the program has it
             // (the shadow's copy of the slot's while it is unchanged), and the console's bounds.
@@ -1970,12 +2020,31 @@ static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
             } else
                 b = x.add(x.mul(index, stride), offset);
             address = view_offset(x, rsrc, b);
+            written_at = b;
+            u32 bytes = atomic ? 4 : dwords * 4;
+            MtbufFmt f = {};
+            if (store && in.enc == ENC_MTBUF && mtbuf_format_info(in.mem.format, &f)) {
+                u32 bits = 0;
+                for (u32 i = 0; i < f.channels; i++)
+                    bits += f.bits[i];
+                bytes = (bits + 7) / 8 ? (bits + 7) / 8 : 4;
+            }
+            written_bytes = x.k(bytes);
         }
         if ((store || atomic) && !(typed && x.element_write_miss_noted))
             note_read_only_store(x, rsrc, in.offset, false);
+        IrVal write_exec = (store || atomic) ? ti_exec_cond(x) : IR_NONE;
         for (ViewPass v = view_begin(x, access, rsrc); view_next(x, v);)
             if (!emit_heap_buffer_access(x, in, v.read_write, rsrc, index, address, dwords, comps))
                 return false;
+        if ((store || atomic) && !t.failed) {
+            // The title address the write reached: the view's base (the console descriptor's, as the
+            // shadow holds it while the slot is unchanged) plus the write's offset in the view.
+            IrVal lo, hi;
+            address_sum(x, ti_sgpr_data(x, rsrc), x.band(ti_sgpr_data(x, rsrc + 1), x.k(0xFFFFu)), 0, written_at,
+                        &lo, &hi);
+            mark_eager(x, lo, hi, written_bytes, write_exec);
+        }
         return !t.failed;
     }
     if (!store && !atomic && !format && tag_kind(lo) == TAG_PC) {

@@ -1264,7 +1264,7 @@ static void test_heap_buffer_atomics(IrModule* ir, IrShaderDesc& desc, Translate
     if (DxcCreateInstanceProc create = dxc_entry(L"dxcompiler.dll"))
         create(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler));
     const struct {
-        u32 op, binops, exchanges; // excludes the write-miss record's 1 ADD and 3 CAS
+        u32 op, binops, exchanges; // excludes the write-miss record's 1 ADD and 3 CAS, and mark_eager's 3 ORs
         const char* update;       // comparison/update used by a CAS loop (if any)
     } cases[] = {{50, 3, 0, nullptr}, // add
                  {49, 0, 3, nullptr}, // cmpswap
@@ -1285,7 +1285,7 @@ static void test_heap_buffer_atomics(IrModule* ir, IrShaderDesc& desc, Translate
         CHECK(count(dump, "ResourceProperties { i32 4107, i32 0 }") >= 2);  // heap raw and root UAVs
         CHECK(count(dump, "createHandleFromHeap") == 1 && count(dump, "switch i32") == 1);
         CHECK(count(dump, "getDimensions") == 2 && count(dump, "lshr i32") >= 1);
-        CHECK(count(dump, "atomicBinOp") == c.binops + 1);
+        CHECK(count(dump, "atomicBinOp") == c.binops + 4);
         CHECK(count(dump, "atomicCompareExchange") == c.exchanges + 3);
         CHECK(!c.update || count(dump, c.update) >= 1);
         CHECK(count(dump, "phi i32") >= 1 && count(dump, "rawBufferStore") == 1 && out.uses_miss_record);
@@ -1352,6 +1352,8 @@ static void test_write_miss_hoist_and_dedup(IrModule* ir, IrShaderDesc& desc, Tr
         bytes.release();
     };
 
+    // Every heap buffer write also gets mark_eager's 3 ORs (not deduplicated: each write marks its own
+    // dwords), once per element arm and per wave64 half it is emitted in.
     // 1. Multiple untyped heap buffer stores in one block deduplicate repeated (descriptor, active) checks:
     // two stores through s[16:19] + one through s[20:23] emit 2 write-miss checks (6 CAS + 2 ADD).
     static const u32 k_multi_raw_stores[] = {
@@ -1367,7 +1369,7 @@ static void test_write_miss_hoist_and_dedup(IrModule* ir, IrShaderDesc& desc, Tr
         END,
     };
     CHECK(translate_with(ir, k_multi_raw_stores, sizeof(k_multi_raw_stores), w32, false, &desc, &out, &dump));
-    CHECK(count(dump, "atomicCompareExchange") == 6 && count(dump, "atomicBinOp") == 2 &&
+    CHECK(count(dump, "atomicCompareExchange") == 6 && count(dump, "atomicBinOp") == 2 + 3 * 3 &&
           count(dump, "waveIsFirstLane") == 0 && out.uses_miss_record);
     check_dxil("write_miss_multi_raw");
 
@@ -1385,7 +1387,7 @@ static void test_write_miss_hoist_and_dedup(IrModule* ir, IrShaderDesc& desc, Tr
     };
     CHECK(translate_with(ir, k_typed_store_run, sizeof(k_typed_store_run), w32, false, &desc, &out, &dump));
     CHECK(count(dump, "switch i32") == 1 && count(dump, "atomicCompareExchange") == 3 &&
-          count(dump, "atomicBinOp") == 1 && count(dump, "waveIsFirstLane") == 0 && out.uses_miss_record);
+          count(dump, "atomicBinOp") == 1 + 2 * 3 * 3 && count(dump, "waveIsFirstLane") == 0 && out.uses_miss_record);
     check_dxil("write_miss_typed_run");
 
     // 3. Wave64 2-half (two lanes per thread) with a typed store through s[16:19] and raw store through
@@ -1403,7 +1405,7 @@ static void test_write_miss_hoist_and_dedup(IrModule* ir, IrShaderDesc& desc, Tr
     };
     CHECK(translate_with(ir, k_wave64_mixed_stores, sizeof(k_wave64_mixed_stores), w64, false, &desc, &out,
                          &dump));
-    CHECK(count(dump, "atomicCompareExchange") == 6 && count(dump, "atomicBinOp") == 2 &&
+    CHECK(count(dump, "atomicCompareExchange") == 6 && count(dump, "atomicBinOp") == 2 + (3 + 1) * 2 * 3 &&
           count(dump, "waveIsFirstLane") == 0 && out.uses_miss_record);
     check_dxil("write_miss_wave64_mixed");
 
@@ -1439,7 +1441,7 @@ static void test_write_miss_hoist_and_dedup(IrModule* ir, IrShaderDesc& desc, Tr
     };
     CHECK(translate_with(ir, k_exec_change_stores, sizeof(k_exec_change_stores), w64, false, &desc, &out,
                          &dump));
-    CHECK(count(dump, "atomicCompareExchange") == 9 && count(dump, "atomicBinOp") == 3 &&
+    CHECK(count(dump, "atomicCompareExchange") == 9 && count(dump, "atomicBinOp") == 3 + 5 * 3 &&
           count(dump, "waveIsFirstLane") == 0 && out.uses_miss_record);
     check_dxil("write_miss_exec_change");
 
@@ -1459,7 +1461,7 @@ static void test_write_miss_hoist_and_dedup(IrModule* ir, IrShaderDesc& desc, Tr
         END,
     };
     CHECK(translate_with(ir, k_exec_lo_zero, sizeof(k_exec_lo_zero), w64, false, &desc, &out, &dump));
-    CHECK(count(dump, "atomicCompareExchange") == 3 && count(dump, "atomicBinOp") == 1 &&
+    CHECK(count(dump, "atomicCompareExchange") == 3 && count(dump, "atomicBinOp") == 1 + 3 &&
           out.uses_miss_record);
     check_dxil("write_miss_exec_lo_zero");
 
@@ -1489,7 +1491,7 @@ static void test_write_miss_hoist_and_dedup(IrModule* ir, IrShaderDesc& desc, Tr
     ShaderTarget w64_target = {32, 64};
     CHECK(translate_with(ir, k_exec_lo_zero_two_stores, sizeof(k_exec_lo_zero_two_stores), w64, false,
                          &desc, &out, &dump, false, w64_target));
-    CHECK(count(dump, "atomicCompareExchange") == 3 && count(dump, "atomicBinOp") == 1 &&
+    CHECK(count(dump, "atomicCompareExchange") == 3 && count(dump, "atomicBinOp") == 1 + 2 * 3 &&
           count(dump, "waveIsFirstLane") == 0 && out.uses_miss_record);
     // The prefix election sits behind the wave-any branch (the cold hit block), not on the entry
     // path every read-write store pays for.

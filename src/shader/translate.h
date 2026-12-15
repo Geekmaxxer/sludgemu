@@ -407,6 +407,29 @@ enum ShadowElement : u32 {
 #define SHADER_MISS_RECORD_BYTES                                                                             \
     (SHADER_LOOP_CAP_OFFSET + SHADER_LOOP_CAP_ENTRIES * SHADER_LOOP_CAP_ENTRY_BYTES)
 
+// Eager units (gpu/eager_units.h): pages of title memory the CPU keeps reaching while GPU work writes them,
+// served from video memory with the GPU's writes carried to title memory at every point where the title
+// may see the work done. Translated stores and atomics note the dwords they write there, in the buffer of
+// the miss record (u0 of SHADER_DIRECTORY_SPACE), from SHADER_EAGER_OFFSET:
+// - SHADER_EAGER_GRANULES_OFFSET: a dword per 2 GiB granule of title address space (SHADER_DIRECTORY_GRANULES,
+//   then one more for addresses past them, always 0): the granule's block of eager entries, 0 for none;
+// - SHADER_EAGER_BLOCKS_OFFSET: blocks of a dword per 64 KiB page of a granule, one more than the page's
+//   eager slot, 0 if it has none (block 0 is all zeros);
+// - SHADER_EAGER_SUMMARY_OFFSET: a dword per slot, a bit per 4 KiB of its page holding a written dword;
+// - SHADER_EAGER_BITS_OFFSET: per slot, a bit per dword of its page (SHADER_EAGER_SLOT_BITS_BYTES).
+// The host writes the granules and blocks; programs OR bits in, the flush pass (gpu/shaders) takes them.
+#define SHADER_EAGER_OFFSET           4096u
+#define SHADER_EAGER_SLOTS            2048u
+#define SHADER_EAGER_BLOCKS           8u
+#define SHADER_EAGER_GRANULES_OFFSET  SHADER_EAGER_OFFSET
+#define SHADER_EAGER_BLOCKS_OFFSET    (SHADER_EAGER_OFFSET + 4096u)
+#define SHADER_EAGER_SUMMARY_OFFSET   (SHADER_EAGER_BLOCKS_OFFSET + SHADER_EAGER_BLOCKS * SHADER_DIRECTORY_BLOCK_BYTES)
+#define SHADER_EAGER_SLOT_BITS_BYTES  ((1u << SHADER_DIRECTORY_PAGE_SHIFT) / 32u)
+#define SHADER_EAGER_BITS_OFFSET      (SHADER_EAGER_SUMMARY_OFFSET + SHADER_EAGER_SLOTS * 4u)
+#define SHADER_EAGER_END              (SHADER_EAGER_BITS_OFFSET + SHADER_EAGER_SLOTS * SHADER_EAGER_SLOT_BITS_BYTES)
+// The whole buffer at u0 of SHADER_DIRECTORY_SPACE: the miss record, then the eager units' part.
+#define SHADER_MISS_BUFFER_BYTES SHADER_EAGER_END
+
 // Loop iteration caps. A loop whose trip count comes from data (a bound read from memory the desktop side
 // holds stale, zero or garbage) can run for billions of iterations where the console's ran a few: the
 // desktop GPU hangs and the device is lost. Translated programs count, per wave, how often each loop has

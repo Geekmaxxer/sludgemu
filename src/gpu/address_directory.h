@@ -42,6 +42,8 @@ void gpu_directory_init();
 // Desktop GPU addresses of the directory (root SRV) and the miss record (root UAV), 0 without them.
 u64 gpu_directory_address();
 u64 gpu_directory_misses_address();
+// The miss record's buffer (it holds the eager units' part too, see gpu/eager_units.h), null without it.
+ID3D12Resource* gpu_directory_misses_buffer();
 
 // A shader-visible resource heap of at least GPU_DIRECTORY_HEAP_SIZE slots joins (gets every view written)
 // or leaves.
