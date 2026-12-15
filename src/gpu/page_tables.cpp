@@ -3053,8 +3053,7 @@ static void make_eager(Unit* u, u64 key, const void* contents) {
     GpuAddress w;
     if (!view || !gpu_window_translate_escaped(page, MEM_PAGE_SIZE, true, &w))
         return;
-    u32 slot = gpu_eager_add(page, view->GetGPUVirtualAddress() + offset, w.desktop_address,
-                             !w.permanent ? w.buffer : nullptr, contents);
+    u32 slot = gpu_eager_add(page, view, offset, w.buffer, w.offset, !w.permanent ? w.buffer : nullptr, contents);
     if (slot)
         u->eager = (u16)slot;
 }

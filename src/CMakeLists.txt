@@ -301,10 +301,9 @@ sludge_shader(sludgemu gpu/shaders/indirect_check.hlsl cs_main cs_6_0 indirect_c
 # As SHADER_EAGER_* in shader/translate.h (gpu/eager_units.cpp checks them).
 set(EAGER_DEFINES EAGER_GRANULES=4096 EAGER_BLOCKS=8192 EAGER_BLOCK_BYTES=131072 EAGER_SUMMARY=1056768
     EAGER_BITS=1064960 EAGER_SLOT_BITS=2048)
-sludge_shader(sludgemu gpu/shaders/eager.hlsl cs_compact cs_6_0 eager_compact_cs ${EAGER_DEFINES})
-sludge_shader(sludgemu gpu/shaders/eager.hlsl cs_flush cs_6_0 eager_flush_cs ${EAGER_DEFINES})
-sludge_shader(sludgemu gpu/shaders/eager.hlsl cs_sync cs_6_0 eager_sync_cs ${EAGER_DEFINES})
-sludge_shader(sludgemu gpu/shaders/eager.hlsl cs_mark cs_6_0 eager_mark_cs ${EAGER_DEFINES})
+sludge_shader(sludgemu gpu/shaders/eager.hlsl cs_flush cs_6_6 eager_flush_cs ${EAGER_DEFINES})
+sludge_shader(sludgemu gpu/shaders/eager.hlsl cs_sync cs_6_6 eager_sync_cs ${EAGER_DEFINES})
+sludge_shader(sludgemu gpu/shaders/eager.hlsl cs_mark cs_6_6 eager_mark_cs ${EAGER_DEFINES})
 sludge_shader(sludgemu gpu/shaders/rt_instances.hlsl cs_main cs_6_0 rt_instances_cs)
 sludge_shader(sludgemu gpu/shaders/rt_indices.hlsl cs_main cs_6_0 rt_indices_cs)
 sludge_shader(sludgemu gpu/shaders/rt_vertices.hlsl cs_main cs_6_0 rt_vertices_cs)

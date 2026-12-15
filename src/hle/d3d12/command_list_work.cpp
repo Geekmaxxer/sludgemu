@@ -1153,23 +1153,19 @@ void list_note_written(ConsoleCommandList* self, void* console_resource, u64 at,
 
 // What GPU work wrote in eager units reaches title memory before a bottom-of-pipe write lets the title
 // see the work done (gpu/eager_units.h). Recorded whether or not units are eager now: a list may run
-// (again) after some are made eager. The pass sets a compute pipeline and signature of its own, set again
-// for the title's work after it, and runs unpredicated.
+// (again) after some are made eager. The pass sets a descriptor heap, root signature and pipeline of its
+// own; the list's state is set again for the title's work after it. It runs unpredicated.
 static void flush_eager_units(ConsoleCommandList* self) {
-    if (self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE || !self->allocator || !gpu_eager_available())
-        return;
-    ID3D12Resource* scratch = nullptr;
-    u64 offset = 0;
-    if (!console_allocator_scratch(self->allocator, gpu_eager_flush_bytes(), &scratch, &offset))
+    if (self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE || !gpu_eager_available())
         return;
     ListState& s = self->state;
     if (s.predication)
         self->desktop->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
-    bool recorded = gpu_eager_record_flush_at(self->desktop, scratch, offset);
+    bool recorded = gpu_eager_record_flush(self->desktop);
     if (s.predication)
         self->desktop->SetPredication(s.predication, s.predication_offset, s.predication_op);
     if (recorded)
-        forget_compute_bindings(self);
+        list_restore_state(self);
 }
 
 static void write_bottom_of_pipe(ConsoleCommandList* self, u64 dst, u64 value, u32 words) {

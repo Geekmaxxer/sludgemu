@@ -35,12 +35,14 @@ bool gpu_eager_available();
 u32 gpu_eager_stop(u64* pages, u32 max);
 
 // For the page tables, under their lock. Makes the page at title address `page` (64 KiB aligned) eager,
-// with its tile at desktop GPU address `tile` and title memory at desktop GPU address `window` (`hold`, if
-// not null, a reference on the window's buffer, released once the slot is retired). `contents`: what
+// with its tile at byte `tile_offset` of `tile` and title memory at byte `window_offset` of `window` (both
+// buffers allow unordered access; `hold`, if not null, a reference on the window, released once the slot
+// is retired). `contents`: what
 // title memory holds now (64 KiB, the tile as copied back). Work already handed to the queues may still
 // write the tile without noting it: once it is done, the page is synced. Returns the slot + 1, or 0 when
 // there is none free (the reference is released then).
-u32 gpu_eager_add(u64 page, u64 tile, u64 window, ID3D12Resource* hold, const void* contents);
+u32 gpu_eager_add(u64 page, ID3D12Resource* tile, u64 tile_offset, ID3D12Resource* window, u64 window_offset,
+                  ID3D12Resource* hold, const void* contents);
 // The unit is lazy again: its entry goes at the next gpu_eager_record, and its slot keeps carrying what work
 // submitted until then writes, until that work is done.
 void gpu_eager_remove(u32 slot);
@@ -54,14 +56,11 @@ bool gpu_eager_pending();
 // staged in `staging`. Returns whether it recorded anything.
 bool gpu_eager_record(ID3D12GraphicsCommandList* list, GpuRing* staging);
 
-// Records the flush pass on `list` (a direct or compute list, with nothing bound that the caller needs
-// afterwards, unpredicated): every noted dword of every eager unit, from its tile to title memory. Slots
-// made eager after recording are flushed too (the pass looks at every slot). `queue`: the queue slot the
-// list goes to, whose scratch holds the pass's records; or with `scratch`, gpu_eager_flush_bytes() bytes
-// at `offset` there (a list that doesn't know its queue yet). Returns whether it recorded anything.
-bool gpu_eager_record_flush(ID3D12GraphicsCommandList7* list, u32 queue);
-bool gpu_eager_record_flush_at(ID3D12GraphicsCommandList7* list, ID3D12Resource* scratch, u64 offset);
-u64 gpu_eager_flush_bytes();
+// Records the flush pass on `list` (a direct or compute list, unpredicated, with nothing bound that the
+// caller needs afterwards: the pass sets its own descriptor heap, root signature and pipeline): every noted
+// dword of every eager unit, from its tile to title memory. Slots made eager after recording are flushed
+// too (the pass looks at every slot). Returns whether it recorded anything.
+bool gpu_eager_record_flush(ID3D12GraphicsCommandList7* list);
 
 // Records on `list` (direct or compute, unpredicated, nothing bound the caller needs afterwards) a pass
 // noting the dwords of [address, address + bytes) of title memory, written by the work recorded just

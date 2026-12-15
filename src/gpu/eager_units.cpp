@@ -6,7 +6,6 @@
 #include "common/log.h"
 #include "gpu/address_directory.h"
 #include "shader/translate.h"
-#include "shaders/eager_compact_cs.h"
 #include "shaders/eager_flush_cs.h"
 #include "shaders/eager_mark_cs.h"
 #include "shaders/eager_sync_cs.h"
@@ -17,23 +16,21 @@ static_assert(SHADER_EAGER_SUMMARY_OFFSET == 1056768 && SHADER_EAGER_BITS_OFFSET
                   SHADER_EAGER_BLOCKS_OFFSET == 8192 && SHADER_DIRECTORY_BLOCK_BYTES == 131072,
               "the eager layout changed: update EAGER_DEFINES in src/CMakeLists.txt");
 
-#define ROOT_PARAMS    0 // three constants
-#define ROOT_SRC       1
-#define ROOT_DST       2
-#define ROOT_EAGER     3
-#define ROOT_SNAPSHOTS 4
+// Root parameters of cs_flush and cs_sync (PASS_SIGNATURE in gpu/shaders/eager.hlsl), and of cs_mark's.
+#define ROOT_LIST      1 // SRV
+#define ROOT_EAGER     2
+#define ROOT_SNAPSHOTS 3
+#define MARK_PARAMS    0 // three constants
+#define MARK_EAGER     1
 
 // Slots that can be live at once: each has a snapshot of its page in video memory (64 KiB), what the tile
 // and title memory last agreed on (see cs_sync). The translator's tables could name more.
 #define LIVE_SLOTS     1024u
 #define SNAPSHOT_BYTES 65536u
 static_assert(LIVE_SLOTS <= SHADER_EAGER_SLOTS, "live slots are slots the tables can name");
-static_assert(LIVE_SLOTS % 1024 == 0, "cs_compact's group takes slots 1024 at a time");
 
-#define RECORD_BYTES 36u // as in gpu/shaders/eager.hlsl
-#define RECORDS_AT   16u
-#define FLUSH_BYTES  (RECORDS_AT + LIVE_SLOTS * RECORD_BYTES)
-#define INFO_BYTES   (LIVE_SLOTS * 16u)
+#define INFO_BYTES       (LIVE_SLOTS * 4u) // cs_flush's t0: a dword per slot, non-zero while it is live
+#define SYNC_ENTRY_BYTES 8u                // cs_sync's t0: the slot, the 4 KiB to sync (a bit each)
 
 #define GRANULE_ENTRIES (SHADER_DIRECTORY_GRANULES + 1)
 #define BLOCK_ENTRIES   (SHADER_DIRECTORY_BLOCK_BYTES / 4)
@@ -44,11 +41,12 @@ static_assert(LIVE_SLOTS % 1024 == 0, "cs_compact's group takes slots 1024 at a 
 // next gpu_eager_record -> synced once the work handed before it was taken is done (`settle`), which may
 // have written the tile without noting it -> removed (gpu_eager_remove): info and entry taken down, bits cleared by the next
 // record, which takes `freed` -> free once `freed` is reached (no work handed before the entry went
-// down still runs). The flush passes find slots by their info (zero: none), so info only names a tile and
-// window the slot's bits belong to: up after its bits are cleared, down before it is reused.
+// down still runs). The flush pass finds slots by their info (zero: none), so a slot is live to it only
+// while its bits and views are its own: info up after its bits are cleared (its views are written when it is
+// taken, free slots' views are no GPU work's), down before it is reused.
 struct Slot {
     u64 page;             // title address of the page, 0 where free
-    u32 info[4];          // tile, window (desktop GPU addresses); zeros once removed
+    u32 info;             // 1 while live, 0 once removed
     ID3D12Resource* hold; // a reference on the window's buffer, or null
     u32* seed;            // what the snapshot starts as (SNAPSHOT_BYTES), until it goes up
     bool settling;        // synced once `settle` is reached
@@ -61,19 +59,20 @@ struct Slot {
 static struct {
     SRWLOCK lock;
     bool ready;
-    ID3D12RootSignature* signature;
-    ID3D12PipelineState* compact;
+    ID3D12RootSignature* signature; // cs_flush's and cs_sync's
+    ID3D12RootSignature* mark_signature;
+    ID3D12DescriptorHeap* heap; // per slot: its tile, then its page of title memory (raw views)
+    D3D12_CPU_DESCRIPTOR_HANDLE heap_cpu;
+    u32 descriptor_size;
     ID3D12PipelineState* flush;
     ID3D12PipelineState* sync;
     ID3D12PipelineState* mark;
-    ID3D12CommandSignature* records; // constants, SRV, UAV, dispatch
     ID3D12Resource* eager;           // the miss record's buffer
     u64 eager_address;
-    ID3D12Resource* info; // the slots' info as the flush passes read it (put up by gpu_eager_record)
+    ID3D12Resource* info; // the slots' info as the flush pass reads it (put up by gpu_eager_record)
     ID3D12Resource* zeros; // upload heap: SHADER_EAGER_SLOT_BITS_BYTES of zeros
     ID3D12Resource* snapshots; // LIVE_SLOTS x SNAPSHOT_BYTES
     u64 snapshots_address;
-    ID3D12Resource* scratch[GPU_MAX_QUEUES]; // cs_compact's records, per queue slot
     Slot slots[LIVE_SLOTS];
     u32 high; // slots below it have been used
     volatile long live;
@@ -116,9 +115,9 @@ static ID3D12Resource* make_buffer(D3D12_HEAP_TYPE type, u64 size, const char* n
     return buffer;
 }
 
-static ID3D12PipelineState* make_pipeline(const void* code, size_t size) {
+static ID3D12PipelineState* make_pipeline(ID3D12RootSignature* signature, const void* code, size_t size) {
     D3D12_COMPUTE_PIPELINE_STATE_DESC d = {};
-    d.pRootSignature = g_eager.signature;
+    d.pRootSignature = signature;
     d.CS = {code, size};
     ID3D12PipelineState* pso = nullptr;
     return SUCCEEDED(gpu_device()->CreateComputePipelineState(&d, IID_PPV_ARGS(&pso))) ? pso : nullptr;
@@ -129,36 +128,31 @@ void gpu_eager_init() {
     g_eager.eager = gpu_directory_misses_buffer();
     if (!device || !g_eager.eager || g_eager.ready)
         return;
-    HRESULT hr = device->CreateRootSignature(0, k_eager_compact_cs, sizeof(k_eager_compact_cs),
+    HRESULT hr = device->CreateRootSignature(0, k_eager_flush_cs, sizeof(k_eager_flush_cs),
                                              IID_PPV_ARGS(&g_eager.signature));
+    if (SUCCEEDED(hr))
+        hr = device->CreateRootSignature(0, k_eager_mark_cs, sizeof(k_eager_mark_cs),
+                                         IID_PPV_ARGS(&g_eager.mark_signature));
     if (SUCCEEDED(hr)) {
-        g_eager.compact = make_pipeline(k_eager_compact_cs, sizeof(k_eager_compact_cs));
-        g_eager.flush = make_pipeline(k_eager_flush_cs, sizeof(k_eager_flush_cs));
-        g_eager.sync = make_pipeline(k_eager_sync_cs, sizeof(k_eager_sync_cs));
-        g_eager.mark = make_pipeline(k_eager_mark_cs, sizeof(k_eager_mark_cs));
-        D3D12_INDIRECT_ARGUMENT_DESC arguments[4] = {};
-        arguments[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
-        arguments[0].Constant.RootParameterIndex = ROOT_PARAMS;
-        arguments[0].Constant.Num32BitValuesToSet = 2;
-        arguments[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW;
-        arguments[1].UnorderedAccessView.RootParameterIndex = ROOT_SRC;
-        arguments[2].Type = D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW;
-        arguments[2].UnorderedAccessView.RootParameterIndex = ROOT_DST;
-        arguments[3].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
-        D3D12_COMMAND_SIGNATURE_DESC sd = {};
-        sd.ByteStride = RECORD_BYTES;
-        sd.NumArgumentDescs = ARRAY_COUNT(arguments);
-        sd.pArgumentDescs = arguments;
-        hr = device->CreateCommandSignature(&sd, g_eager.signature, IID_PPV_ARGS(&g_eager.records));
+        D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2 * LIVE_SLOTS,
+                                         D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+        hr = device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_eager.heap));
+    }
+    if (SUCCEEDED(hr)) {
+        g_eager.heap_cpu = g_eager.heap->GetCPUDescriptorHandleForHeapStart();
+        g_eager.descriptor_size = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        gpu_set_name(g_eager.heap, "eager units: views");
+        g_eager.flush = make_pipeline(g_eager.signature, k_eager_flush_cs, sizeof(k_eager_flush_cs));
+        g_eager.sync = make_pipeline(g_eager.signature, k_eager_sync_cs, sizeof(k_eager_sync_cs));
+        g_eager.mark = make_pipeline(g_eager.mark_signature, k_eager_mark_cs, sizeof(k_eager_mark_cs));
     }
     g_eager.info = make_buffer(D3D12_HEAP_TYPE_DEFAULT, INFO_BYTES, "eager units: slots");
     g_eager.zeros = make_buffer(D3D12_HEAP_TYPE_UPLOAD, SHADER_EAGER_SLOT_BITS_BYTES, "eager units: zeros");
     g_eager.snapshots =
         make_buffer(D3D12_HEAP_TYPE_DEFAULT, (u64)LIVE_SLOTS * SNAPSHOT_BYTES, "eager units: snapshots");
     void* zeros = nullptr;
-    if (FAILED(hr) || !g_eager.compact || !g_eager.flush || !g_eager.sync || !g_eager.mark || !g_eager.records ||
-        !g_eager.info ||
-        !g_eager.zeros || !g_eager.snapshots || FAILED(g_eager.zeros->Map(0, nullptr, &zeros))) {
+    if (FAILED(hr) || !g_eager.flush || !g_eager.sync || !g_eager.mark || !g_eager.info || !g_eager.zeros ||
+        !g_eager.snapshots || FAILED(g_eager.zeros->Map(0, nullptr, &zeros))) {
         LOG_W("gpu",
               "eager units: cannot make the passes (0x%08lx); pages the CPU keeps reaching stay copied "
               "back when it does",
@@ -215,7 +209,21 @@ static void retire_slots() {
     }
 }
 
-u32 gpu_eager_add(u64 page, u64 tile, u64 window, ID3D12Resource* hold, const void* contents) {
+// Writes view `index` of the heap: a raw view of the page at `offset` in `buffer`. Lock held.
+static void write_view(u32 index, ID3D12Resource* buffer, u64 offset) {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC d = {};
+    d.Format = DXGI_FORMAT_R32_TYPELESS;
+    d.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    d.Buffer.FirstElement = offset / 4;
+    d.Buffer.NumElements = SNAPSHOT_BYTES / 4;
+    d.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+    D3D12_CPU_DESCRIPTOR_HANDLE at = g_eager.heap_cpu;
+    at.ptr += (u64)index * g_eager.descriptor_size;
+    gpu_device()->CreateUnorderedAccessView(buffer, nullptr, &d, at);
+}
+
+u32 gpu_eager_add(u64 page, ID3D12Resource* tile, u64 tile_offset, ID3D12Resource* window, u64 window_offset,
+                  ID3D12Resource* hold, const void* contents) {
     u32* seed = (u32*)malloc(SNAPSHOT_BYTES);
     if (!g_eager.ready || (page >> SHADER_DIRECTORY_GRANULE_SHIFT) >= SHADER_DIRECTORY_GRANULES || !tile ||
         !window || !seed) {
@@ -255,10 +263,11 @@ u32 gpu_eager_add(u64 page, u64 tile, u64 window, ID3D12Resource* hold, const vo
     // done, a sync carries what it wrote.
     slot.settling = true;
     gpu_handed_point(&slot.settle);
-    slot.info[0] = (u32)tile;
-    slot.info[1] = (u32)(tile >> 32);
-    slot.info[2] = (u32)window;
-    slot.info[3] = (u32)(window >> 32);
+    // Free since no work handed before its last removal runs, and live to the flush pass only once its info
+    // goes up: no GPU work reads the slot's views now.
+    write_view(2 * s, tile, tile_offset);
+    write_view(2 * s + 1, window, window_offset);
+    slot.info = 1;
     g_eager.clears[g_eager.clear_count++] = s;
     g_eager.info_dirty = true;
     set_entry(page, s + 1);
@@ -286,7 +295,7 @@ void gpu_eager_remove(u32 slot) {
     Slot& s = g_eager.slots[slot];
     if (s.page && !s.retiring) {
         set_entry(s.page, 0);
-        memset(s.info, 0, sizeof(s.info));
+        s.info = 0;
         s.page = 0;
         s.retiring = true;
         s.point_taken = false;
@@ -352,19 +361,6 @@ static void global_barrier(ID3D12GraphicsCommandList7* list, D3D12_BARRIER_SYNC 
     list->Barrier(1, &group);
 }
 
-// A dispatch record of cs_sync for `slot`, every 4 KiB of its page.
-static void write_sync_record(u32* r, u32 slot, const u32* info) {
-    r[0] = slot;
-    r[1] = 0xFFFFu;
-    r[2] = info[0]; // the tile
-    r[3] = info[1];
-    r[4] = info[2]; // title memory
-    r[5] = info[3];
-    r[6] = 16;
-    r[7] = 1;
-    r[8] = 1;
-}
-
 bool gpu_eager_record(ID3D12GraphicsCommandList* list, GpuRing* staging) {
     if (!g_eager.ready)
         return false;
@@ -388,7 +384,7 @@ bool gpu_eager_record(ID3D12GraphicsCommandList* list, GpuRing* staging) {
     for (u32 b = 1; b < g_eager.block_count; b++)
         for (u32 c = 0; c < CHUNKS; c++)
             bytes += (g_eager.dirty[b] >> c & 1) ? CHUNK_ENTRIES * 4 : 0;
-    bytes = ALIGN_UP(bytes, 256) + (u64)syncs * RECORD_BYTES;
+    bytes = ALIGN_UP(bytes, 256) + (u64)syncs * SYNC_ENTRY_BYTES;
     bool any = bytes > 0 || g_eager.clear_count;
     u64 at = 0;
     if (!any || !gpu_ring_alloc(staging, bytes ? bytes : 256, 256, &at)) {
@@ -399,9 +395,9 @@ bool gpu_eager_record(ID3D12GraphicsCommandList* list, GpuRing* staging) {
         l7->Release();
         return false;
     }
-    // Bits of slots taken or removed go to zero; then the info naming the slots' tiles and windows. In that
-    // order, with a barrier between: a flush on another queue never pairs a slot's info with bits that
-    // aren't its own.
+    // Bits of slots taken or removed go to zero; then the info telling the flush pass which slots are live.
+    // In that order, with a barrier between: a flush on another queue never pairs a live slot with bits
+    // that aren't its own.
     for (u32 i = 0; i < g_eager.clear_count; i++) {
         u32 s = g_eager.clears[i];
         l7->CopyBufferRegion(g_eager.eager, SHADER_EAGER_BITS_OFFSET + (u64)s * SHADER_EAGER_SLOT_BITS_BYTES,
@@ -428,7 +424,7 @@ bool gpu_eager_record(ID3D12GraphicsCommandList* list, GpuRing* staging) {
         u32* info = (u32*)(staging->mapped + pos);
         memset(info, 0, INFO_BYTES);
         for (u32 s = 0; s < g_eager.high; s++)
-            memcpy(info + s * 4, g_eager.slots[s].info, 16);
+            info[s] = g_eager.slots[s].info;
         l7->CopyBufferRegion(g_eager.info, 0, staging->buffer, pos, INFO_BYTES);
         pos += INFO_BYTES;
         g_eager.info_dirty = false;
@@ -462,19 +458,23 @@ bool gpu_eager_record(ID3D12GraphicsCommandList* list, GpuRing* staging) {
         }
     }
     if (syncs) {
-        u64 records = ALIGN_UP(pos, 256);
-        u32* r = (u32*)(staging->mapped + records);
-        for (u32 i = 0; i < syncs; i++, r += RECORD_BYTES / 4)
-            write_sync_record(r, g_eager.syncs[i], g_eager.slots[g_eager.syncs[i]].info);
+        u64 entries = ALIGN_UP(pos, 256);
+        u32* e = (u32*)(staging->mapped + entries);
+        for (u32 i = 0; i < syncs; i++, e += 2) {
+            e[0] = g_eager.syncs[i];
+            e[1] = 0xFFFFu; // the whole page
+        }
         // After this list's copies (snapshots, uploads into tiles); before the title's work, which waits
         // for the list.
         global_barrier(l7, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST,
                        D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+        l7->SetDescriptorHeaps(1, &g_eager.heap);
         l7->SetComputeRootSignature(g_eager.signature);
         l7->SetPipelineState(g_eager.sync);
+        l7->SetComputeRootShaderResourceView(ROOT_LIST, staging->buffer->GetGPUVirtualAddress() + entries);
         l7->SetComputeRootUnorderedAccessView(ROOT_EAGER, g_eager.eager_address);
         l7->SetComputeRootUnorderedAccessView(ROOT_SNAPSHOTS, g_eager.snapshots_address);
-        l7->ExecuteIndirect(g_eager.records, syncs, staging->buffer, records, nullptr, 0);
+        l7->Dispatch(syncs, 1, 1);
         g_eager.stats.merges += syncs;
     }
     g_eager.sync_count = 0;
@@ -483,45 +483,23 @@ bool gpu_eager_record(ID3D12GraphicsCommandList* list, GpuRing* staging) {
     return true;
 }
 
-u64 gpu_eager_flush_bytes() {
-    return FLUSH_BYTES;
-}
-
-bool gpu_eager_record_flush(ID3D12GraphicsCommandList7* list, u32 queue) {
-    if (!g_eager.ready || queue >= GPU_MAX_QUEUES)
-        return false;
-    AcquireSRWLockExclusive(&g_eager.lock);
-    if (!g_eager.scratch[queue])
-        g_eager.scratch[queue] = make_buffer(D3D12_HEAP_TYPE_DEFAULT, FLUSH_BYTES, "eager units: flush records");
-    ID3D12Resource* scratch = g_eager.scratch[queue];
-    ReleaseSRWLockExclusive(&g_eager.lock);
-    return scratch && gpu_eager_record_flush_at(list, scratch, 0);
-}
-
-bool gpu_eager_record_flush_at(ID3D12GraphicsCommandList7* list, ID3D12Resource* scratch, u64 offset) {
-    if (!g_eager.ready || !scratch)
+bool gpu_eager_record_flush(ID3D12GraphicsCommandList7* list) {
+    if (!g_eager.ready)
         return false;
     InterlockedIncrement((volatile long*)&g_eager.stats.flushes);
-    u64 records = scratch->GetGPUVirtualAddress() + offset;
-    // The queue's earlier work, whatever it wrote: done before the bits and tiles are read. Then the
-    // records, read as indirect arguments.
+    // The queue's earlier work, whatever it wrote: done before the bits and tiles are read.
     global_barrier(list, D3D12_BARRIER_SYNC_ALL,
                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST,
                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
+    list->SetDescriptorHeaps(1, &g_eager.heap);
     list->SetComputeRootSignature(g_eager.signature);
-    list->SetPipelineState(g_eager.compact);
-    list->SetComputeRoot32BitConstant(ROOT_PARAMS, LIVE_SLOTS, 0);
-    list->SetComputeRootUnorderedAccessView(ROOT_SRC, g_eager.info->GetGPUVirtualAddress());
-    list->SetComputeRootUnorderedAccessView(ROOT_DST, records);
+    list->SetPipelineState(g_eager.flush);
+    list->SetComputeRootShaderResourceView(ROOT_LIST, g_eager.info->GetGPUVirtualAddress());
     list->SetComputeRootUnorderedAccessView(ROOT_EAGER, g_eager.eager_address);
     list->SetComputeRootUnorderedAccessView(ROOT_SNAPSHOTS, g_eager.snapshots_address);
-    list->Dispatch(1, 1, 1);
-    global_barrier(list, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                   D3D12_BARRIER_SYNC_EXECUTE_INDIRECT | D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                   D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
-    list->SetPipelineState(g_eager.flush);
-    list->ExecuteIndirect(g_eager.records, LIVE_SLOTS, scratch, offset + RECORDS_AT, scratch, offset);
+    // Every slot, live or not when the list was recorded: a group finds out from the info.
+    list->Dispatch(LIVE_SLOTS, 1, 1);
     // Title memory written before what follows (the fence value write, then the signal).
     global_barrier(list, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                    D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON);
@@ -538,11 +516,11 @@ bool gpu_eager_record_mark(ID3D12GraphicsCommandList7* list, u64 address, u64 by
     // After the write: a flush on another queue that takes the bits finds what they name written.
     global_barrier(list, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                    D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
-    list->SetComputeRootSignature(g_eager.signature);
+    list->SetComputeRootSignature(g_eager.mark_signature);
     list->SetPipelineState(g_eager.mark);
     u32 constants[3] = {(u32)address, (u32)(address >> 32), (u32)bytes};
-    list->SetComputeRoot32BitConstants(ROOT_PARAMS, 3, constants, 0);
-    list->SetComputeRootUnorderedAccessView(ROOT_EAGER, g_eager.eager_address);
+    list->SetComputeRoot32BitConstants(MARK_PARAMS, 3, constants, 0);
+    list->SetComputeRootUnorderedAccessView(MARK_EAGER, g_eager.eager_address);
     u64 dwords = ((address & 3) + bytes + 3) / 4;
     list->Dispatch((u32)((dwords + MARK_GROUP_DWORDS - 1) / MARK_GROUP_DWORDS), 1, 1);
     return true;
