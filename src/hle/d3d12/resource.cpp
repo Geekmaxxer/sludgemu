@@ -970,6 +970,7 @@ ID3D12Resource* console_resource_desktop(ConsoleResource* r, u64* offset, GpuAcc
             r->buf_cache_res = a.buffer;
             r->buf_cache_leased = !a.permanent && a.buffer != nullptr; // cache takes ownership of a's lease
             r->buf_cache_offset = a.offset;
+            r->buf_cache_gpu_va = a.buffer ? (a.desktop_address - a.offset) : 0;
             r->buf_cache_map_epoch = map_before;
             r->buf_cache_win_gen = win_before;
             r->buf_cache_demote_gen = demote_before;
@@ -992,6 +993,39 @@ ID3D12Resource* console_resource_desktop(ConsoleResource* r, u64* offset, GpuAcc
     }
     *offset = 0;
     return materialize_texture(r, true);
+}
+
+bool console_resource_buffer_cached(const ConsoleResource* r, GpuAccess access, ID3D12Resource** out_res,
+                                    u64* out_offset, u64* out_gpu_va, bool* out_page_table) {
+    if (!r || r->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+        return false;
+    u32 cur_map = (u32) * (const volatile long*)&g_buf_map_epoch;
+    u32 seq1 = *(const volatile u32*)&r->buf_cache_seq;
+    if (!seq1 || (seq1 & 1u))
+        return false;
+    _ReadWriteBarrier();
+    ID3D12Resource* res = r->buf_cache_res;
+    u64 off = r->buf_cache_offset;
+    u64 gpu_va = r->buf_cache_gpu_va;
+    u32 map_ep = r->buf_cache_map_epoch;
+    u32 win_gen = r->buf_cache_win_gen;
+    u32 demote_gen = r->buf_cache_demote_gen;
+    bool writable = r->buf_cache_writable;
+    bool pt = r->buf_cache_page_table;
+    bool leased = r->buf_cache_leased;
+    _ReadWriteBarrier();
+    if (*(const volatile u32*)&r->buf_cache_seq != seq1)
+        return false;
+    // Never hand out a private-window buffer lock-free without retaining a segment lease.
+    if (!res || leased || map_ep != cur_map || (access != GPU_READ && !writable))
+        return false;
+    if (!pt && (win_gen != gpu_window_generation() || demote_gen != gpu_page_tables_demote_generation()))
+        return false;
+    *out_res = res;
+    *out_offset = off;
+    *out_gpu_va = gpu_va;
+    *out_page_table = pt;
+    return true;
 }
 
 static void resource_destroy(void* object) {
@@ -1198,11 +1232,14 @@ static ConsoleResource* new_resource(u64 gpu_address, const D3D12_RESOURCE_DESC1
     r->first_mip = first_mip;
     r->placed_view = placed_view;
     r->console_bytes = known_console_bytes;
-    if (r->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+    if (r->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
         r->swizzle = known_swizzle != ~0u ? known_swizzle : placed_target_swizzle(r->desc);
+        r->sync_tracks = texture_sync_tracks(r->desc);
+        r->loses_uav = !r->sync_tracks && console_texture_loses_uav(r->desc);
+    }
     if (placed_view)
         r->view_first_mip = 0xFFFFFFFFu;
-    if (texture_sync_tracks(r->desc))
+    if (r->sync_tracks)
         texture_sync_add(r);
     else if (texture_sync_traced(r->desc))
         LOG_I("d3d12", "texture trace: %p at 0x%llx isn't synced (flags 0x%x, format %d, layout 0x%x)",

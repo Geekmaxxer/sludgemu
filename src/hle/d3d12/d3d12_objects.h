@@ -267,6 +267,8 @@ struct ListState {
     RootArgs compute;
     bool user_data_dirty[2];       // graphics, compute: root arguments changed since the last flush
     UserData emitted_user_data[2]; // graphics, compute: last user data emitted on desktop list
+    u8 emitted_view_slot[2][ROOT_MAX_PARAMETERS +
+                            8]; // desktop root parameter -> index in emitted_user_data.views (0xFF: absent)
     u64 root_dirty_mask[2];        // bit i = root param i dirty; ~0ull = full rebuild
     const ConsolePipelineState*
         emitted_table_pso[2]; // pipeline whose table_reach was used in emitted_user_data
@@ -515,6 +517,20 @@ struct ConsoleCommandList {
     PtPinSpan* bundle_pt_pins;
     u32 bundle_pt_pin_count;
     u32 bundle_pt_pin_capacity;
+    // True once any table noted during the current recording was relocated (desktop_first != first).
+    bool has_relocated_tables;
+    // Per-list direct-mapped cache of pinned read-only page-table root/vertex/index translations for the
+    // current recording (invalidated by root_page_gen on Reset and by g_root_view_epoch on mapping changes).
+    struct RootPageEntry {
+        u64 page_va;
+        u64 desktop_page_va;
+        u32 epoch;
+        u32 list_gen;
+        u16 pin_pages;
+        u8 flags; // bit 0: wide (> ROOT_CBV_REACH), bit 1: unaligned start offset covered
+        u8 pad;
+    } root_page_cache[16];
+    u32 root_page_gen;
 };
 
 struct ConsoleCommandListDesc {
@@ -614,6 +630,8 @@ struct ConsoleResource {
     // Zero while the resource lingers only in ViewRecord grace periods (texture_sync.cpp).
     volatile long view_slot_refs;
     u32 swizzle;                  // cached placed_target_swizzle(desc) for non-buffer resources
+    bool sync_tracks;             // cached texture_sync_tracks(desc), immutable after creation
+    bool loses_uav;               // cached console_texture_loses_uav(desc), immutable after creation
     struct SyncEntry* sync_entry; // owned under g_sync.lock (texture_sync.cpp)
     ConsoleResource* placed_next; // intrusive hash chain under g_placed.lock (resource.cpp)
     bool placed_listed;           // in that table: textures of placed views, and the title's sampled textures
@@ -621,6 +639,7 @@ struct ConsoleResource {
     volatile u32 buf_cache_seq; // odd while writing, even (non-zero) when published
     ID3D12Resource* buf_cache_res;
     u64 buf_cache_offset;
+    u64 buf_cache_gpu_va; // buf_cache_res->GetGPUVirtualAddress()
     u32 buf_cache_map_epoch;
     u32 buf_cache_win_gen;
     u32 buf_cache_demote_gen;
@@ -713,6 +732,11 @@ bool console_texture_view_listed(const ConsoleResource* resource, DXGI_FORMAT vi
 // if it can't be created.
 ID3D12Resource* console_resource_desktop(ConsoleResource* resource, u64* offset, GpuAccess access,
                                          bool reads_window = false);
+// Lock-free seqlock lookup of a permanent (non-private-window) cached desktop buffer backing `resource`.
+// Returns false on cache miss, private-window lease, stale epoch/generation, or insufficient access.
+bool console_resource_buffer_cached(const ConsoleResource* resource, GpuAccess access,
+                                    ID3D12Resource** out_res, u64* out_offset, u64* out_gpu_va,
+                                    bool* out_page_table);
 
 // Logs the memory desktop textures take, by what they back, next to the adapter's memory budget and
 // the title's memory. console_memory_check logs it when what they take (with reserved textures' tiles)

@@ -81,10 +81,9 @@ void list_targets_copy(ConsoleCommandList* list, void* dst, u32 subresource, Tar
 void list_targets_layer_copy(ConsoleCommandList* list, const ConsoleResource* dst, const TargetRange& range,
                              D3D12_BARRIER_LAYOUT layout);
 
-// After barriers were recorded: the layouts they leave target textures in, for copies into them.
-void list_targets_resource_barriers(ConsoleCommandList* list, u32 count,
-                                    const D3D12_RESOURCE_BARRIER* barriers);
-void list_targets_barrier_groups(ConsoleCommandList* list, u32 count, const D3D12_BARRIER_GROUP* groups);
+// Notes the desktop layout a barrier leaves a target texture in, for later copies into it.
+void list_targets_note_layout(ConsoleCommandList* list, const ConsoleResource* r,
+                              D3D12_BARRIER_LAYOUT layout);
 
 // --- submission ------------------------------------------------------------------------------------
 

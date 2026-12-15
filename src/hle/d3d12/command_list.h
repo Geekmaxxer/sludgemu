@@ -49,8 +49,7 @@ void list_note_written(ConsoleCommandList* self, void* console_resource, u64 at,
 void list_note_written_at(ConsoleCommandList* self, u64 address, u64 bytes);
 // GPU writes through a buffer range: noted by the caller with list_note_written after recording them.
 ID3D12Resource* list_buffer_range(ConsoleCommandList* self, void* console_resource, u64 at, u64 size,
-                                  GpuAccess access,
-                                  u64* out_offset);
+                                  GpuAccess access, u64* out_offset, u64* out_gpu_va = nullptr);
 
 // Ends the current desktop list and continues on a new one with the same state; `sync` happens
 // between the two on the queue. False (and the sync is lost) if the list can't be split.
@@ -72,7 +71,13 @@ bool list_split_deferred(ConsoleCommandList* list, DeferredDispatch* work);
 // once it runs (title barriers, memory writes, predication, external work); a new desktop list part
 // starts without one.
 inline void list_end_indirect_batch(ConsoleCommandList* list) {
-    list->indirect_batch.table = nullptr;
+    if (list->indirect_batch.table) {
+        if (list->indirect_batch.pending_count) {
+            gpu_indirect_check_batch_note(list->indirect_batch.pending_count);
+            list->indirect_batch.pending_count = 0;
+        }
+        list->indirect_batch.table = nullptr;
+    }
 }
 
 // State of command_list_x.cpp (shading rates, sample positions, view instancing, stream output) on a

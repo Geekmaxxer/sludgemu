@@ -256,7 +256,7 @@ bool gpu_indirect_check_batch_takes(const IndirectCheckBatch& b, const IndirectC
            (!c.count || (c.count_buffer == b.count_buffer && in_window(b.count_base, c.count, 4)));
 }
 
-void gpu_indirect_check_batch_put(IndirectCheckBatch* b, const IndirectCheck& c) {
+void gpu_indirect_check_batch_put(IndirectCheckBatch* b, const IndirectCheck& c, bool count_stats) {
     CheckRow row = check_row(c);
     row.records = (u32)(c.records - b->records_base);
     if (c.count)
@@ -268,7 +268,15 @@ void gpu_indirect_check_batch_put(IndirectCheckBatch* b, const IndirectCheck& c)
     }
     D3D12_DISPATCH_ARGUMENTS groups = {b->rows, 1, 1};
     memcpy(b->table, &groups, sizeof(groups));
-    InterlockedIncrement(&g.batched);
+    if (count_stats)
+        InterlockedIncrement(&g.batched);
+    else
+        b->pending_count++;
+}
+
+void gpu_indirect_check_batch_note(u32 count) {
+    if (count)
+        InterlockedExchangeAdd(&g.batched, (long)count);
 }
 
 bool gpu_indirect_check_batch_begin(ID3D12GraphicsCommandList7* list, IndirectCheckBatch* b, u8* cpu,
@@ -285,7 +293,8 @@ bool gpu_indirect_check_batch_begin(ID3D12GraphicsCommandList7* list, IndirectCh
                                  count_buffer,
                                  c.destination,
                                  batch_base(c.records_buffer, c.records),
-                                 batch_base(count_buffer, c.count ? c.count : c.records)};
+                                 batch_base(count_buffer, c.count ? c.count : c.records),
+                                 0};
     if (!gpu_indirect_check_batch_takes(opened, c))
         return false;
     *b = opened;

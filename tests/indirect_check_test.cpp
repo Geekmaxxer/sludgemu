@@ -520,6 +520,27 @@ static void expect_batched(IndirectTest& t) {
     CHECK(stats_after.batched - stats_before.batched == ARRAY_COUNT(cases));
     CHECK(stats_after.batches - stats_before.batches == 1);
     CHECK(stats_after.per_call == stats_before.per_call);
+
+    // Deferred batch stats accounting: count_stats=false accumulates in pending_count until flushed.
+    u8 scratch_table[INDIRECT_CHECK_BATCH_HEADER + 4 * INDIRECT_CHECK_BATCH_ROW] = {};
+    IndirectCheckBatch deferred = {};
+    deferred.table = scratch_table;
+    deferred.capacity = 4;
+    deferred.records_buffer = checks[0].records_buffer;
+    deferred.count_buffer = checks[0].count_buffer;
+    deferred.destination = checks[0].destination;
+    deferred.records_base = checks[0].records;
+    deferred.count_base = checks[0].records;
+    IndirectCheckStats s0, s1, s2;
+    gpu_indirect_check_stats(&s0);
+    gpu_indirect_check_batch_put(&deferred, checks[0], false);
+    gpu_indirect_check_batch_put(&deferred, checks[1], false);
+    CHECK(deferred.pending_count == 2);
+    gpu_indirect_check_stats(&s1);
+    CHECK(s1.batched == s0.batched);
+    gpu_indirect_check_batch_note(deferred.pending_count);
+    gpu_indirect_check_stats(&s2);
+    CHECK(s2.batched - s0.batched == 2);
 }
 
 void test_indirect_check() {
