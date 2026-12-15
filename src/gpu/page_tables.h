@@ -111,6 +111,11 @@ bool gpu_translate_reach(u64 address, u64 reach, GpuAccess access, GpuAddress* o
 void gpu_page_tables_submit(ID3D12CommandQueue* queue);
 // Same as gpu_page_tables_submit, for callers that already called mem_poll_device_writes() before taking a lock.
 void gpu_page_tables_submit_polled(ID3D12CommandQueue* queue);
+// Same as gpu_page_tables_submit_polled, but skips draining concurrent watch-end reports when no
+// direct page-table work is pending (used for later segments inside one submission or backlog drain
+// after an initial gpu_page_tables_submit already published prior CPU writes: pages given back by
+// on_taken(), translations, remaps, and directory updates still flush immediately).
+void gpu_page_tables_submit_pending(ID3D12CommandQueue* queue);
 // Waits `queue` on the most recent already-submitted page-table work without flushing pending work.
 void gpu_page_tables_wait_submitted(ID3D12CommandQueue* queue);
 
