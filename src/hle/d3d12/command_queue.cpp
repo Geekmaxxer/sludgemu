@@ -163,8 +163,7 @@ static volatile LONG64 g_uploads_trim_ms = 0;
 // Uploads what texture_sync holds on the tile queue. False if there is no tile queue (the caller uploads on
 // its own queue then). When `ran` is non-null, `*ran` is true if uploads were drained (or nothing was
 // pending). When `all_drained_out` is non-null, `*all_drained_out` is true only if all pending uploads were
-// completely drained (not capped by MAX_UPLOADS / UPLOAD_BUDGET and not skipped due to `try_only` lock
-// contention).
+// completely drained (not waiting for device writes and not skipped due to `try_only` lock contention).
 static bool run_uploads_on_tile_queue(bool try_only = false, bool* ran = nullptr,
                                       bool* all_drained_out = nullptr) {
     if (ran)
@@ -201,8 +200,6 @@ static bool run_uploads_on_tile_queue(bool try_only = false, bool* ran = nullptr
     // Textures made since the last submission get their tiles first, and pages the uploads read through
     // the page tables are current before them (the page tables' queue waits for nothing either).
     target_tiles_submit();
-    TextureUploadSources sources;
-    sources.count = 0;
     LONG64 my_req = InterlockedIncrement64(&g_uploads.req_gen);
     u64 ul0 = tu0 ? prof_now_qpc() : 0;
     if (try_only) {
@@ -249,35 +246,43 @@ static bool run_uploads_on_tile_queue(bool try_only = false, bool* ran = nullptr
     g_uploads.staging.upload = true;
     g_uploads.scratch.soft_cap = MiB(256);
     g_uploads.staging.soft_cap = MiB(256);
-    u64 number = 0;
+    // One list takes so many textures and bytes; the work submitted next may sample any of them, so as many
+    // lists go as it takes.
+    TextureUploadSources sources;
+    u32 source_count = 0;
     bool all_drained = false;
-    texture_sync_submit(queue, slot, &number, &g_uploads.lists, &sources, &g_uploads.scratch,
-                        &g_uploads.staging, &all_drained);
+    for (bool more = true; more;) {
+        u64 number = 0;
+        sources.count = 0;
+        texture_sync_submit(queue, slot, &number, &g_uploads.lists, &sources, &g_uploads.scratch,
+                            &g_uploads.staging, &all_drained, &more);
+        if (number) {
+            gpu_ring_submitted(&g_uploads.scratch, number);
+            gpu_ring_submitted(&g_uploads.staging, number);
+        }
+        if (sources.count) {
+            IUnknown* objs[TEXTURE_UPLOAD_SOURCES];
+            for (u32 i = 0; i < sources.count; i++)
+                objs[i] = sources.resources[i];
+            gpu_retire_batch(objs, sources.count);
+        }
+        source_count += sources.count;
+    }
     if (all_drained && batch_req > g_uploads.done_gen)
         g_uploads.done_gen = batch_req;
     if (all_drained_out)
         *all_drained_out = all_drained;
     if (tu0)
-        prof_record(PROF_UPLOADS_SYNC_SUBMIT, prof_qpc_to_us(prof_now_qpc() - ul1), sources.count, "d3d12",
+        prof_record(PROF_UPLOADS_SYNC_SUBMIT, prof_qpc_to_us(prof_now_qpc() - ul1), source_count, "d3d12",
                     "UploadsSyncSubmit");
-    if (number) {
-        gpu_ring_submitted(&g_uploads.scratch, number);
-        gpu_ring_submitted(&g_uploads.staging, number);
-    }
     gpu_ring_trim(&g_uploads.scratch);
     gpu_ring_trim(&g_uploads.staging);
     ReleaseSRWLockExclusive(&g_uploads.lock);
     console_memory_check(); // textures made meanwhile, tiles mapped now
     if (ran)
         *ran = true;
-    if (sources.count) {
-        IUnknown* objs[TEXTURE_UPLOAD_SOURCES];
-        for (u32 i = 0; i < sources.count; i++)
-            objs[i] = sources.resources[i];
-        gpu_retire_batch(objs, sources.count);
-    }
     if (tu0)
-        prof_record(PROF_TEXTURE_UPLOAD, prof_qpc_to_us(prof_now_qpc() - tu0), sources.count, "d3d12",
+        prof_record(PROF_TEXTURE_UPLOAD, prof_qpc_to_us(prof_now_qpc() - tu0), source_count, "d3d12",
                     "TextureUpload");
     return true;
 }
@@ -324,6 +329,14 @@ static void drain_wake_uploads(PassFn pass) {
     }
 }
 
+// The work submitted next reads the views written so far: those of textures still being filled show first.
+// Queue lock held.
+static void follow_fills(ID3D12CommandQueue* desktop) {
+    if (console_descriptor_fills_waiting() && texture_sync_pending())
+        run_uploads_on_tile_queue(); // textures other threads made since this submission's uploads
+    console_descriptor_follow_fills(desktop);
+}
+
 // Hands one held-back op to the desktop queue. Queue lock held.
 static void run_op(BacklogOp& op, void* ctx_ptr) {
     BacklogRunCtx* ctx = (BacklogRunCtx*)ctx_ptr;
@@ -346,6 +359,7 @@ static void run_op(BacklogOp& op, void* ctx_ptr) {
         if (op.count && !op.internal) {
             target_tiles_submit(); // textures recorded into the lists get their tiles first
             gpu_page_tables_submit(self->desktop);
+            follow_fills(self->desktop);
         }
         gpu_queue_execute_reserved(self->desktop, self->slot, op.number, op.count, op.lists);
         for (u32 i = 0; i < op.count; i++)
@@ -374,6 +388,7 @@ static void run_op(BacklogOp& op, void* ctx_ptr) {
         if (list) {
             target_tiles_submit(); // textures the dispatch uses get their tiles first
             gpu_page_tables_submit(self->desktop);
+            follow_fills(self->desktop);
         }
         gpu_queue_execute_reserved(self->desktop, self->slot, op.number, list ? 1 : 0, &list);
         if (list)
@@ -621,6 +636,7 @@ static void submit_tiles_and_pt(ID3D12CommandQueue* desktop) {
         target_tiles_submit(); // textures recorded into the lists get their tiles first
         gpu_page_tables_submit(desktop);
     }
+    follow_fills(desktop);
 }
 
 static u64 submit(ConsoleCommandQueue* self, u32 count, ID3D12CommandList* const* lists, u32 after_slot,

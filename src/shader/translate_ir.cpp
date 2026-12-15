@@ -1713,22 +1713,6 @@ static void emit_lifted_jump(IrTranslator& x, u32 b) {
     edge_done(x, next);
 }
 
-// A fed region's feeder (ti_rt_emit) goes on to the fed block (next[0]) where `cond` holds, else to the
-// region's exit (next[1]). Its loop is capped as compute programs' are, whatever the stage (ti_rt_cap_feeds).
-static void emit_feed_jump(IrTranslator& x, u32 b, IrVal cond) {
-    const Block& blk = x.t.program.blocks[b];
-    s32 fed = blk.next[0], out = blk.next[1];
-    enter_loops(x, b);
-    IrBlock edges[2];
-    IrBlock if_fed = arm_target(x, b, fed, &edges[0], true);
-    IrBlock if_out = arm_target(x, b, out, &edges[1], true);
-    ir_cbr(x.m, cond, if_fed, if_out);
-    fill_edge(x, b, edges[0], fed, true);
-    fill_edge(x, b, edges[1], out, true);
-    edge_done(x, fed);
-    edge_done(x, out);
-}
-
 // --- irreducible control flow ------------------------------------------------------------------------
 //
 // Some console shaders contain multi-entry (irreducible) loops from loop rotation / peeling. DXIL requires
@@ -3165,15 +3149,12 @@ static bool build(IrTranslator& x) {
             ir_set_block(m, x.block_ir[n]);
             u32 query;
             if (ti_rt_lifted_header(x, n, &query)) {
-                IrVal fed = ti_rt_emit(x, query);
-                if (!t.failed && fed != IR_NONE)
-                    emit_feed_jump(x, n, fed);
-                else if (!t.failed)
+                ti_rt_emit(x, query);
+                if (!t.failed && !x.rt_feeds[query])
                     emit_lifted_jump(x, n);
-                continue;
+                if (!x.rt_feeds[query])
+                    continue;
             }
-            if (ti_rt_fed_block(x, n, &query))
-                ti_rt_feed_enter(x, query);
             emit_block_body(x, n);
             if (!t.failed)
                 emit_irred_jump(x, *irred, n);
@@ -3187,15 +3168,12 @@ static bool build(IrTranslator& x) {
             ir_set_block(m, x.block_ir[b]);
             u32 query;
             if (ti_rt_lifted_header(x, b, &query)) {
-                IrVal fed = ti_rt_emit(x, query);
-                if (!t.failed && fed != IR_NONE)
-                    emit_feed_jump(x, b, fed);
-                else if (!t.failed)
+                ti_rt_emit(x, query);
+                if (!t.failed && !x.rt_feeds[query])
                     emit_lifted_jump(x, b);
-                continue;
+                if (!x.rt_feeds[query])
+                    continue;
             }
-            if (ti_rt_fed_block(x, b, &query))
-                ti_rt_feed_enter(x, query);
             emit_block_body(x, b);
             if (!t.failed)
                 emit_jump(x, b);

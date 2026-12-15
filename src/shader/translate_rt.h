@@ -97,13 +97,11 @@ struct RtQuery {
     // with a candidate, inlined into the traversal) run that code: the desktop query reports every
     // triangle as a candidate, and the region's own blocks take it as the console traversal reaches it,
     // its instance node first, then its triangle node (see translate_ir_rt.cpp). `feed`: whether this one
-    // does. The intersection's block (where each fed node starts), the registers the intersection's
-    // address is made of there: the node pointer, the structure base it is added to (shifted left by 5),
-    // the committed distance (its t max) and the ray dwords (origin, direction, inverse direction), and its
-    // first result register.
+    // does. The registers the intersection's address is made of: the node pointer, the structure base it is
+    // added to (shifted left by 5), the committed distance (its t max) and the ray dwords (origin, direction,
+    // inverse direction), and its first result register.
     bool feed;
     u32 title_accesses; // title memory reads inside the walk: any-hit code
-    u32 feed_block;
     u16 feed_node;
     u16 feed_base;
     u16 feed_tmax;

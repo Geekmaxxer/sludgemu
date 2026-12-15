@@ -856,10 +856,17 @@ static bool run_phase(Warmup* w, ID3D12Device* device, const wchar_t* exe_path, 
           w->graphics ? "graphics" : "compute", recorded, reused, light_count, light_procs, light_threads,
           heavy_count, heavy_procs);
 
-    // Sub-pass 1: Light/small PSOs first (fast multi-threaded completion).
-    if (light_count && !w->closed && (!w->out_of_time || !cut_short(w))) {
-        for (u32 k = 0; k < light_count; k++) {
-            u32 src = light_idx[k];
+    // Sub-passes 1 and 2: light PSOs first (fast multi-threaded completion), then heavy ones in isolated
+    // single-threaded helpers (slowest/largest first). The other way round for compute pipelines not
+    // dispatched so far: the time may run out on them, and the first dispatch of one left over stops the
+    // title for its whole compile, which hardly shows for a light one.
+    for (u32 pass = 0; pass < 2; pass++) {
+        bool heavy = (pass == 1) != w->undispatched;
+        u32 n = heavy ? heavy_count : light_count;
+        if (!n || w->closed || (w->out_of_time && cut_short(w)))
+            continue;
+        for (u32 k = 0; k < n; k++) {
+            u32 src = heavy ? heavy_items[k].index : light_idx[k];
             if (!w->graphics) {
                 w->entries[k] = orig_entries[src];
             } else {
@@ -867,24 +874,9 @@ static bool run_phase(Warmup* w, ID3D12Device* device, const wchar_t* exe_path, 
                 sub_geometry[k] = geometry[src];
             }
         }
-        if (write_phase_list(w, device, w->graphics ? sub_geometry : nullptr, light_count))
-            run_pool(w, exe_path, light_count, light_procs, light_threads, WARM_BATCH_LIGHT,
-                     WARM_COMPILE_COMMIT_LIMIT);
-    }
-
-    // Sub-pass 2: Heavy PSOs in isolated single-threaded helpers (slowest/largest first).
-    if (heavy_count && !w->closed && (!w->out_of_time || !cut_short(w))) {
-        for (u32 k = 0; k < heavy_count; k++) {
-            u32 src = heavy_items[k].index;
-            if (!w->graphics) {
-                w->entries[k] = orig_entries[src];
-            } else {
-                w->recipes[k] = orig_recipes[src];
-                sub_geometry[k] = geometry[src];
-            }
-        }
-        if (write_phase_list(w, device, w->graphics ? sub_geometry : nullptr, heavy_count))
-            run_pool(w, exe_path, heavy_count, heavy_procs, 1, WARM_BATCH_HEAVY, WARM_COMPILE_COMMIT_LIMIT);
+        if (write_phase_list(w, device, w->graphics ? sub_geometry : nullptr, n))
+            run_pool(w, exe_path, n, heavy ? heavy_procs : light_procs, heavy ? 1 : light_threads,
+                     heavy ? WARM_BATCH_HEAVY : WARM_BATCH_LIGHT, WARM_COMPILE_COMMIT_LIMIT);
     }
 
     // Sub-pass 3: Dispatched compute pipelines past the 3 GiB cap: one helper, one at a time, uncapped.

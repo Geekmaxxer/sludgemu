@@ -101,6 +101,9 @@ add_executable(sludgemu_tests
 sludge_shader(sludgemu_tests ../src/gpu/shaders/indirect_check.hlsl cs_main cs_6_0 indirect_check_cs)
 sludge_shader(sludgemu_tests ../src/gpu/shaders/indirect_check.hlsl cs_main cs_6_0 indirect_check_wide_cs
     WIDE_DISPATCH_X)
+sludge_shader(sludgemu_tests ../src/gpu/shaders/indirect_check.hlsl cs_batch cs_6_0 indirect_check_batch_cs)
+sludge_shader(sludgemu_tests ../src/gpu/shaders/indirect_check.hlsl cs_batch cs_6_0 indirect_check_batch_wide_cs
+    WIDE_DISPATCH_X)
 sludge_shader(sludgemu_tests ../src/gpu/shaders/depth_plane.hlsl vs_main vs_6_0 depth_plane_vs)
 sludge_shader(sludgemu_tests ../src/gpu/shaders/depth_plane.hlsl ps_main ps_6_0 depth_plane_steps_ps STEPS)
 sludge_shader(sludgemu_tests ../src/gpu/shaders/depth_plane.hlsl ps_main ps_6_0 depth_plane_floats_ps)

@@ -61,9 +61,11 @@ u64 gpu_indirect_check_bytes(IndirectCheckKind kind, u32 max_count);
 
 struct IndirectCheck {
     IndirectCheckKind kind;
+    ID3D12Resource* records_buffer; // holds the records
     u64 records;     // desktop GPU address of the first record (4-byte aligned)
     u32 stride;      // bytes from one record to the next (a multiple of 4)
     u32 max_count;   // at most INDIRECT_CHECK_MAX_RECORDS
+    ID3D12Resource* count_buffer; // holds the record count, if there is one
     u64 count;       // desktop GPU address of the record count, or 0 for max_count records
     u32 index_limit; // indexed draws: indices in the bound index buffer (0 without one)
     // Receives the checked copies (gpu_indirect_check_bytes): the records from `offset`, then the record
@@ -84,37 +86,55 @@ bool gpu_indirect_check(ID3D12GraphicsCommandList7* list, const IndirectCheck& c
 // A pass per ExecuteIndirect costs a pipeline switch, the title's pipeline and root arguments set again,
 // and a barrier draining the GPU, thousands of times a second. Checks of consecutive ExecuteIndirects
 // whose records nothing can change in between share one pass instead: the first records the pass
-// reading a table of checks in upload memory (an ExecuteIndirect of our own, one dispatch per entry
-// with the entry's root arguments) and one barrier; later ones only append entries to the table, which
-// the CPU fills while recording and the GPU reads once the list runs. The pass runs where the first
+// reading a table of checks in upload memory (one indirect dispatch, a group per row) and one barrier;
+// later ones only append rows to the table, which the CPU fills while recording and the GPU reads once
+// the list runs. The pass runs where the first
 // ExecuteIndirect of the batch is, so the caller ends the batch wherever later work could change what
 // records hold (barriers, memory writes, list splits): a checked record is then what its ExecuteIndirect
 // would have read. The checked copies are only read as indirect arguments after the one barrier, so
 // nothing flips per call.
 //
-// Table: INDIRECT_CHECK_BATCH_HEADER bytes holding the entry count (a dword), then entries of
-// INDIRECT_CHECK_BATCH_ENTRY bytes, 64-byte aligned like the table.
-#define INDIRECT_CHECK_BATCH_HEADER 64
-#define INDIRECT_CHECK_BATCH_ENTRY  64
-#define INDIRECT_CHECK_BATCH_MAX    1024 // entries one table holds at most
+// The pass is a single dispatch on purpose. An ExecuteIndirect setting root arguments per check would
+// do without the rows' offsets, but has the driver generate its commands on the GPU, and AMD's hangs the
+// GPU now and then with thousands of those a second (device removed without a page fault, RDNA 4).
+//
+// Table: INDIRECT_CHECK_BATCH_HEADER bytes holding the pass's dispatch arguments, then rows of
+// INDIRECT_CHECK_BATCH_ROW bytes, one for every 64 records of a check. Rows name places in the buffers
+// the pass binds, so a batch takes checks of the same buffers only.
+#define INDIRECT_CHECK_BATCH_HEADER 32
+#define INDIRECT_CHECK_BATCH_ROW    32
+#define INDIRECT_CHECK_BATCH_MAX    1024 // rows one table holds at most
 
-// Whether batched checks can be recorded (the pass's command signature exists).
+struct IndirectCheckBatch {
+    u8* table; // CPU-written memory the GPU reads once the list runs; null: no batch open
+    u32 rows;  // put so far
+    u32 capacity;
+    ID3D12Resource* records_buffer;
+    ID3D12Resource* count_buffer;
+    ID3D12Resource* destination;
+    u64 records_base; // what rows' offsets count from
+    u64 count_base;
+};
+
+// Whether batched checks can be recorded (the pass's pipeline and command signature exist).
 bool gpu_indirect_check_batching();
-// Whether batched checks can be recorded on async compute queues (disabled on AMD GPUs where PAL's
-// multi-argument ExecuteIndirect command generator + global barrier before DispatchIndirect hangs).
-bool gpu_indirect_check_compute_batching();
 
-// Writes the check of `c` as entry `index` of `table` (CPU-written memory the GPU reads once the list
-// runs), and `index` + 1 as the table's entry count. False (nothing written) for checks
-// gpu_indirect_check refuses.
-bool gpu_indirect_check_batch_put(u8* table, u32 index, const IndirectCheck& c);
+// Rows the check of `c` takes.
+u32 gpu_indirect_check_batch_rows(const IndirectCheck& c);
 
-// Records the pass checking the entries of the table at `offset` in `table` (an upload heap buffer,
-// INDIRECT_CHECK_BATCH_HEADER + `capacity` entries long) on `list`, then a barrier making every copy it
-// wrote ExecuteIndirect's arguments. Entries can be put until the list runs, up to `capacity`. Sets its
-// own compute root signature and pipeline, as gpu_indirect_check. False if batching isn't available.
-bool gpu_indirect_check_batch_begin(ID3D12GraphicsCommandList7* list, ID3D12Resource* table, u64 offset,
-                                    u32 capacity);
+// Whether the open batch `b` (if it is) can take the check of `c`.
+bool gpu_indirect_check_batch_takes(const IndirectCheckBatch& b, const IndirectCheck& c);
+
+// Puts the check of `c`, which `b` takes, in its table.
+void gpu_indirect_check_batch_put(IndirectCheckBatch* b, const IndirectCheck& c);
+
+// Opens `b` with the check of `c` in the table at `offset` in `table` (an upload heap buffer, mapped at
+// `cpu` there; the header and `capacity` rows long), and records on `list` the pass checking its rows,
+// then a barrier making every copy it wrote ExecuteIndirect's arguments. Checks can be put until the list
+// runs. Sets its own compute root signature and pipeline, as gpu_indirect_check. False (nothing recorded)
+// if batching isn't available or can't take the check.
+bool gpu_indirect_check_batch_begin(ID3D12GraphicsCommandList7* list, IndirectCheckBatch* b, u8* cpu,
+                                    ID3D12Resource* table, u64 offset, u32 capacity, const IndirectCheck& c);
 
 // Every few seconds (or now, with `force`): records a copy of the zeroed-record counters on `list`, for
 // the CPU to read later without waiting, and logs kinds that turned up zeroed records since the last look.

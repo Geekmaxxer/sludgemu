@@ -137,6 +137,9 @@ struct PendingUnmap {
 #define TEX_SYNC_STATE_FULL_DIRTY 1L
 #define TEX_SYNC_STATE_LOADED     2L
 #define TEX_SYNC_STATE_DORMANT    4L
+#define TEX_SYNC_STATE_DIRTY      8L // in part or whole
+
+#define FILL_PASSES 64 // upload passes whose submissions are known
 
 template <typename T> struct SyncInbox {
     SRWLOCK lock; // leaf lock; strictly ordered after g_sync.lock when both are held
@@ -316,6 +319,8 @@ struct CompactedTex {
 
 static struct {
     SRWLOCK lock;
+    volatile u64 passes;                    // upload passes submitted to the tile queue
+    volatile u64 pass_numbers[FILL_PASSES]; // the submission each of the last ones was done with
     SyncSpanIndex span_index; // 2-level sorted block index of live SyncEntry* spans (under lock)
     SyncEntry** pool_chunks;  // stable chunked storage so SyncEntry* pointers never move (under lock)
     u32 pool_chunk_count;
@@ -865,6 +870,7 @@ static bool fully_dirty(const SyncEntry& e) {
 
 static void update_resource_sync_state_locked(const SyncEntry& e) {
     e.resource->sync_state = (fully_dirty(e) ? TEX_SYNC_STATE_FULL_DIRTY : 0L) |
+                             (e.dirty ? TEX_SYNC_STATE_DIRTY : 0L) |
                              (e.loaded ? TEX_SYNC_STATE_LOADED : 0L) |
                              (e.dormant_dirty ? TEX_SYNC_STATE_DORMANT : 0L);
 }
@@ -999,6 +1005,7 @@ static bool mark_entry_dirty_locked(SyncEntry& e, TextureMarkReason reason = TEX
 static void clear_entry_dirty_locked(SyncEntry& e) {
     if (!e.dirty)
         return;
+    e.resource->fill_pass = g_sync.passes + 1; // before the state below says it isn't dirty
     e.dirty = false;
     e.dirty_strips = 0;
     e.dirty_subs = 0;
@@ -1279,7 +1286,7 @@ void texture_sync_add(ConsoleResource* r) {
     u64 span = entry_end - r->gpu_address;
     bool lin = linear_layout(r->desc);
     r->sync_size = span;
-    r->sync_state = TEX_SYNC_STATE_FULL_DIRTY;
+    r->sync_state = TEX_SYNC_STATE_FULL_DIRTY | TEX_SYNC_STATE_DIRTY;
 
     if (!g_add_inbox.push({r, r->gpu_address, entry_end, lin})) {
         LOG_E("d3d12", "out of memory tracking textures; texture at 0x%llx won't get its contents",
@@ -1704,6 +1711,19 @@ void texture_sync_init() {
     mem_add_mapping_listener(on_mapping_changed);
     mem_add_write_listener(on_written, 0);
     mem_add_write_listener(on_strip_written, TEX_STRIP_WATCH_CLIENT);
+}
+
+u64 texture_sync_fill_point(const ConsoleResource* r) {
+    if (!g_sync.tile_queue || r->host_written)
+        return 0;
+    if (r->sync_state & (TEX_SYNC_STATE_DIRTY | TEX_SYNC_STATE_DORMANT))
+        return UINT64_MAX;
+    u64 pass = r->fill_pass, passes = g_sync.passes;
+    if (pass > passes)
+        return UINT64_MAX; // being recorded
+    if (pass + FILL_PASSES / 2 < passes)
+        pass = passes - FILL_PASSES / 2; // a later one: its submission is still known
+    return g_sync.pass_numbers[pass % FILL_PASSES];
 }
 
 static bool unmaps_due();
@@ -3848,10 +3868,9 @@ bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list
 
 bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuListPool* lists,
                          TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging,
-                         bool* all_drained) {
+                         bool* all_drained, bool* more) {
     *number = 0;
-    if (all_drained)
-        *all_drained = false;
+    *all_drained = *more = false;
     report_refused();
     bool prof = prof_enabled();
     u64 ts0 = prof ? prof_now_qpc() : 0;
@@ -3866,8 +3885,7 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuLi
         // advance the caller's done_gen past this request. Readiness itself is never masked by
         // done_gen (a fresh requester's number always exceeds it) and is re-polled on every
         // submission through texture_sync_pending, then executed by the submit below.
-        if (all_drained)
-            *all_drained = !compaction_active_lockfree();
+        *all_drained = !compaction_active_lockfree();
         return false;
     }
     u64 ref_base = 0, ref_size = 0;
@@ -3939,6 +3957,10 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuLi
         if (recorded)
             gpu_list_pool_submitted(lists, acq.entry, exec_num);
     }
+    u64 pass = g_sync.passes + 1;
+    g_sync.pass_numbers[pass % FILL_PASSES] =
+        *number ? *number : g_sync.pass_numbers[(pass - 1) % FILL_PASSES];
+    g_sync.passes = pass;
     if (queue == g_sync.tile_queue) {
         u64 compact_num = compact_draining_tiles_locked();
         if (compact_num > *number)
@@ -3948,13 +3970,14 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuLi
     bool do_report = snapshot_sync_stats_locked(&snap);
     // Still-dirty entries (blocked on device writes, or demoted strips) keep all_drained false:
     // that only withholds the done-generation shortcut in the caller, so later calls re-scan and
-    // upload what has since become ready. This submit is a single pass and never loops on it.
+    // upload what has since become ready. `more` is only what didn't fit this list, and only if it took
+    // something: each call for the rest then leaves fewer.
     // A compaction batch still waiting for its point (compact_draining above ran or left it)
     // is not drained -- see the early return. Sync lock held here.
     bool compact_waiting = compaction_active_lockfree() && !compaction_ready_locked();
-    if (all_drained)
-        *all_drained = (!hit_limit && !compact_waiting && g_sync.dirty == 0 &&
-                        g_sync.removed_count == 0 && (!g_sync.pending_count || !unmaps_due()));
+    *all_drained = (!hit_limit && !compact_waiting && g_sync.dirty == 0 && g_sync.removed_count == 0 &&
+                    (!g_sync.pending_count || !unmaps_due()));
+    *more = hit_limit && recorded;
     ReleaseSRWLockExclusive(&g_sync.lock);
     if (demoted_n)
         unwatch_demoted_strips(demoted, demoted_n);

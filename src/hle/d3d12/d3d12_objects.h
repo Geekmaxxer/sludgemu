@@ -7,6 +7,7 @@
 #include "gpu/gpu_ring.h"
 #include "gpu/graphics_pipeline.h"
 #include "gpu/gpu_window.h"
+#include "gpu/indirect_check.h"
 #include "gpu/list_pool.h"
 #include "gpu/page_entries.h"
 #include "gpu/rt_structures.h"
@@ -415,14 +416,10 @@ struct ConsoleCommandList {
         u32 index;
     } open_occlusion[8];
     u32 open_occlusion_count;
-    // The open batch of indirect record checks (list_execute_indirect, gpu/indirect_check.h): its table in
-    // the allocator's upload memory (null: none open), the entries put and what fits. Ended wherever later
-    // work could change what indirect records hold (list_end_indirect_batch).
-    struct IndirectBatch {
-        u8* table;
-        u32 count;
-        u32 capacity;
-    } indirect_batch;
+    // The open batch of indirect record checks (list_execute_indirect, gpu/indirect_check.h): its table is in
+    // the allocator's upload memory. Ended wherever later work could change what indirect records hold
+    // (list_end_indirect_batch).
+    IndirectCheckBatch indirect_batch;
     // With frame dumps enabled (gpu/frame_dump.h): the names of the title's open debug events (of the four
     // outermost levels) and how deep they nest; snapshots are labelled with the innermost name kept.
     char dump_events[4][48];
@@ -612,6 +609,7 @@ struct ConsoleResource {
     // Mirrored texture_sync state for lock-free placed-texture fast path (texture_sync.cpp).
     u64 sync_size;
     volatile long sync_state;
+    volatile u64 fill_pass; // the upload pass that last took it (see texture_sync_fill_point)
     // Live descriptor-slot references across all ViewRecords keeping this placed_view resource.
     // Zero while the resource lingers only in ViewRecord grace periods (texture_sync.cpp).
     volatile long view_slot_refs;
@@ -839,6 +837,15 @@ void console_descriptor_heap_init();
 // Mirrors again the chunks of shader-visible slots the title wrote by memory since the last call (see
 // ConsoleDescriptorHeap::written): before each submission, as programs read the heap when they run.
 void console_descriptor_sync_written();
+
+// On console a texture's contents are there once written, so titles switch a descriptor to a new texture
+// while the GPU still runs work reading that slot: it finds the old view or the new one, both good. Here the
+// new one is good only once the texture's upload ran, so until then the slot keeps showing the old view. Work
+// submitted since needs the new one: this has `queue` wait until the views of the uploads submitted so far
+// show. Cheap while there are none.
+void console_descriptor_follow_fills(ID3D12CommandQueue* queue);
+// Whether views wait for textures since the last console_descriptor_follow_fills.
+bool console_descriptor_fills_waiting();
 
 // Brings console slots [first, first + count), which the title may have written or copied itself,
 // to shader-visible desktop slots from `desktop_first`: the same index or a relocation.

@@ -426,35 +426,33 @@ enum CheckRecorded {
 // pass must be skipped exactly when the batch's work is), at bundles and external work, and at every new
 // desktop list part (what runs between parts may write anything: fence waits, deferred dispatches).
 // Draws and dispatches between them don't end it: their writes reach indirect records only through a
-// barrier. Bundles never get here; anything batching can't take (no batch signature, no upload memory)
+// barrier. Bundles never get here; anything batching can't take (no batch pipeline, no upload memory)
 // gets a pass of its own, as before batching.
 static CheckRecorded check_indirect_records(ConsoleCommandList* self, const IndirectCheck& c) {
-    ConsoleCommandList::IndirectBatch& b = self->indirect_batch;
+    IndirectCheckBatch& b = self->indirect_batch;
+    u32 rows = gpu_indirect_check_batch_rows(c);
     u8* cpu;
     ID3D12Resource* table;
     u64 offset;
-    if (b.table && b.count < b.capacity) {
-        // Entries follow the table in the same upload buffer: the batch's capacity is the room it had.
-        if (console_allocator_upload(self->allocator, INDIRECT_CHECK_BATCH_ENTRY, INDIRECT_CHECK_BATCH_ENTRY,
-                                     &cpu, &table, &offset) &&
-            cpu == b.table + INDIRECT_CHECK_BATCH_HEADER + (u64)b.count * INDIRECT_CHECK_BATCH_ENTRY &&
-            gpu_indirect_check_batch_put(b.table, b.count, c)) {
-            b.count++;
-            return CHECK_BATCHED;
-        }
+    // Rows follow the table in the same upload buffer: the batch's capacity is the room it had.
+    if (gpu_indirect_check_batch_takes(b, c) &&
+        console_allocator_upload(self->allocator, rows * INDIRECT_CHECK_BATCH_ROW, INDIRECT_CHECK_BATCH_ROW,
+                                 &cpu, &table, &offset) &&
+        cpu == b.table + INDIRECT_CHECK_BATCH_HEADER + (u64)b.rows * INDIRECT_CHECK_BATCH_ROW) {
+        gpu_indirect_check_batch_put(&b, c);
+        return CHECK_BATCHED;
     }
     list_end_indirect_batch(self);
-    bool can_batch = self->type == D3D12_COMMAND_LIST_TYPE_COMPUTE ? gpu_indirect_check_compute_batching()
-                                                                   : gpu_indirect_check_batching();
-    if (can_batch &&
-        console_allocator_upload(self->allocator, INDIRECT_CHECK_BATCH_HEADER + INDIRECT_CHECK_BATCH_ENTRY,
-                                 INDIRECT_CHECK_BATCH_ENTRY, &cpu, &table, &offset)) {
-        u32 capacity = 1 + console_allocator_upload_room(self->allocator) / INDIRECT_CHECK_BATCH_ENTRY;
+    if (gpu_indirect_check_batching() && rows <= INDIRECT_CHECK_BATCH_MAX &&
+        console_allocator_upload(self->allocator,
+                                 INDIRECT_CHECK_BATCH_HEADER + rows * INDIRECT_CHECK_BATCH_ROW,
+                                 INDIRECT_CHECK_BATCH_ROW, &cpu, &table, &offset)) {
+        u32 capacity = rows + console_allocator_upload_room(self->allocator) / INDIRECT_CHECK_BATCH_ROW;
         if (capacity > INDIRECT_CHECK_BATCH_MAX)
             capacity = INDIRECT_CHECK_BATCH_MAX;
-        // The first entry (and the entry count) goes in before the pass is recorded: the table is
-        // reused allocator memory, never read with a stale count.
-        if (gpu_indirect_check_batch_put(cpu, 0, c)) {
+        // The first check goes in before the pass is recorded: the table is reused allocator memory, never
+        // read with stale dispatch arguments.
+        if (gpu_indirect_check_batch_begin(self->desktop, &b, cpu, table, offset, capacity, c)) {
             if (dred_markers_on()) {
                 u64 mt0 = prof_enabled() ? prof_now_qpc() : 0;
                 gpu_dred_record_marker(self->desktop, "INDIRECT_CHECK_BATCH");
@@ -463,12 +461,7 @@ static CheckRecorded check_indirect_records(ConsoleCommandList* self, const Indi
                     self->prof_counts[CL_PROF_DRED_MARKER]++;
                 }
             }
-            if (gpu_indirect_check_batch_begin(self->desktop, table, offset, capacity)) {
-                b.table = cpu;
-                b.count = 1;
-                b.capacity = capacity;
-                return CHECK_PASS;
-            }
+            return CHECK_PASS;
         }
     }
     if (dred_markers_on()) {
@@ -543,9 +536,11 @@ static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signatu
              : sig->work == INDIRECT_DRAW       ? INDIRECT_CHECK_DRAW
              : mesh                             ? INDIRECT_CHECK_DISPATCH_MESH
                                                 : INDIRECT_CHECK_DISPATCH;
+    c.records_buffer = args;
     c.records = args->GetGPUVirtualAddress() + args_off;
     c.stride = sig->byte_stride;
     c.max_count = max_count;
+    c.count_buffer = count;
     c.count = count ? count->GetGPUVirtualAddress() + count_off : 0;
     c.index_limit = index_limit(self->state);
     CheckRecorded recorded = CHECK_FAILED;

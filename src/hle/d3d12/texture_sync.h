@@ -130,6 +130,10 @@ ConsoleResource* texture_sync_host_written_at(u64 address, const D3D12_RESOURCE_
 // was copied into.
 void texture_sync_supersede(u64 start, u64 end);
 
+// The tile queue's submission after which `r` holds what its memory held when last marked: UINT64_MAX while
+// an upload of it isn't submitted, 0 without a tile queue (work using it follows its uploads then). Cheap.
+u64 texture_sync_fill_point(const ConsoleResource* r);
+
 // Whether uploads are waiting; cheap.
 bool texture_sync_pending();
 // Whether any dirty texture is ready to upload (not blocked on active device writes).
@@ -176,8 +180,9 @@ bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list
 // for the next submission), executes it on `queue` (slot `slot`),
 // and calls gpu_list_pool_submitted before other threads go on, so that textures let go of meanwhile are
 // retired after it. `*number` is the submission (0 if nothing was submitted); the caller gives the rings
-// gpu_ring_submitted, retires `sources`, and runs console_memory_check after releasing its lock. Returns
-// whether anything was recorded.
+// gpu_ring_submitted, retires `sources`, and runs console_memory_check after releasing its lock. `*more` is
+// whether textures past what one list takes still wait for another call. Returns whether anything was
+// recorded.
 bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuListPool* lists,
                          TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging,
-                         bool* all_drained = nullptr);
+                         bool* all_drained, bool* more);
