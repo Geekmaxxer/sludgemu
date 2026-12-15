@@ -3761,16 +3761,16 @@ static DWORD WINAPI dir_inflight_end_thread(void* param) {
     u32 i = 0;
     while (!*a->stop) {
         u8* p = a->fault_buf + (u64)(i % a->pages) * PAGE;
+        // No writability check here: the fault thread may watch the page again at any moment.
         mem_end_write_watches(p, PAGE);
-        CHECK(page_writable(p));
         i++;
     }
     return 0;
 }
 
-// Verifies directional in-flight stripe tracking: concurrent write-fault relaxations on unrelated
-// stripes never make mem_write_watch_armed() return false, and same-stripe watch/fault/end_watches
-// races always leave pages writable after mem_end_write_watches().
+// Directional in-flight stripe tracking under watch/fault/end races on neighbouring pages: a steady
+// watch keeps protecting its page and is still seen armed, nothing logs an error, and once the racing
+// threads stop, ending the watches leaves every page writable.
 static void test_directional_in_flight_stripes() {
     const u32 kDirClientA = 0x54444931u;
     const u32 kDirClientB = 0x54444932u;

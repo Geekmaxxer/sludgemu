@@ -485,9 +485,16 @@ static const RangeSlot* range_of(u64 va) {
 static bool va_range_has_in_flight(u64 start, u64 end, bool tighten) {
     u64 b0 = start >> PROTECT_STRIPE_SHIFT;
     u64 b1 = (end - 1) >> PROTECT_STRIPE_SHIFT;
-    u64 limit = b0 + PROTECT_STRIPES;
-    if (b1 >= limit)
-        b1 = limit - 1;
+    // The stripe hash folds high block bits in, so a run of PROTECT_STRIPES blocks need not reach every
+    // stripe: ranges that long look at all of them.
+    if (b1 - b0 + 1 >= PROTECT_STRIPES) {
+        for (u32 i = 0; i < PROTECT_STRIPES; i++) {
+            const ProtectStripeLock& p = g_protect_locks[i];
+            if ((tighten ? p.in_flight_tighten : p.in_flight_relax) != 0)
+                return true;
+        }
+        return false;
+    }
     for (u64 b = b0; b <= b1; b++) {
         const ProtectStripeLock& p = g_protect_locks[protect_stripe_index(b)];
         if ((tighten ? p.in_flight_tighten : p.in_flight_relax) != 0)
@@ -1867,6 +1874,7 @@ bool tracking_write_fault(EXCEPTION_POINTERS* ep, u64 addr, bool* was_taken, u32
     u64 stepped_now[2] = {0, 0};
     u64 first_step = stepped[0];
     bool known_step = false;
+    bool restored = false; // pages of a finished trap protected again: a tightening change
 
     AcquireSRWLockShared(&g_mem.range_lock);
     const RangeSlot* s = find_range_locked((const void*)addr);
@@ -1897,7 +1905,9 @@ bool tracking_write_fault(EXCEPTION_POINTERS* ep, u64 addr, bool* was_taken, u32
                             g_step_key[k].set(0);
                         }
                         InterlockedAdd(&g_step_active, -2);
+                        u32 runs_before = runs.count;
                         finish_trapped_pages(done, done_keys, stepped_now, stores, &store_count, &runs);
+                        restored = runs.count != runs_before;
                         first_step = 0;
                     } else {
                         LOG_E("memory", "a store at %p reaches a third trapped page",
@@ -1906,7 +1916,7 @@ bool tracking_write_fault(EXCEPTION_POINTERS* ep, u64 addr, bool* was_taken, u32
                     }
                 }
             }
-            mark_runs_in_flight(runs, &stripe_track, store_count ? IN_FLIGHT_BOTH : IN_FLIGHT_RELAX);
+            mark_runs_in_flight(runs, &stripe_track, restored ? IN_FLIGHT_BOTH : IN_FLIGHT_RELAX);
         } else {
             need_race_check = true;
         }
