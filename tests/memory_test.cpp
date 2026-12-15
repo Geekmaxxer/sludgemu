@@ -3771,6 +3771,7 @@ void test_dxil_from_ir();
 void test_shader_mesh();
 void test_shader_graphics();
 void test_indirect_check();
+void test_page_write();
 void test_rt_standin();
 void test_view_records();
 void test_game_save();
@@ -3875,6 +3876,7 @@ int main(int argc, char** argv) {
         test_shader_mesh();
         test_shader_graphics();
         test_indirect_check();
+        test_page_write();
         test_rt_standin();
     }
     test_view_records();

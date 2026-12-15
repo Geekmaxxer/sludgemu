@@ -224,6 +224,8 @@ add_executable(sludgemu WIN32
     gpu/page_tables.cpp
     gpu/page_entries.h
     gpu/page_entries.cpp
+    gpu/page_write.h
+    gpu/page_write.cpp
     gpu/shader_programs.h
     gpu/shader_build.h
     gpu/shader_build.cpp
@@ -304,6 +306,7 @@ set(EAGER_DEFINES EAGER_GRANULES=4096 EAGER_BLOCKS=8192 EAGER_BLOCK_BYTES=131072
 sludge_shader(sludgemu gpu/shaders/eager.hlsl cs_flush cs_6_6 eager_flush_cs ${EAGER_DEFINES})
 sludge_shader(sludgemu gpu/shaders/eager.hlsl cs_sync cs_6_6 eager_sync_cs ${EAGER_DEFINES})
 sludge_shader(sludgemu gpu/shaders/eager.hlsl cs_mark cs_6_6 eager_mark_cs ${EAGER_DEFINES})
+sludge_shader(sludgemu gpu/shaders/page_write.hlsl cs_main cs_6_0 page_write_cs)
 sludge_shader(sludgemu gpu/shaders/rt_instances.hlsl cs_main cs_6_0 rt_instances_cs)
 sludge_shader(sludgemu gpu/shaders/rt_indices.hlsl cs_main cs_6_0 rt_indices_cs)
 sludge_shader(sludgemu gpu/shaders/rt_vertices.hlsl cs_main cs_6_0 rt_vertices_cs)

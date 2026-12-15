@@ -28,6 +28,7 @@ add_executable(sludgemu_tests
     texture_source_plan_test.cpp
     reserved_pool_test.cpp
     page_entries_test.cpp
+    page_write_test.cpp
     dxil_writer_test.cpp
     dxil_from_ir_test.cpp
     dxil_test_gpu.h
@@ -79,6 +80,7 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/gpu/shared_tiles.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/tile_classes.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/page_entries.cpp
+    ${PROJECT_SOURCE_DIR}/src/gpu/page_write.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/dstorage/bcpack.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/descriptor_shadow.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/view_records.cpp
@@ -105,6 +107,7 @@ sludge_shader(sludgemu_tests ../src/gpu/shaders/indirect_check.hlsl cs_main cs_6
 sludge_shader(sludgemu_tests ../src/gpu/shaders/indirect_check.hlsl cs_batch cs_6_0 indirect_check_batch_cs)
 sludge_shader(sludgemu_tests ../src/gpu/shaders/indirect_check.hlsl cs_batch cs_6_0 indirect_check_batch_wide_cs
     WIDE_DISPATCH_X)
+sludge_shader(sludgemu_tests ../src/gpu/shaders/page_write.hlsl cs_main cs_6_0 page_write_cs)
 sludge_shader(sludgemu_tests ../src/gpu/shaders/depth_plane.hlsl vs_main vs_6_0 depth_plane_vs)
 sludge_shader(sludgemu_tests ../src/gpu/shaders/depth_plane.hlsl ps_main ps_6_0 depth_plane_steps_ps STEPS)
 sludge_shader(sludgemu_tests ../src/gpu/shaders/depth_plane.hlsl ps_main ps_6_0 depth_plane_floats_ps)

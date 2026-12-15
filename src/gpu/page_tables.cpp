@@ -14,6 +14,7 @@
 #include "gpu/gpu_ring.h"
 #include "gpu/gpu_window.h"
 #include "gpu/page_entries.h"
+#include "gpu/page_write.h"
 #include "gpu/tile_pool.h"
 
 // --- layout ------------------------------------------------------------------------------------------
@@ -2030,6 +2031,9 @@ struct WorkCandidate {
     bool need_watch;
 };
 
+// Runs of one page that go up as a copy each; a page with more is written by one dispatch.
+#define PT_COPY_RUNS 16
+
 static Array<Upload> s_uploads; // under the page tables lock
 static Array<u64> s_deferred;   // units listed again for the next flush
 static Array<PageRun> s_runs;   // of changed-dword and partial-subpage uploads
@@ -2246,8 +2250,8 @@ static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
             s_runs.push(s_page_runs[r]);
             run_bytes += s_page_runs[r].count * 4;
         }
-        up.staged_bytes = run_bytes;
-        bytes += run_bytes;
+        up.staged_bytes = n > PT_COPY_RUNS ? PAGE_WRITE_STAGED_BYTES : run_bytes;
+        bytes += up.staged_bytes;
     }
     if (diff_ticks)
         *diff_ticks += prof_now_qpc() - pt1;
@@ -2313,12 +2317,16 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
             flush_whole_run();
             // The staged dwords are the snapshot's from now on: read once, so both hold the same values.
             u32* snapshot = up.changed ? unit_of(up.key)->snapshot : nullptr;
+            bool dispatch = up.run_count > PT_COPY_RUNS; // only changed pages have that many
             for (u32 r = up.first_run; r < up.first_run + up.run_count; r++) {
                 u64 offset = (u64)s_runs.items[r].first * 4, size = (u64)s_runs.items[r].count * 4;
+                g_pt.counters.changed_dwords += size / 4;
                 if (snapshot) {
                     // Copy title memory into the cached snapshot first, then stage from the snapshot so we
                     // still read `up.host` once while avoiding CPU reads from write-combined upload memory.
                     memcpy((u8*)snapshot + offset, up.host + offset, size);
+                    if (dispatch)
+                        continue;
                     mem_copy_wc_nofence(g_pt.staging.mapped + at, (const u8*)snapshot + offset, size);
                 } else {
                     mem_copy_wc_nofence(g_pt.staging.mapped + at, up.host + offset, size);
@@ -2327,7 +2335,11 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
                     used_wc = true;
                 list->CopyBufferRegion(pool, dst + offset, g_pt.staging.buffer, at, size);
                 at += size;
-                g_pt.counters.changed_dwords += size / 4;
+            }
+            if (dispatch) {
+                page_write_stage(g_pt.staging.mapped + at, snapshot, &s_runs.items[up.first_run], up.run_count);
+                page_write_record(list, pool->GetGPUVirtualAddress() + dst, g_pt.staging.address + at);
+                at += PAGE_WRITE_STAGED_BYTES;
             }
             g_pt.counters.changed_runs += up.run_count;
             g_pt.counters.changed_pages++;
@@ -3288,7 +3300,7 @@ void gpu_page_tables_init() {
     g_pt.readback = create_buffer(D3D12_HEAP_TYPE_READBACK, GPU_TILE_SIZE, "page tables: readback");
     void* zeros = nullptr;
     if (FAILED(hr) || !g_pt.zeros || !g_pt.readback || FAILED(g_pt.zeros->Map(0, nullptr, &zeros)) ||
-        FAILED(g_pt.readback->Map(0, nullptr, (void**)&g_pt.readback_mapped))) {
+        FAILED(g_pt.readback->Map(0, nullptr, (void**)&g_pt.readback_mapped)) || !page_write_init(device)) {
         LOG_E("gpu", "cannot create the page tables' buffers (0x%08lx)", (unsigned long)hr);
         return;
     }
