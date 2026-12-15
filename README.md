@@ -15,7 +15,7 @@ sludgemu runs Xbox Series X|S code directly on an x64 CPU. It reimplements conso
 
 ## Getting started
 
-You need **Windows 10 or 11 (x64)**, an **x86-64-v3 CPU** (including AVX2) and a **Direct3D 12 GPU** with feature level 12_1, Shader Model 6.6, mesh shaders and enhanced barriers.
+You need **Windows 10 or 11 (x64)**, an **x86-64-v3 CPU** (including AVX2) and a **Direct3D 12 GPU** with feature level 12_1, Shader Model 6.6, mesh shaders, and enhanced barriers.
 
 This repository includes no games or Microsoft GDK code or headers. Use only your own legally obtained, decrypted packages from trusted sources. Title code runs directly in the emulator process, not in a sandbox.
 
@@ -78,7 +78,7 @@ The solution is `build\vs2026\sludgemu.slnx`. Both executables are in `build\vs2
 
 ## Contributing
 
-**Bug reports:** Include the commit, reproduction steps, expected and actual behavior, Windows version, CPU, RAM, GPU, driver and console model. Run with `--console --log-level=debug` and share only relevant, redacted excerpts from `sludgemu.log`.
+**Bug reports:** Include the commit, reproduction steps, expected and actual behavior, Windows version, CPU, RAM, GPU, driver, and console model. Run with `--console --log-level=debug` and share only relevant, redacted excerpts from `sludgemu.log`.
 
 **Pull requests:** Follow [`.clang-format`](.clang-format) for C++ changes, add focused tests and describe how you verified the change. For graphics changes, include a comparison you have permission to share.
 
