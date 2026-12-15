@@ -74,11 +74,19 @@ void cs_flush(uint t : SV_GroupIndex, uint3 group : SV_GroupID) {
         GroupMemoryBarrierWithGroupSync(); // every thread has its bits before the next part's take
         uint at = part * 4096 + t * 16;
         uint snap = slot * SNAPSHOT_BYTES + at;
-        [unroll] for (uint k = 0; k < 4; k++) {
-            if ((bits >> k) & 1) {
-                uint v = tile.Load(at + k * 4);
-                mem.Store(at + k * 4, v);
-                snapshots.Store(snap + k * 4, v);
+        if (bits == 15) {
+            // All four written (the usual case: GPU work rewrites whole buffers): one 16-byte store, which
+            // reaches title memory as part of a full burst rather than as four separate writes.
+            uint4 v = tile.Load4(at);
+            mem.Store4(at, v);
+            snapshots.Store4(snap, v);
+        } else if (bits != 0) {
+            [unroll] for (uint k = 0; k < 4; k++) {
+                if ((bits >> k) & 1) {
+                    uint v = tile.Load(at + k * 4);
+                    mem.Store(at + k * 4, v);
+                    snapshots.Store(snap + k * 4, v);
+                }
             }
         }
     }
