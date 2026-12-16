@@ -219,7 +219,6 @@ static const char* const k_stat_names[PROF_STAT_COUNT] = {
     "queue_lock",
     "backlog_run",
     "texture_upload",
-    "target_prelude",
     "d3d_exec",
     "gpu_collect",
     "submit_lock",

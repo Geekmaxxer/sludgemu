@@ -153,8 +153,6 @@ add_executable(sludgemu WIN32
     hle/d3d12/target_tiles.cpp
     hle/d3d12/target_readback.h
     hle/d3d12/target_readback.cpp
-    hle/d3d12/target_writes.h
-    hle/d3d12/target_writes.cpp
     hle/d3d12/placed_targets.h
     hle/d3d12/placed_targets.cpp
     hle/d3d12/views.h

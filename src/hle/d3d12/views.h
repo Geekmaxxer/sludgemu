@@ -4,17 +4,17 @@
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/target_tiles.h"
 
-// The desktop format and sample count of the render target or depth view in a console slot, and what it
-// writes: target texture `target` (target_tiles_id; 0: none that shares tiles), subresources `range`;
-// nothing at all when `read_only` (a depth view with writes off).
+// The desktop format and sample count of the render target or depth view in a console slot, and its
+// target texture `target` (target_tiles_id; 0: none that shares tiles).
 struct TargetViewInfo {
     u32 format;
     u32 samples;
     u32 target;
-    TargetRange range;
-    bool read_only;
 };
 bool view_target_info(u64 console_handle, TargetViewInfo* out);
+// Before a clear of the render target or depth view in a console slot: its target texture is in use
+// (target_tiles_touch).
+void view_target_touch(u64 console_handle);
 
 // Device entries that write descriptors (views.cpp). Resources arrive as console objects.
 

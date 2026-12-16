@@ -45,7 +45,6 @@ struct TargetTexture {
     bool resolved;               // resolved once: its keys are known
     u32 id;
     u64 klass;
-    bool writer;
     TargetRegion* regions;
     u64* keys;  // per tile: what names it (SHARED_TILE_PRIVATE: its own)
     u32* tiles; // per tile: the pool tile, or GPU_NO_TILE (no VRAM for it: reads zero)
@@ -703,8 +702,7 @@ bool target_tiles_add(ConsoleResource* r, ID3D12Resource* texture, const D3D12_R
     t->layout = layout;
     // Only render target and depth textures have metadata a discard initializes.
     const u32 written = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-    t->writer = (desc.Flags & written) != 0;
-    t->initialized = !t->writer;
+    t->initialized = (desc.Flags & written) == 0;
     t->klass = target_texture_class(desc, t->mips, t->start);
     AcquireSRWLockExclusive(&g_targets.lock);
     // Ids 0 and 1 aren't keys of the id map (and 0 means none).
@@ -758,22 +756,6 @@ void target_tiles_touch(const ConsoleResource* r) {
     if (t && !t->active)
         activate_locked(t);
     ReleaseSRWLockExclusive(&g_targets.lock);
-}
-
-u32 target_tiles_touch_and_id(const ConsoleResource* r) {
-    TargetTexture* t = r ? *(TargetTexture* const volatile*)&r->target : nullptr;
-    if (!t)
-        return 0;
-    if (!t->active) {
-        AcquireSRWLockExclusive(&g_targets.lock);
-        t = r->target;
-        if (t && !t->active)
-            activate_locked(t);
-        u32 id = t ? t->id : 0;
-        ReleaseSRWLockExclusive(&g_targets.lock);
-        return id;
-    }
-    return t->id;
 }
 
 static TargetTexture* find_live(u32 id);
@@ -947,7 +929,7 @@ void target_tiles_submit() {
     }
 }
 
-// --- activation --------------------------------------------------------------------------------------
+// --- ids ---------------------------------------------------------------------------------------------
 
 // The live texture of `id`, or nullptr. Lock held.
 static TargetTexture* find_live(u32 id) {
@@ -959,52 +941,6 @@ u32 target_tiles_id(const ConsoleResource* r) {
     // The title holds the resource, so its texture isn't removed meanwhile; the id never changes.
     const TargetTexture* t = r->target;
     return t ? t->id : 0;
-}
-
-// Since resolve() keys every shared tile by class_key(frame_key, klass), textures of different classes
-// never share a live pool tile and cross-class metadata activation is never needed.
-
-bool target_tiles_info(u32 id, TargetInfo* out) {
-    if (!TryAcquireSRWLockShared(&g_targets.lock)) {
-        out->writer = true;
-        out->aliased = false;
-        return true;
-    }
-    TargetTexture* t = find_live(id);
-    if (t) {
-        out->writer = t->writer;
-        out->aliased = false;
-    }
-    ReleaseSRWLockShared(&g_targets.lock);
-    return t != nullptr;
-}
-
-bool target_tiles_overlap(u32 a, const TargetRange& ra, u32 b, const TargetRange& rb) {
-    (void)a;
-    (void)ra;
-    (void)b;
-    (void)rb;
-    return false;
-}
-
-u32 target_tiles_activation(const TargetWrite& wr, bool foreign_only, u32* next, D3D12_TEXTURE_BARRIER* out,
-                            u32 max) {
-    (void)wr;
-    (void)foreign_only;
-    (void)next;
-    (void)out;
-    (void)max;
-    return 0;
-}
-
-void target_tiles_written(const TargetWrite* writes, u32 count) {
-    (void)writes;
-    (void)count;
-}
-
-void target_tiles_count(TargetCounter counter, u32 n) {
-    (void)counter;
-    (void)n;
 }
 
 void target_tiles_usage(TargetTileUsage* out) {

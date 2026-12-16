@@ -1294,14 +1294,6 @@ bool list_split(ConsoleCommandList* self, ListSyncKind sync, ID3D12Fence* fence,
     return split(self, between);
 }
 
-bool list_split_targets(ConsoleCommandList* self) {
-    if (!self->recording)
-        return false;
-    ListSegment between = {};
-    between.sync = LIST_SYNC_TARGETS;
-    return split(self, between);
-}
-
 bool list_split_deferred(ConsoleCommandList* self, DeferredDispatch* work) {
     if (!self->recording) {
         deferred_dispatch_release(work);
@@ -1341,7 +1333,6 @@ static void list_destroy(void* object) {
     free(self->tables);
     free(self->built_structures);
     free(self->bundle_pt_pins);
-    list_targets_free(self);
 }
 
 static D3D12_COMMAND_LIST_TYPE WINAPI list_get_type(ConsoleCommandList* self) {
@@ -1487,7 +1478,6 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
         memset(self->root_page_cache, 0, sizeof(self->root_page_cache));
         self->root_page_gen = 1;
     }
-    list_targets_reset(self);
     list_end_indirect_batch(self); // its table was in the last recording's allocator memory
     self->allocator = allocator;
     HRESULT hr = begin_segment(self, 0);
@@ -1914,7 +1904,6 @@ static void WINAPI list_om_set_render_targets(ConsoleCommandList* self, UINT cou
     memset(&o, 0, sizeof(o));
     o.render_target_count = (u8)count;
     o.sample_count = 1;
-    s.targets_pending = 0;
     for (UINT i = 0; i < count; i++) {
         u64 handle = single_range ? targets[0].ptr + i * CONSOLE_DESCRIPTOR_SIZE_RTV : targets[i].ptr;
         TargetViewInfo info;
@@ -1965,7 +1954,7 @@ static void WINAPI list_begin_render_pass(ConsoleCommandList* self, UINT count,
         D3D12_CPU_DESCRIPTOR_HANDLE d;
         if (targets[i].BeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR &&
             list_cpu_descriptor(targets[i].cpuDescriptor.ptr, 1, &d)) {
-            list_targets_clear(self, targets[i].cpuDescriptor.ptr, false);
+            view_target_touch(targets[i].cpuDescriptor.ptr);
             self->desktop->ClearRenderTargetView(d, targets[i].BeginningAccess.Clear.ClearValue.Color, 0,
                                                  nullptr);
         }
@@ -1979,7 +1968,7 @@ static void WINAPI list_begin_render_pass(ConsoleCommandList* self, UINT count,
             clear |= D3D12_CLEAR_FLAG_STENCIL;
         D3D12_CPU_DESCRIPTOR_HANDLE d;
         if (clear && list_cpu_descriptor(depth->cpuDescriptor.ptr, 1, &d)) {
-            list_targets_clear(self, depth->cpuDescriptor.ptr, true);
+            view_target_touch(depth->cpuDescriptor.ptr);
             self->desktop->ClearDepthStencilView(
                 d, (D3D12_CLEAR_FLAGS)clear, depth->DepthBeginningAccess.Clear.ClearValue.DepthStencil.Depth,
                 depth->StencilBeginningAccess.Clear.ClearValue.DepthStencil.Stencil, 0, nullptr);

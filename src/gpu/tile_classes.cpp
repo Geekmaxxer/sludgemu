@@ -3,7 +3,6 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
-#include <xmmintrin.h>
 
 #define KEY_EMPTY   0ull
 #define KEY_REMOVED 1ull
@@ -157,78 +156,4 @@ void tile_class_erase(TileClassMap* m, u64 key, u64 klass) {
 void tile_class_map_free(TileClassMap* m) {
     free(m->entries);
     memset(m, 0, sizeof(*m));
-}
-
-// --- holders -----------------------------------------------------------------------------------------
-//
-// (key, class) counts the textures of the class holding the tile; (key, 0) counts all of them.
-
-bool tile_holder_add(TileClassMap* m, u64 key, u64 klass) {
-    u64* total = tile_class_get(m, key, 0);
-    if (!total)
-        return false;
-    TileClassEntry* before = m->entries;
-    u64* count = tile_class_get(m, key, klass);
-    if (m->entries != before)
-        total = tile_find_zero(m, key); // making room for `count` moved `total`
-    if (!count) {
-        if (!*total)
-            tile_class_erase(m, key, 0);
-        return false;
-    }
-    ++*total;
-    ++*count;
-    return true;
-}
-
-void tile_holder_remove(TileClassMap* m, u64 key, u64 klass) {
-    u64* count = tile_class_find(m, key, klass);
-    if (!count) // its hold wasn't counted (out of memory then)
-        return;
-    if (--*count == 0)
-        tile_class_erase(m, key, klass);
-    u64* total = tile_find_zero(m, key);
-    if (total && --*total == 0)
-        tile_class_erase(m, key, 0);
-}
-
-bool tile_held_by_other(const TileClassMap* m, u64 key, u64 klass) {
-    const u64* total = tile_find_zero(m, key);
-    if (!total)
-        return false;
-    const u64* count = tile_class_find(m, key, klass);
-    return *total > (count ? *count : 0);
-}
-
-// --- owners ------------------------------------------------------------------------------------------
-//
-// (key, 0) holds the class.
-
-void tile_owner_set(TileClassMap* m, u64 key, u64 klass) {
-    if (u64* owner = tile_class_get(m, key, 0))
-        *owner = klass;
-    // (out of memory: the tile's owner stays unknown, as for one fresh from the pool)
-}
-
-u64 tile_owner(const TileClassMap* m, u64 key) {
-    const u64* owner = tile_find_zero(m, key);
-    return owner ? *owner : 0;
-}
-
-void tile_owner_clear(TileClassMap* m, u64 key) {
-    tile_class_erase(m, key, 0);
-}
-
-bool tile_owned_by_other(const TileClassMap* m, const u64* keys, u32 count, u64 klass) {
-    if (!m->capacity || !m->live)
-        return false;
-    u32 mask = m->capacity - 1;
-    for (u32 i = 0; i < count; i++) {
-        if (i + 4 < count && keys[i + 4] > KEY_REMOVED)
-            _mm_prefetch((const char*)&m->entries[slot_of_zero(keys[i + 4], mask)], _MM_HINT_T0);
-        u64 owner = tile_owner(m, keys[i]);
-        if (owner && owner != klass)
-            return true;
-    }
-    return false;
 }

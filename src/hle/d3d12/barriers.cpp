@@ -5,7 +5,6 @@
 #include <intrin.h>
 
 #include "hle/d3d12/depth_twins.h"
-#include "hle/d3d12/target_writes.h"
 #include "hle/d3d12/texture_sync.h"
 
 #include "common/log.h"
@@ -436,14 +435,10 @@ static void record_depth_stencil_copy(ConsoleCommandList* self, TwinCopy* t) {
     }
 }
 
-// Records the copy immediately after its entry barriers, then restores its final layouts. Activation
-// may split the list before the copy; it must not move later title barriers ahead of the copy.
+// Records the copy immediately after its entry barriers, then restores its final layouts.
 static void record_twin_copy(ConsoleCommandList* self, TwinCopy* t) {
     if (t->copy == DEPTH_TWIN_COPY_TO_DEPTH) {
-        TargetRange range = {t->range.first_mip, t->range.mip_count, t->range.first_slice, t->range.slice_count};
-        if (t->range.all)
-            range = {0, ~0u, 0, ~0u};
-        list_targets_layer_copy(self, t->r, range, D3D12_BARRIER_LAYOUT_COPY_DEST);
+        target_tiles_touch(t->r);
         depth_twins_count(DEPTH_TWIN_COPIES_TO_DEPTH);
     } else {
         depth_twins_count(DEPTH_TWIN_COPIES_TO_TWIN);
