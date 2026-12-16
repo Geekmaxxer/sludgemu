@@ -2142,106 +2142,6 @@ struct Upload {
     u16 upload_mask;  // 4 KiB sub-pages safe to upload (excludes already-taken GPU-written sub-pages)
 };
 
-struct WcCopyJob {
-    u8* dst;
-    const u8* src;
-};
-
-#define PT_COPY_WORKERS 3u
-#define PT_COPY_PAR_MIN 8u
-#define PT_COPY_CHUNK   2u
-
-static struct {
-    const WcCopyJob* jobs;
-    u32 count;
-    volatile LONG gen;
-    volatile LONG next;
-    volatile LONG done_workers;
-    u32 workers;
-} g_pt_copy;
-
-static Array<WcCopyJob> s_wc_jobs; // under the page tables lock
-
-static void pt_copy_run_jobs() {
-    const WcCopyJob* jobs = g_pt_copy.jobs;
-    u32 count = g_pt_copy.count;
-    bool ran = false;
-    for (;;) {
-        u32 i = (u32)InterlockedExchangeAdd(&g_pt_copy.next, (LONG)PT_COPY_CHUNK);
-        if (i >= count)
-            break;
-        u32 end = i + PT_COPY_CHUNK;
-        if (end > count)
-            end = count;
-        for (; i < end; i++)
-            mem_copy_wc_nofence(jobs[i].dst, jobs[i].src, GPU_TILE_SIZE);
-        ran = true;
-    }
-    if (ran)
-        mem_wc_fence();
-}
-
-static DWORD WINAPI pt_copy_worker_proc(void*) {
-    LONG seen = 0;
-    for (;;) {
-        LONG cur = InterlockedCompareExchange(&g_pt_copy.gen, 0, 0);
-        while (cur == seen) {
-            WaitOnAddress((void*)&g_pt_copy.gen, &seen, sizeof(seen), INFINITE);
-            cur = InterlockedCompareExchange(&g_pt_copy.gen, 0, 0);
-        }
-        seen = cur;
-        pt_copy_run_jobs();
-        if (InterlockedIncrement(&g_pt_copy.done_workers) == (LONG)g_pt_copy.workers)
-            WakeByAddressSingle((void*)&g_pt_copy.done_workers);
-    }
-}
-
-static void start_pt_copy_workers() {
-    u32 created = 0;
-    for (u32 i = 0; i < PT_COPY_WORKERS; i++) {
-        HANDLE t = CreateThread(nullptr, 0, pt_copy_worker_proc, nullptr, 0, nullptr);
-        if (t) {
-            SetThreadDescription(t, L"sludgemu pt copy");
-            CloseHandle(t);
-            created++;
-        }
-    }
-    g_pt_copy.workers = created;
-}
-
-static void run_wc_copy_jobs() {
-    u32 count = s_wc_jobs.count;
-    if (!count)
-        return;
-    if (count < PT_COPY_PAR_MIN || !g_pt_copy.workers) {
-        for (u32 i = 0; i < count; i++)
-            mem_copy_wc_nofence(s_wc_jobs.items[i].dst, s_wc_jobs.items[i].src, GPU_TILE_SIZE);
-        mem_wc_fence();
-        s_wc_jobs.count = 0;
-        return;
-    }
-    g_pt_copy.jobs = s_wc_jobs.items;
-    g_pt_copy.count = count;
-    g_pt_copy.next = 0;
-    g_pt_copy.done_workers = 0;
-    InterlockedIncrement(&g_pt_copy.gen);
-    WakeByAddressAll((void*)&g_pt_copy.gen);
-    pt_copy_run_jobs();
-    LONG target = (LONG)g_pt_copy.workers;
-    LONG done = InterlockedCompareExchange(&g_pt_copy.done_workers, 0, 0);
-    while (done < target) {
-        for (u32 spin = 0; spin < 256 && done < target; spin++) {
-            _mm_pause();
-            done = *(const volatile LONG*)&g_pt_copy.done_workers;
-        }
-        if (done < target) {
-            WaitOnAddress((void*)&g_pt_copy.done_workers, &done, sizeof(done), INFINITE);
-            done = InterlockedCompareExchange(&g_pt_copy.done_workers, 0, 0);
-        }
-    }
-    s_wc_jobs.count = 0;
-}
-
 struct WorkCandidate {
     Unit* u;
     u64 key;
@@ -2525,7 +2425,6 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
         *alloc_ticks += pt3 - pt2;
     bool recorded = false;
     bool used_wc = false;
-    s_wc_jobs.count = 0;
     ID3D12Resource* run_pool = nullptr;
     u64 run_dst = 0, run_src = 0, run_bytes = 0;
     auto flush_whole_run = [&]() {
@@ -2574,7 +2473,8 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
             continue;
         }
         if (up.host && staged) {
-            s_wc_jobs.push({g_pt.staging.mapped + at, up.host});
+            mem_copy_wc_nofence(g_pt.staging.mapped + at, up.host, GPU_TILE_SIZE);
+            used_wc = true;
             if (run_bytes && run_pool == pool && run_dst + run_bytes == dst && run_src + run_bytes == at) {
                 run_bytes += GPU_TILE_SIZE;
             } else {
@@ -2620,10 +2520,9 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
             list_unit(u, up.key);
         }
     }
-    flush_whole_run();
     if (used_wc)
         mem_wc_fence();
-    run_wc_copy_jobs();
+    flush_whole_run();
     if (copy_ticks)
         *copy_ticks += prof_now_qpc() - pt3;
     return recorded;
@@ -3644,7 +3543,6 @@ void gpu_page_tables_init() {
     g_pt_watch_inbox.capacity = g_pt_watch_inbox.items ? PT_WATCH_INBOX_MIN : 0;
     ReleaseSRWLockExclusive(&g_pt_watch_inbox.lock);
     grow_watch_drain_locked(PT_WATCH_INBOX_MIN); // nothing drains yet
-    start_pt_copy_workers();
     g_pt.live = true;
 }
 
