@@ -112,13 +112,14 @@ static void test_owners() {
 }
 
 static void test_target_view_touches() {
-    // SRV reads of a target texture always need its tiles mapped, whatever layout shows the view.
+    // SRV views record the target id so `target_tiles_touch_srv_id` checks whether same-class tiles
+    // already exist (deferring on Tier 2+ when none do).
     CHECK(target_tiles_view_touches(VIEW_KEY_SRV, true, false));
     CHECK(target_tiles_view_touches(VIEW_KEY_SRV, true, true));
-    // UAV writes need them too, except depth textures that lose UAV access (their views write twins).
+    // UAV writes activate immediately, except depth textures that lose UAV access (they write twins).
     CHECK(target_tiles_view_touches(VIEW_KEY_UAV, true, false));
     CHECK(!target_tiles_view_touches(VIEW_KEY_UAV, true, true));
-    // No target texture behind the view, or another kind: nothing to map.
+    // No target texture behind the view, or another kind: nothing to touch.
     CHECK(!target_tiles_view_touches(VIEW_KEY_SRV, false, false));
     CHECK(!target_tiles_view_touches(VIEW_KEY_UAV, false, false));
     CHECK(!target_tiles_view_touches(VIEW_KEY_SAMPLER, true, false));

@@ -132,8 +132,26 @@ static void test_keys_of_other_memory() {
     CHECK(mem_release(p));
 }
 
+// Presence lookup reports referenced and unreferenced-not-yet-dropped keys without altering refs.
+static void test_map_exists() {
+    SharedTileMap m = {};
+    u32 tile = 0;
+    CHECK(!shared_tile_exists(&m, 0x10000));
+    CHECK(shared_tile_insert(&m, 0x10000, 11));
+    CHECK(shared_tile_exists(&m, 0x10000));
+    CHECK(!shared_tile_exists(&m, 0x20000));
+    // Must not increment refcount: a single unref drops to zero references.
+    CHECK(shared_tile_unref(&m, 0x10000));
+    // Still present while awaiting shared_tile_drop.
+    CHECK(shared_tile_exists(&m, 0x10000));
+    CHECK(shared_tile_drop(&m, 0x10000, &tile) && tile == 11);
+    CHECK(!shared_tile_exists(&m, 0x10000));
+    shared_tile_map_free(&m);
+}
+
 void test_shared_tiles() {
     test_map_references();
+    test_map_exists();
     test_map_churn();
     test_keys_follow_frames();
     test_keys_of_other_memory();
