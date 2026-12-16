@@ -672,6 +672,7 @@ static void copy_to_placed_views(ConsoleCommandList* self, void* dst, const Plac
     ConsoleResource* r = (ConsoleResource*)dst;
     if (!r || r->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || !texture_sync_tracks(r->desc))
         return;
+    r = console_resource_backing(r);
     texture_sync_host_written(r);
     if (!r->texture || r->first_mip) // (the title's textures hold every mip)
         return;

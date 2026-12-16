@@ -435,6 +435,21 @@ static void test_placed_coarser_mip_reuse() {
                                                    .tile_size = tile}));
 }
 
+static void test_placed_resource_backing_sharing() {
+    // Canonical title-owned read-only texture (first_mip == 0, not placed_view, not alias, not host_written).
+    CHECK(placed_resource_can_share_backing(false, false, false, 0, true));
+    // Placed-view resources may be parked dormant and must never back title-owned placed resources.
+    CHECK(!placed_resource_can_share_backing(true, false, false, 0, true));
+    // Never chain aliases onto another alias.
+    CHECK(!placed_resource_can_share_backing(false, true, false, 0, true));
+    // Never share a host-written texture that new title memory supersedes.
+    CHECK(!placed_resource_can_share_backing(false, false, true, 0, true));
+    // Never share a mip-trimmed texture.
+    CHECK(!placed_resource_can_share_backing(false, false, false, 1, true));
+    // Mismatched description or swizzle must not share.
+    CHECK(!placed_resource_can_share_backing(false, false, false, 0, false));
+}
+
 void test_placed_targets() {
     test_cast_families();
     test_cast_lists();
@@ -443,4 +458,5 @@ void test_placed_targets() {
     test_srgb_uav_formats();
     test_placed_copies();
     test_placed_coarser_mip_reuse();
+    test_placed_resource_backing_sharing();
 }

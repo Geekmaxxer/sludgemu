@@ -1305,6 +1305,8 @@ void WINAPI device_create_shader_resource_view(ConsoleDevice* self, void* resour
         write_title_buffer_srv(slot, 0, *desc);
         return;
     }
+    if (r)
+        r = console_resource_backing(r);
     D3D12_SHADER_RESOURCE_VIEW_DESC d = desc ? *desc : whole_texture_srv(r->desc);
     // A view without a texture is a null descriptor, zeros.
     u32 bits[8] = {};
