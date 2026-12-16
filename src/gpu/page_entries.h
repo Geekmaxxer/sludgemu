@@ -396,3 +396,21 @@ inline void pt_pin_batch_note_acquired(PtPinBatch* b, u64 pbase, u64 pbytes, u32
     }
     b->entries[slot] = {pbase, pbytes, extra_credits};
 }
+
+// Whether pending unmapped-tile returns need flush_locked() now (either the in-flight readback
+// batch completed or no batch is in flight and the oldest return's retire point is reached).
+inline bool pt_returns_actionable(u32 return_count, u64 return_submission, u64 completed, bool ready) {
+    if (!return_count)
+        return false;
+    if (return_submission)
+        return completed >= return_submission;
+    return ready;
+}
+
+// Whether flush() must leave its shared-lock fast path and take g_pt.lock exclusively.
+// When `flush_watches` is false (later segments within one submission or backlog drain), concurrent
+// watch-end reports in g_pt_watch_inbox don't trigger a flush on their own: any taken page given
+// back by on_taken(), translation, remap, device write, or directory update sets `work_pending`.
+inline bool pt_flush_needed(bool flush_watches, bool watches_pending, bool work_pending, bool report_due) {
+    return work_pending || report_due || (flush_watches && watches_pending);
+}

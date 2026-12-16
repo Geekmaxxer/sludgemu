@@ -2872,9 +2872,15 @@ static void flush_locked() {
     g_pt.last_submission = number;
 }
 
+static bool returns_actionable() {
+    return pt_returns_actionable(g_pt.returns.count, g_pt.return_submission,
+                                 g_pt.return_submission ? gpu_queue_completed(g_pt.slot) : 0,
+                                 !g_pt.return_submission && returns_ready());
+}
+
 static bool work_pending() {
     return g_pt.work.count || g_pt.maps.count || g_pt.freed_tiles.count || g_pt.stale.count ||
-           g_pt.directory_pages.count || g_pt.returns.count || gpu_directory_pending() ||
+           g_pt.directory_pages.count || returns_actionable() || gpu_directory_pending() ||
            gpu_window_removed_pending();
 }
 
@@ -2978,7 +2984,7 @@ static void report(const Counters& now, const Counters& then, u64 ms, u32 snapsh
 
 // Flushes what is pending and returns the page table work submitted so far. Under the lock: another
 // thread's flush may hold what the caller's work needs and not be submitted yet.
-static u64 flush(bool poll = true) {
+static u64 flush(bool poll = true, bool flush_watches = true) {
     if (poll)
         mem_poll_device_writes(); // writes finished since go up now
     u64 now_ms = GetTickCount64();
@@ -2993,7 +2999,8 @@ static u64 flush(bool poll = true) {
     // read a stale last_submission before a concurrent flush finishes submitting.
     AcquireSRWLockShared(&g_pt.lock);
     u64 lock_ticks = lock_t0 ? (prof_now_qpc() - lock_t0) : 0;
-    if (!g_pt_watch_inbox.pending && !work_pending() && (now_ms - g_pt.report_ms < REPORT_MS)) {
+    if (!pt_flush_needed(flush_watches, g_pt_watch_inbox.pending != 0, work_pending(),
+                         now_ms - g_pt.report_ms >= REPORT_MS)) {
         u64 last = g_pt.last_submission;
         ReleaseSRWLockShared(&g_pt.lock);
         if (lock_t0)
@@ -3005,9 +3012,11 @@ static u64 flush(bool poll = true) {
     AcquireSRWLockExclusive(&g_pt.lock);
     if (lock_t0)
         lock_ticks += prof_now_qpc() - lock_t1;
-    drain_pt_watch_inbox_locked();
-    if (work_pending())
-        flush_locked();
+    if (flush_watches || work_pending()) {
+        drain_pt_watch_inbox_locked();
+        if (work_pending())
+            flush_locked();
+    }
     u64 last = g_pt.last_submission;
     if (now_ms - g_pt.report_ms >= REPORT_MS) {
         now = g_pt.counters;
@@ -3032,11 +3041,11 @@ static u64 flush(bool poll = true) {
     return last;
 }
 
-static void submit_queue(ID3D12CommandQueue* queue, bool poll) {
+static void submit_queue(ID3D12CommandQueue* queue, bool poll, bool flush_watches = true) {
     if (!g_pt.live)
         return;
     u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
-    u64 last = flush(poll);
+    u64 last = flush(poll, flush_watches);
     if (last)
         gpu_queue_wait_pt(queue, g_pt.fence, last);
     if (t0)
@@ -3044,11 +3053,15 @@ static void submit_queue(ID3D12CommandQueue* queue, bool poll) {
 }
 
 void gpu_page_tables_submit(ID3D12CommandQueue* queue) {
-    submit_queue(queue, true);
+    submit_queue(queue, true, true);
 }
 
 void gpu_page_tables_submit_polled(ID3D12CommandQueue* queue) {
-    submit_queue(queue, false);
+    submit_queue(queue, false, true);
+}
+
+void gpu_page_tables_submit_pending(ID3D12CommandQueue* queue) {
+    submit_queue(queue, false, false);
 }
 
 void gpu_page_tables_wait_submitted(ID3D12CommandQueue* queue) {

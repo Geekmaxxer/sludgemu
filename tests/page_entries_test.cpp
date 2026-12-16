@@ -793,6 +793,29 @@ static void test_pt_subpage_mask_4k() {
     CHECK(pt_subpage_mask_4k(page_va, page_va + PT_PAGE_SIZE, 64) == 0u);
 }
 
+static void test_flush_and_return_predicates() {
+    // pt_returns_actionable: empty -> false; in-flight submission -> waits for completion; no submission ->
+    // ready.
+    CHECK(!pt_returns_actionable(0, 0, 0, true));
+    CHECK(!pt_returns_actionable(0, 5, 10, true));
+    CHECK(!pt_returns_actionable(3, 10, 9, true));
+    CHECK(pt_returns_actionable(3, 10, 10, false));
+    CHECK(pt_returns_actionable(3, 10, 11, false));
+    CHECK(!pt_returns_actionable(3, 0, 0, false));
+    CHECK(pt_returns_actionable(3, 0, 0, true));
+
+    // pt_flush_needed: direct work or periodic report always flush; watch-only defers when flush_watches is
+    // false.
+    CHECK(!pt_flush_needed(true, false, false, false));
+    CHECK(!pt_flush_needed(false, false, false, false));
+    CHECK(pt_flush_needed(true, true, false, false));
+    CHECK(!pt_flush_needed(false, true, false, false));
+    CHECK(pt_flush_needed(false, false, true, false));
+    CHECK(pt_flush_needed(false, true, true, false));
+    CHECK(pt_flush_needed(false, false, false, true));
+    CHECK(pt_flush_needed(true, false, false, true));
+}
+
 void test_page_entries() {
     test_copyback_source();
     test_page_diff();
@@ -802,6 +825,7 @@ void test_page_entries() {
     test_pt_pin_cache_and_segment_bounds();
     test_pt_pin_batch();
     test_pt_subpage_mask_4k();
+    test_flush_and_return_predicates();
     test_counts_across_segments_and_aliases();
     test_moves_and_replacements();
     test_visit_geometry();
