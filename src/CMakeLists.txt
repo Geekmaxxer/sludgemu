@@ -174,6 +174,7 @@ add_executable(sludgemu WIN32
     hle/d3d12/barriers.cpp
     hle/d3d12/depth_twins.h
     hle/d3d12/depth_twins.cpp
+    hle/d3d12/counter_sync.h
     hle/d3d12/queue_backlog.h
     hle/d3d12/queue_backlog.cpp
     hle/d3d12/frame_pacing.h
