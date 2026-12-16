@@ -51,18 +51,23 @@ enum MemAuditOutcome : u32 {
 };
 
 #define MEM_AUDIT_REGISTRY_SLOTS 128
+#define MEM_AUDIT_SHARDS         16u
 struct MemAuditRange {
     u64 base; // 0 = empty slot
     u64 end;
     u32 kind;
     u64 va_generation; // ownership-history lifetime id of this registration
 };
+struct alignas(64) MemAuditShard {
+    volatile LONG64 cat[MEM_AUDIT_CATEGORY_COUNT];
+    volatile LONG64 cat_handled[MEM_AUDIT_CATEGORY_COUNT];
+    volatile LONG64 outcome[MEM_AUDIT_OUTCOME_COUNT];
+    volatile LONG64 outcome_handled[MEM_AUDIT_OUTCOME_COUNT];
+};
 static MemAuditRange g_audit_ranges[MEM_AUDIT_REGISTRY_SLOTS];
+static u32 g_audit_range_high;
 static SRWLOCK g_audit_range_lock = SRWLOCK_INIT;
-static volatile LONG64 g_audit_cat[MEM_AUDIT_CATEGORY_COUNT];
-static volatile LONG64 g_audit_cat_handled[MEM_AUDIT_CATEGORY_COUNT];
-static volatile LONG64 g_audit_outcome[MEM_AUDIT_OUTCOME_COUNT];
-static volatile LONG64 g_audit_outcome_handled[MEM_AUDIT_OUTCOME_COUNT];
+static MemAuditShard g_audit_shards[MEM_AUDIT_SHARDS];
 static volatile LONG64 g_audit_contended;
 static volatile LONG64 g_audit_decommit_bytes;
 static volatile LONG64 g_audit_decommit_count;
@@ -962,7 +967,7 @@ u32 mem_audit_classify(const void* addr) {
     }
     u64 at = (u64)p;
     u32 kind = MEM_AUDIT_OTHER;
-    for (u32 i = 0; i != MEM_AUDIT_REGISTRY_SLOTS; i++)
+    for (u32 i = 0; i < g_audit_range_high; i++)
         if (g_audit_ranges[i].base && at >= g_audit_ranges[i].base && g_audit_ranges[i].end > at) {
             kind = g_audit_ranges[i].kind;
             break;
@@ -987,6 +992,8 @@ bool mem_audit_register_range(const void* base, u64 size, u32 kind) {
             g_audit_ranges[i].end = (u64)base + size;
             g_audit_ranges[i].kind = kind;
             g_audit_ranges[i].va_generation = mem_va_next_generation();
+            if (i + 1 > g_audit_range_high)
+                g_audit_range_high = i + 1;
             mem_va_append(g_audit_ranges[i].va_generation, (u64)base, size,
                           kind == MEM_AUDIT_D3D_HEAP ? MEM_VA_CAT_D3D_HEAP : MEM_VA_CAT_STAGING_RING,
                           MEM_VA_RESERVE, 0);
@@ -1003,12 +1010,14 @@ bool mem_audit_register_range(const void* base, u64 size, u32 kind) {
 bool mem_audit_unregister_range(const void* base) {
     AcquireSRWLockExclusive(&g_audit_range_lock);
     bool done = false;
-    for (u32 i = 0; i != MEM_AUDIT_REGISTRY_SLOTS && !done; i++)
+    for (u32 i = 0; i < g_audit_range_high && !done; i++)
         if (g_audit_ranges[i].base == (u64)base) {
             u64 generation = g_audit_ranges[i].va_generation;
             u64 end = g_audit_ranges[i].end;
             u32 kind = g_audit_ranges[i].kind;
             g_audit_ranges[i] = {};
+            while (g_audit_range_high > 0 && !g_audit_ranges[g_audit_range_high - 1].base)
+                g_audit_range_high--;
             mem_va_append(generation, (u64)base, end - (u64)base,
                           kind == MEM_AUDIT_D3D_HEAP ? MEM_VA_CAT_D3D_HEAP : MEM_VA_CAT_STAGING_RING,
                           MEM_VA_RELEASE, 0);
@@ -1020,36 +1029,40 @@ bool mem_audit_unregister_range(const void* base) {
 
 // One category rule for every fault path: a fault settled in a placeholder or lazy range is CHUNK
 // (title physical memory), whatever claimed it; SECTION ranges are never CHUNK. Tracking returns
-// the range flags from its existing lookup, so early exits refine without a second lookup.
-static u32 mem_audit_refine_cat(u32 cat, u32 range_flags) {
-    if ((range_flags & (MEM_RANGE_PLACEHOLDER | MEM_RANGE_LAZY)) && !(range_flags & MEM_RANGE_SECTION))
-        return MEM_AUDIT_CHUNK;
-    return cat;
+// the range flags from its existing lookup, so early exits skip mem_audit_classify entirely on chunks.
+static inline bool mem_audit_flags_are_chunk(u32 range_flags) {
+    return (range_flags & (MEM_RANGE_PLACEHOLDER | MEM_RANGE_LAZY)) && !(range_flags & MEM_RANGE_SECTION);
 }
 
 static void mem_audit_note(u32 cat, u32 outcome, bool handled) {
-    InterlockedIncrement64(&g_audit_cat[cat]);
-    InterlockedIncrement64(&g_audit_outcome[outcome]);
+    u32 shard = ((GetCurrentThreadId() * 0x9E3779B1u) >> 28) & (MEM_AUDIT_SHARDS - 1);
+    MemAuditShard& s = g_audit_shards[shard];
+    InterlockedIncrement64(&s.cat[cat]);
+    InterlockedIncrement64(&s.outcome[outcome]);
     if (handled) {
-        InterlockedIncrement64(&g_audit_cat_handled[cat]);
-        InterlockedIncrement64(&g_audit_outcome_handled[outcome]);
+        InterlockedIncrement64(&s.cat_handled[cat]);
+        InterlockedIncrement64(&s.outcome_handled[outcome]);
     }
 }
 
 bool mem_audit_snapshot(MemAuditSnapshot* out, bool drain) {
     if (!out)
         return false;
-    for (u32 i = 0; i != MEM_AUDIT_CATEGORY_COUNT; i++) {
-        out->cat[i] = (u64)(drain ? InterlockedExchange64(&g_audit_cat[i], 0)
-                                  : InterlockedAdd64(&g_audit_cat[i], 0));
-        out->cat_handled[i] = (u64)(drain ? InterlockedExchange64(&g_audit_cat_handled[i], 0)
-                                          : InterlockedAdd64(&g_audit_cat_handled[i], 0));
-    }
-    for (u32 i = 0; i != MEM_AUDIT_OUTCOME_COUNT; i++) {
-        out->outcome[i] = (u64)(drain ? InterlockedExchange64(&g_audit_outcome[i], 0)
-                                      : InterlockedAdd64(&g_audit_outcome[i], 0));
-        out->outcome_handled[i] = (u64)(drain ? InterlockedExchange64(&g_audit_outcome_handled[i], 0)
-                                              : InterlockedAdd64(&g_audit_outcome_handled[i], 0));
+    *out = {};
+    for (u32 sh = 0; sh < MEM_AUDIT_SHARDS; sh++) {
+        MemAuditShard& s = g_audit_shards[sh];
+        for (u32 i = 0; i != MEM_AUDIT_CATEGORY_COUNT; i++) {
+            out->cat[i] +=
+                (u64)(drain ? InterlockedExchange64(&s.cat[i], 0) : InterlockedAdd64(&s.cat[i], 0));
+            out->cat_handled[i] += (u64)(drain ? InterlockedExchange64(&s.cat_handled[i], 0)
+                                               : InterlockedAdd64(&s.cat_handled[i], 0));
+        }
+        for (u32 i = 0; i != MEM_AUDIT_OUTCOME_COUNT; i++) {
+            out->outcome[i] +=
+                (u64)(drain ? InterlockedExchange64(&s.outcome[i], 0) : InterlockedAdd64(&s.outcome[i], 0));
+            out->outcome_handled[i] += (u64)(drain ? InterlockedExchange64(&s.outcome_handled[i], 0)
+                                                   : InterlockedAdd64(&s.outcome_handled[i], 0));
+        }
     }
     out->contended = (u64)(drain ? InterlockedExchange64(&g_audit_contended, 0)
                                  : InterlockedAdd64(&g_audit_contended, 0));
@@ -1115,17 +1128,8 @@ void mem_audit_report_if_due(bool force) {
             ring_reg += bytes;
     }
     ReleaseSRWLockShared(&g_audit_range_lock);
-    LONG64 cat[MEM_AUDIT_CATEGORY_COUNT], cath[MEM_AUDIT_CATEGORY_COUNT];
-    LONG64 outc[MEM_AUDIT_OUTCOME_COUNT], outh[MEM_AUDIT_OUTCOME_COUNT];
-    for (u32 i = 0; i != MEM_AUDIT_CATEGORY_COUNT; i++) {
-        cat[i] = InterlockedExchange64(&g_audit_cat[i], 0);
-        cath[i] = InterlockedExchange64(&g_audit_cat_handled[i], 0);
-    }
-    for (u32 i = 0; i != MEM_AUDIT_OUTCOME_COUNT; i++) {
-        outc[i] = InterlockedExchange64(&g_audit_outcome[i], 0);
-        outh[i] = InterlockedExchange64(&g_audit_outcome_handled[i], 0);
-    }
-    LONG64 contended = InterlockedExchange64(&g_audit_contended, 0);
+    MemAuditSnapshot snap = {};
+    mem_audit_snapshot(&snap, true);
     LOG_I("memory",
           "audit(+%llums since last, submit-driven cadence): chunks created=%u (+%u) committed=%lluMiB "
           "bound=%lluMiB (+%lldMiB); guest placeholder "
@@ -1141,10 +1145,13 @@ void mem_audit_report_if_due(bool force) {
           (u64)g_audit_release_bytes / MiB(1), g_audit_release_count);
     LOG_I("memory",
           "audit faults(10s) cat[chunk,heap,ring,other] outcome[pending,lazy,allowed,tracked,unclaimed]: "
-          "chunk=%lld/%lld heap=%lld/%lld ring=%lld/%lld other=%lld/%lld contended=%lld; "
-          "pending=%lld/%lld lazy=%lld/%lld allowed=%lld/%lld tracked=%lld/%lld unclaimed=%lld/%lld",
-          cat[0], cath[0], cat[1], cath[1], cat[2], cath[2], cat[3], cath[3], contended,
-          outc[0], outh[0], outc[1], outh[1], outc[2], outh[2], outc[3], outh[3], outc[4], outh[4]);
+          "chunk=%llu/%llu heap=%llu/%llu ring=%llu/%llu other=%llu/%llu contended=%llu; "
+          "pending=%llu/%llu lazy=%llu/%llu allowed=%llu/%llu tracked=%llu/%llu unclaimed=%llu/%llu",
+          snap.cat[0], snap.cat_handled[0], snap.cat[1], snap.cat_handled[1], snap.cat[2],
+          snap.cat_handled[2], snap.cat[3], snap.cat_handled[3], snap.contended, snap.outcome[0],
+          snap.outcome_handled[0], snap.outcome[1], snap.outcome_handled[1], snap.outcome[2],
+          snap.outcome_handled[2], snap.outcome[3], snap.outcome_handled[3], snap.outcome[4],
+          snap.outcome_handled[4]);
     // Changed per-chunk rows only (bounded: at most chunk_count lines, only when state moved).
     // Chunks have no release/decommit path by design, so release/decommit per chunk is always zero;
     // frame frees appear as boundNow drops.
@@ -3189,7 +3196,16 @@ bool access_allowed(const void* addr, ULONG_PTR access) {
 // access retried again and again is one nobody claims (a fault that would otherwise loop forever).
 #define MAX_RETRIES 64
 
+static volatile long g_retry_seen = 0;
+
+static inline void clear_retry_state() {
+    if (g_retry_seen && g_retry_address.get())
+        g_retry_address.set(0);
+}
+
 static bool retry_allowed(u64 addr) {
+    if (!g_retry_seen)
+        g_retry_seen = 1;
     if (g_retry_address.get() != addr) {
         g_retry_address.set(addr);
         g_retry_count.set(0);
@@ -3215,21 +3231,22 @@ static LONG access_fault(EXCEPTION_POINTERS* ep) {
     const u8* addr = (const u8*)e->ExceptionInformation[1];
     ULONG_PTR access = e->ExceptionInformation[0];
     u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
-    u32 audit_cat = mem_audit_classify(addr);
     u32 track_flags = 0;
     if (access == 1) {
         bool was_taken = false;
         if (tracking_write_fault(ep, (u64)addr, &was_taken, &track_flags)) {
-            mem_audit_note(mem_audit_refine_cat(audit_cat, track_flags), MEM_AUDIT_TRACKED, true);
-            g_retry_address.set(0); // claimed: retries start over
+            u32 eff_cat = mem_audit_flags_are_chunk(track_flags) ? MEM_AUDIT_CHUNK : mem_audit_classify(addr);
+            mem_audit_note(eff_cat, MEM_AUDIT_TRACKED, true);
+            clear_retry_state(); // claimed: retries start over
             if (t0)
                 prof_add_batch(was_taken ? PROF_VEH_ACCESS_FAULT : PROF_VEH_WRITE_FAULT, 1,
                                prof_qpc_to_us(prof_now_qpc() - t0));
             return EXCEPTION_CONTINUE_EXECUTION;
         }
     } else if (tracking_access_fault((u64)addr, &track_flags)) {
-        mem_audit_note(mem_audit_refine_cat(audit_cat, track_flags), MEM_AUDIT_TRACKED, true);
-        g_retry_address.set(0); // claimed: retries start over
+        u32 eff_cat = mem_audit_flags_are_chunk(track_flags) ? MEM_AUDIT_CHUNK : mem_audit_classify(addr);
+        mem_audit_note(eff_cat, MEM_AUDIT_TRACKED, true);
+        clear_retry_state(); // claimed: retries start over
         if (t0)
             prof_add_batch(PROF_VEH_ACCESS_FAULT, 1, prof_qpc_to_us(prof_now_qpc() - t0));
         return EXCEPTION_CONTINUE_EXECUTION;
@@ -3239,7 +3256,7 @@ static LONG access_fault(EXCEPTION_POINTERS* ep) {
     bool in_range = find_range_locked(addr) != nullptr;
     ReleaseSRWLockShared(&g_mem.range_lock);
     if (!in_range) {
-        mem_audit_note(audit_cat, MEM_AUDIT_UNCLAIMED, false);
+        mem_audit_note(mem_audit_classify(addr), MEM_AUDIT_UNCLAIMED, false);
         return EXCEPTION_CONTINUE_SEARCH;
     }
     AcquireSRWLockExclusive(&g_mem.range_lock);
@@ -3258,7 +3275,7 @@ static LONG access_fault(EXCEPTION_POINTERS* ep) {
     // again). A few retries in a row on one address mean nobody claims it.
     bool allowed = !backed && s && access_allowed(addr, access);
     bool tracked = !backed && !allowed && s && tracking_protects_access(s, (u64)addr, access == 1);
-    u32 audit_eff_cat = mem_audit_refine_cat(audit_cat, s ? s->info.flags : 0);
+    u32 ex_flags = s ? s->info.flags : 0;
     u32 audit_outcome = MEM_AUDIT_UNCLAIMED;
     if (backed && s && (s->info.flags & MEM_RANGE_LAZY) && !(s->info.flags & MEM_RANGE_PLACEHOLDER))
         audit_outcome = MEM_AUDIT_LAZY_COMMIT;
@@ -3269,12 +3286,13 @@ static LONG access_fault(EXCEPTION_POINTERS* ep) {
     else if (tracked)
         audit_outcome = MEM_AUDIT_TRACKED;
     ReleaseSRWLockExclusive(&g_mem.range_lock);
+    u32 audit_eff_cat = mem_audit_flags_are_chunk(ex_flags) ? MEM_AUDIT_CHUNK : mem_audit_classify(addr);
     // A retry the page allows can't fault again by itself; one tracking protects against faults again
     // and is claimed then, unless tracking keeps declining it: only those count.
     bool retry = backed || allowed || (tracked && retry_allowed((u64)addr));
     mem_audit_note(audit_eff_cat, audit_outcome, retry);
     if (backed || allowed)
-        g_retry_address.set(0);
+        clear_retry_state();
     if (!retry && s && access == 1)
         tracking_describe_write_fault((u64)addr);
     if (t0 && retry)
