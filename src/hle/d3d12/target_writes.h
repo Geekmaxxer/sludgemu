@@ -84,6 +84,7 @@ void list_targets_layer_copy(ConsoleCommandList* list, const ConsoleResource* ds
 // Notes the desktop layout a barrier leaves a target texture in, for later copies into it.
 void list_targets_note_layout(ConsoleCommandList* list, const ConsoleResource* r,
                               D3D12_BARRIER_LAYOUT layout);
+void list_targets_note_layout_id(ConsoleCommandList* list, u32 target, D3D12_BARRIER_LAYOUT layout);
 
 // --- submission ------------------------------------------------------------------------------------
 

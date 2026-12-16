@@ -296,20 +296,25 @@ void list_targets_layer_copy(ConsoleCommandList* self, const ConsoleResource* r,
 }
 
 // Notes the layout a barrier leaves a target texture in.
-void list_targets_note_layout(ConsoleCommandList* self, const ConsoleResource* r,
-                              D3D12_BARRIER_LAYOUT layout) {
-    u32 target = target_tiles_id(r);
-    if (!target)
+void list_targets_note_layout_id(ConsoleCommandList* self, u32 target, D3D12_BARRIER_LAYOUT layout) {
+    if (!target || self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE)
         return;
-    for (u32 i = 0; i < self->target_layout_count; i++) {
-        if (self->target_layouts[i].target == target) {
-            self->target_layouts[i].layout = layout;
+    u32 n = self->target_layout_count;
+    TargetLayout* layouts = self->target_layouts;
+    for (u32 i = n; i > 0; i--) {
+        if (layouts[i - 1].target == target) {
+            layouts[i - 1].layout = layout;
             return;
         }
     }
     if (make_room((void**)&self->target_layouts, self->target_layout_count, &self->target_layout_capacity,
                   sizeof(TargetLayout)))
         self->target_layouts[self->target_layout_count++] = {target, layout};
+}
+
+void list_targets_note_layout(ConsoleCommandList* self, const ConsoleResource* r,
+                              D3D12_BARRIER_LAYOUT layout) {
+    list_targets_note_layout_id(self, target_tiles_id(r), layout);
 }
 
 // --- submission ------------------------------------------------------------------------------------

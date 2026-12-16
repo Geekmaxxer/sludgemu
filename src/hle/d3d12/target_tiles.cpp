@@ -802,6 +802,22 @@ void target_tiles_touch(const ConsoleResource* r) {
     ReleaseSRWLockExclusive(&g_targets.lock);
 }
 
+u32 target_tiles_touch_and_id(const ConsoleResource* r) {
+    TargetTexture* t = r ? *(TargetTexture* const volatile*)&r->target : nullptr;
+    if (!t)
+        return 0;
+    if (!t->active) {
+        AcquireSRWLockExclusive(&g_targets.lock);
+        t = r->target;
+        if (t && !t->active)
+            activate_locked(t);
+        u32 id = t ? t->id : 0;
+        ReleaseSRWLockExclusive(&g_targets.lock);
+        return id;
+    }
+    return t->id;
+}
+
 static TargetTexture* find_live(u32 id);
 
 void target_tiles_touch_id(u32 id) {

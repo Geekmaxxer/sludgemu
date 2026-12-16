@@ -47,6 +47,8 @@ bool target_tiles_add(ConsoleResource* r, ID3D12Resource* texture, const D3D12_R
 // Marks `r` (or target texture `id`) as used so its tiles are resolved and mapped before the next
 // submission; also activates untouched same-class siblings at the same address. Lock-free once active.
 void target_tiles_touch(const ConsoleResource* r);
+// Combined touch + target_tiles_id(r) for barrier hot paths (lock-free once active).
+u32 target_tiles_touch_and_id(const ConsoleResource* r);
 void target_tiles_touch_id(u32 id);
 // SRV view show for target texture `id`: activates only if Tier 2+ NULL-tile zero reads aren't
 // supported or a same-class shared tile already exists under its pages (otherwise leaves it unmapped
