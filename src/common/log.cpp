@@ -78,7 +78,7 @@ bool log_enabled(LogLevel level) {
 }
 
 bool log_once_flag(volatile long* flag) {
-    return InterlockedExchange(flag, 1) == 0;
+    return *flag == 0 && InterlockedExchange(flag, 1) == 0;
 }
 
 static volatile long g_error_count = 0;
