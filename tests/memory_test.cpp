@@ -4034,6 +4034,195 @@ static void test_tracking_coalesce_and_index() {
     CHECK(log_error_count() == errors_before);
 }
 
+struct RaceStormCtx {
+    u8* base;
+    u32 page_count;
+    u32 id;
+    volatile long* stop;
+    volatile LONG64* writes;
+};
+
+static DWORD WINAPI race_storm_writer(void* arg) {
+    RaceStormCtx* c = (RaceStormCtx*)arg;
+    u32 iter = 0;
+    while (*(const volatile long*)c->stop == 0) {
+        u32 p = (iter + c->id) % c->page_count;
+        u32 off = (c->id * 64u) + ((iter & 15u) * 256u);
+        *(volatile u32*)(c->base + (u64)p * PAGE + off) = iter ^ (c->id << 24);
+        iter++;
+    }
+    InterlockedAdd64(c->writes, (LONG64)iter);
+    return 0;
+}
+
+static volatile u64 g_test_unclaimed_page = 0;
+static volatile long g_test_unclaimed_hits = 0;
+
+static LONG CALLBACK test_unclaimed_veh(EXCEPTION_POINTERS* ep) {
+    const EXCEPTION_RECORD* e = ep->ExceptionRecord;
+    if (e->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && e->NumberParameters >= 2) {
+        u64 page = (u64)e->ExceptionInformation[1] & ~(u64)(4096u - 1u);
+        if (page && page == g_test_unclaimed_page) {
+            DWORD old = 0;
+            VirtualProtect((void*)page, 4096u, PAGE_READWRITE, &old);
+            InterlockedIncrement(&g_test_unclaimed_hits);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void test_tracking_race_fastpath() {
+    const u32 kClientA = 0x52414331u;
+    const u32 kClientB = 0x52414332u;
+    u32 errors_before = log_error_count();
+
+    // 1. Multi-page 64 KiB aligned count_span / sync_stripe_run_locked across virtual + aliased
+    // placeholder ranges (spanning multiple 64 KiB stripes and mixed-count sub-pages).
+    {
+        MemAddressLimits limits = {};
+        const u64 bytes = 8 * PAGE; // 512 KiB = 8 x 64 KiB stripes
+        u8* vbuf = (u8*)mem_alloc_virtual(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, limits,
+                                          MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS, 0);
+        CHECK(vbuf != nullptr);
+        if (vbuf) {
+            mem_prepare(vbuf, bytes);
+            memset(vbuf, 0, bytes);
+            // Whole 512 KiB uniform 0 -> 1 -> 0 path, plus mixed partial sub-page in middle.
+            mem_watch_writes(vbuf, bytes, kClientA);
+            mem_watch_writes(vbuf + 3 * PAGE + 4096, 8192, kClientB);
+            for (u32 p = 0; p < 8; p++)
+                CHECK(!page_writable(vbuf + (u64)p * PAGE));
+            mem_unwatch_writes(vbuf, bytes, kClientA);
+            for (u32 p = 0; p < 8; p++) {
+                CHECK(page_writable(vbuf + (u64)p * PAGE));
+            }
+            CHECK(!page_writable(vbuf + 3 * PAGE + 4096));
+            CHECK(!page_writable(vbuf + 3 * PAGE + 8192));
+            CHECK(page_writable(vbuf + 3 * PAGE + 12288));
+            *(volatile u32*)(vbuf + 3 * PAGE + 4096) = 1u;
+            CHECK(page_writable(vbuf + 3 * PAGE + 4096));
+            CHECK(mem_release(vbuf));
+        }
+
+        u64 pfns[8] = {};
+        CHECK(mem_physical_alloc(8, pfns));
+        u8* a = (u8*)mem_reserve_placeholder(bytes, limits, MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS,
+                                             PAGE_READWRITE, 0);
+        u8* b = (u8*)mem_reserve_placeholder(bytes, limits, MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS,
+                                             PAGE_READWRITE, 0);
+        CHECK(a != nullptr && b != nullptr);
+        if (a && b) {
+            CHECK(mem_map_physical(a, 8, pfns));
+            CHECK(mem_map_physical(b, 8, pfns));
+            for (u32 p = 0; p < 8; p++)
+                *(volatile u32*)(a + (u64)p * PAGE) = p;
+            mem_watch_writes(a, bytes, kClientA);
+            for (u32 p = 0; p < 8; p++) {
+                CHECK(!page_writable(a + (u64)p * PAGE));
+                CHECK(!page_writable(b + (u64)p * PAGE));
+            }
+            *(volatile u32*)(b + 5 * PAGE) = 0x77u;
+            for (u32 p = 0; p < 8; p++) {
+                CHECK(page_writable(a + (u64)p * PAGE));
+                CHECK(page_writable(b + (u64)p * PAGE));
+            }
+            CHECK(mem_release(b));
+            CHECK(mem_release(a));
+        }
+        mem_physical_free(8, pfns);
+    }
+
+    // 2. High-contention multi-thread need_race_check storm: 4 writers hammer the same 4 x 64 KiB
+    // placeholder pages while the main thread repeatedly re-arms watches across them.
+    {
+        MemAddressLimits limits = {};
+        const u32 n_pages = 4;
+        u64 pfns[n_pages] = {};
+        CHECK(mem_physical_alloc(n_pages, pfns));
+        u8* ph = (u8*)mem_reserve_placeholder((u64)n_pages * PAGE, limits,
+                                              MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS, PAGE_READWRITE, 0);
+        CHECK(ph != nullptr);
+        if (ph) {
+            CHECK(mem_map_physical(ph, n_pages, pfns));
+            for (u32 p = 0; p < n_pages; p++)
+                *(volatile u32*)(ph + (u64)p * PAGE) = 0;
+
+            volatile long stop = 0;
+            volatile LONG64 total_writes = 0;
+            RaceStormCtx ctx[4] = {};
+            HANDLE threads[4] = {};
+            for (u32 t = 0; t < 4; t++) {
+                ctx[t] = {ph, n_pages, t, &stop, &total_writes};
+                threads[t] = CreateThread(nullptr, 0, race_storm_writer, &ctx[t], 0, nullptr);
+                CHECK(threads[t] != nullptr);
+            }
+            for (u32 iter = 0; iter < 600; iter++) {
+                u32 p = iter % n_pages;
+                mem_watch_writes(ph + (u64)p * PAGE, PAGE, kClientA);
+                if ((iter & 7u) == 0)
+                    SwitchToThread();
+            }
+            InterlockedExchange(&stop, 1);
+            for (u32 t = 0; t < 4; t++) {
+                if (threads[t]) {
+                    CHECK(WaitForSingleObject(threads[t], 30000) == WAIT_OBJECT_0);
+                    CloseHandle(threads[t]);
+                }
+            }
+            mem_end_write_watches(ph, (u64)n_pages * PAGE);
+            for (u32 p = 0; p < n_pages; p++)
+                CHECK(page_writable(ph + (u64)p * PAGE));
+            CHECK(total_writes > 0);
+            CHECK(mem_release(ph));
+        }
+        mem_physical_free(n_pages, pfns);
+    }
+
+    CHECK(log_error_count() == errors_before);
+
+    // 3. Repeat-guard safety: writing to a truly PAGE_READONLY page while tracking is active must
+    // raise EXCEPTION_ACCESS_VIOLATION (never infinite-loop on need_race_check), both with and
+    // without mem_note_custom_protect.
+    {
+        MemAddressLimits limits = {};
+        u8* keep_live = (u8*)mem_alloc_virtual(nullptr, PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE,
+                                               limits, MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS, 0);
+        u8* ro_buf = (u8*)mem_alloc_virtual(nullptr, 2 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE,
+                                            limits, MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS, 0);
+        CHECK(keep_live != nullptr && ro_buf != nullptr);
+        if (keep_live && ro_buf) {
+            mem_prepare(keep_live, PAGE);
+            mem_prepare(ro_buf, 2 * PAGE);
+            mem_watch_writes(keep_live, PAGE, kClientA);
+
+            PVOID veh = AddVectoredExceptionHandler(0, test_unclaimed_veh);
+            CHECK(veh != nullptr);
+            if (veh) {
+                g_test_unclaimed_hits = 0;
+                DWORD old = 0;
+                CHECK(VirtualProtect(ro_buf, PAGE, PAGE_READONLY, &old) != 0);
+                // Raw PAGE_READONLY without mem_note_custom_protect exercises the (page, rip) repeat guard.
+                g_test_unclaimed_page = (u64)ro_buf;
+                *(volatile u32*)ro_buf = 0xDEADu;
+                CHECK(g_test_unclaimed_hits == 1);
+                // Explicit mem_note_custom_protect bypasses the fast race path immediately.
+                mem_note_custom_protect(ro_buf);
+                CHECK(VirtualProtect(ro_buf + PAGE, PAGE, PAGE_READONLY, &old) != 0);
+                g_test_unclaimed_page = (u64)(ro_buf + PAGE);
+                *(volatile u32*)(ro_buf + PAGE) = 0xBEEFu;
+                CHECK(g_test_unclaimed_hits == 2);
+                g_test_unclaimed_page = 0;
+                RemoveVectoredExceptionHandler(veh);
+                CHECK(VirtualProtect(ro_buf, 2 * PAGE, PAGE_READWRITE, &old) != 0);
+            }
+            mem_unwatch_writes(keep_live, PAGE, kClientA);
+            CHECK(mem_release(ro_buf));
+            CHECK(mem_release(keep_live));
+        }
+    }
+}
+
 void test_xapu_decode();
 void test_xapu_convert();
 void test_xdsp();
@@ -4139,6 +4328,7 @@ int main(int argc, char** argv) {
     test_concurrent_write_watches();
     test_directional_in_flight_stripes();
     test_tracking_coalesce_and_index();
+    test_tracking_race_fastpath();
     test_device_writes();
     test_shared_tiles();
     test_tile_classes();

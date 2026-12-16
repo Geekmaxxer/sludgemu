@@ -102,12 +102,12 @@ template <typename T, u32 N> struct SmallList {
 
 using SpanList = SmallList<Span, 16>;
 
-// Fine-grained 512 KiB VA stripe locks decouple VirtualProtect from g_track.lock.
-#define PROTECT_STRIPE_SHIFT 19u
+// Fine-grained 64 KiB VA stripe locks decouple VirtualProtect from g_track.lock.
+#define PROTECT_STRIPE_SHIFT 16u
 #define PROTECT_STRIPE_SIZE  (1ull << PROTECT_STRIPE_SHIFT)
-#define PROTECT_STRIPES      512u
+#define PROTECT_STRIPES      2048u
 #define PROTECT_MASK_WORDS   (PROTECT_STRIPES / 64u)
-#define MAX_COALESCE_STRIPES 8u
+#define MAX_COALESCE_STRIPES 32u
 #define MAX_COALESCE_CHUNK   ((u64)MAX_COALESCE_STRIPES * PROTECT_STRIPE_SIZE)
 
 enum InFlightKind : u8 {
@@ -133,7 +133,7 @@ static bool any_relax_in_flight() {
 }
 
 static inline u32 protect_stripe_index(u64 block) {
-    return (u32)((block ^ (block >> 9)) & (PROTECT_STRIPES - 1));
+    return (u32)((block ^ (block >> 11)) & (PROTECT_STRIPES - 1));
 }
 
 static SRWLOCK* protect_stripe_lock(u64 va) {
@@ -207,6 +207,8 @@ static void record_track_prof(u32 client, u32 span_count, u32 live_count, u64 rl
 static ThreadSlot g_step_page[2];
 static ThreadSlot g_step_key[2];
 static ThreadSlot g_step_ip;
+static ThreadSlot g_last_fast_race_page;
+static ThreadSlot g_last_fast_race_rip;
 static volatile long g_step_active = 0;
 #define TRAP_FLAG 0x100u // EFLAGS.TF: single-step
 
@@ -239,6 +241,8 @@ void tracking_init() {
         g_step_key[i].init();
     }
     g_step_ip.init();
+    g_last_fast_race_page.init();
+    g_last_fast_race_rip.init();
 }
 
 void mem_add_write_listener(MemWriteListener listener, u32 client) {
@@ -284,17 +288,24 @@ static bool tracking_active() {
 
 // --- canonical addresses -----------------------------------------------------------------------------
 
+// Frame ID mapped at `page` using only `g_mem.range_lock` (g_mem.real_to_id[real] is written once
+// before `real` is published in s->regions and never cleared while mapped).
+static inline u32 frame_at_range_locked(const RangeSlot* s, u32 page, bool backed_only) {
+    if (s->pending && s->pending[page] != MEM_INVALID_PFN)
+        return backed_only ? MEM_INVALID_PFN : s->pending[page];
+    const MemRegion& r = s->regions[region_find(s, page)];
+    if (r.pfn == REGION_PLACEHOLDER)
+        return MEM_INVALID_PFN;
+    return *(const volatile u32*)&g_mem.real_to_id[r.pfn + (page - r.first_page)];
+}
+
 // The canonical address of title address `va` in range `s`, or 0 if no memory is there (an unmapped
 // page; with `backed`, also a frame not backed yet). Range lock held, phys lock not held.
 static u64 canonical(const RangeSlot* s, u64 va, bool backed) {
     if (!(s->info.flags & MEM_RANGE_PLACEHOLDER))
         return va;
     u32 page = (u32)((va - (u64)s->info.base) >> MEM_PAGE_SHIFT);
-    if (backed && s->pending && s->pending[page] != MEM_INVALID_PFN)
-        return 0;
-    AcquireSRWLockShared(&g_mem.phys_lock);
-    u32 id = frame_at_locked(s, page);
-    ReleaseSRWLockShared(&g_mem.phys_lock);
+    u32 id = frame_at_range_locked(s, page, backed);
     if (id == MEM_INVALID_PFN)
         return 0;
     return CANON_FRAME | ((u64)id << MEM_PAGE_SHIFT) | (va & (MEM_PAGE_SIZE - 1));
@@ -310,30 +321,44 @@ static int compare_spans(const void* a, const void* b) {
 static void canonical_spans(const RangeSlot* s, u64 start, u64 end, SpanList* out) {
     start &= ~(u64)(HOST_PAGE - 1);
     end = ALIGN_UP(end, (u64)HOST_PAGE);
+    if (start >= end)
+        return;
     bool placeholder = (s->info.flags & MEM_RANGE_PLACEHOLDER) != 0;
-    if (placeholder)
-        AcquireSRWLockShared(&g_mem.phys_lock);
-    for (u64 va = start; va < end;) {
-        u64 stop = placeholder ? ALIGN_DOWN(va, MEM_PAGE_SIZE) + MEM_PAGE_SIZE : end;
-        stop = stop < end ? stop : end;
-        u64 key;
-        if (!placeholder) {
-            key = va;
-        } else {
-            u32 page = (u32)((va - (u64)s->info.base) >> MEM_PAGE_SHIFT);
-            u32 id = frame_at_locked(s, page);
-            key = id == MEM_INVALID_PFN ? 0 : (CANON_FRAME | ((u64)id << MEM_PAGE_SHIFT) | (va & (MEM_PAGE_SIZE - 1)));
+    if (!placeholder) {
+        if (start < end) {
+            if (out->count && out->items[out->count - 1].end == start)
+                out->items[out->count - 1].end = end;
+            else
+                out->push({start, end});
         }
-        if (key) {
+        return;
+    }
+    u32 page = (u32)((start - (u64)s->info.base) >> MEM_PAGE_SHIFT);
+    u32 r = region_find(s, page);
+    u32 r_end = region_end(s, r);
+    for (u64 va = start; va < end;) {
+        u64 stop = ALIGN_DOWN(va, MEM_PAGE_SIZE) + MEM_PAGE_SIZE;
+        stop = stop < end ? stop : end;
+        while (page >= r_end && r + 1 < s->region_count) {
+            r++;
+            r_end = region_end(s, r);
+        }
+        u32 id = MEM_INVALID_PFN;
+        if (s->pending && s->pending[page] != MEM_INVALID_PFN)
+            id = s->pending[page];
+        else if (s->regions[r].pfn != REGION_PLACEHOLDER)
+            id = *(const volatile u32*)&g_mem
+                      .real_to_id[s->regions[r].pfn + (page - s->regions[r].first_page)];
+        if (id != MEM_INVALID_PFN) {
+            u64 key = CANON_FRAME | ((u64)id << MEM_PAGE_SHIFT) | (va & (MEM_PAGE_SIZE - 1));
             if (out->count && out->items[out->count - 1].end == key)
                 out->items[out->count - 1].end = key + (stop - va);
             else
                 out->push({key, key + (stop - va)});
         }
         va = stop;
+        page++;
     }
-    if (placeholder)
-        ReleaseSRWLockShared(&g_mem.phys_lock);
     if (out->count > 1) {
         Span* arr = out->items;
         u32 n = out->count;
@@ -370,7 +395,8 @@ static void canonical_spans(const RangeSlot* s, u64 start, u64 end, SpanList* ou
 static inline u16* page_count_in_range(const RangeSlot* s, u64 key) {
     if (key & CANON_FRAME)
         return &g_track.frame_counts[(key & ~CANON_FRAME) / HOST_PAGE];
-    return s && s->watch_counts ? &s->watch_counts[(key - (u64)s->info.base) / HOST_PAGE] : nullptr;
+    u16* wc = s ? (u16*)*(void* volatile*)&s->watch_counts : nullptr;
+    return wc ? &wc[(key - (u64)s->info.base) / HOST_PAGE] : nullptr;
 }
 
 // The protection count of the host page at canonical address `key`; nullptr if it has none and
@@ -445,16 +471,19 @@ static void protect_va_query(const RangeSlot* s, u64 start, u64 end, u32 to) {
 }
 
 static void protect_va(const RangeSlot* s, u64 start, u64 end, u32 level) {
+    if (start >= end)
+        return;
     u32 writable = mapping_protect(s) & 0xFF;
     u32 to = level == LEVEL_NONE                       ? PAGE_NOACCESS
              : level == LEVEL_READ && protectable(s) ? read_only(s)
                                                      : writable;
     DWORD old;
     if (s->info.flags & MEM_RANGE_PLACEHOLDER) {
+        u32 page = (u32)((start - (u64)s->info.base) >> MEM_PAGE_SHIFT);
+        u32 r = region_find(s, page);
         for (u64 va = start; va < end;) {
-            u32 page = (u32)((va - (u64)s->info.base) >> MEM_PAGE_SHIFT);
-            u32 r = region_find(s, page);
-            u64 stop = (u64)page_va(s, region_end(s, r));
+            u32 r_end = region_end(s, r);
+            u64 stop = (u64)page_va(s, r_end);
             stop = stop < end ? stop : end;
             if (s->regions[r].pfn != REGION_PLACEHOLDER) {
                 if (!VirtualProtect((void*)va, stop - va, to, &old))
@@ -462,6 +491,8 @@ static void protect_va(const RangeSlot* s, u64 start, u64 end, u32 level) {
                                (void*)va, stop - va, GetLastError());
             }
             va = stop;
+            if (va < end && r + 1 < s->region_count)
+                r++;
         }
         return;
     }
@@ -673,36 +704,60 @@ static void sync_stripe_run_locked(const VaRun& p, u64 va_lo, const RangeSlot*& 
     }
     bool can_take = takeable(s);
     bool can_prot = protectable(s);
-    if (counts && va_lo == p.start && p.end - p.start == MEM_PAGE_SIZE && (((uintptr_t)counts & 7u) == 0)) {
-        const volatile u64* qptr = (const volatile u64*)counts;
-        u64 q0 = qptr[0], q1 = qptr[1], q2 = qptr[2], q3 = qptr[3];
-        u32 uniform = 0xFFFFFFFFu;
+    if (counts && (p.start & (MEM_PAGE_SIZE - 1)) == 0 && (va_lo & (MEM_PAGE_SIZE - 1)) == 0 &&
+        (p.end & (MEM_PAGE_SIZE - 1)) == 0 && (((uintptr_t)counts & 7u) == 0)) {
         const u64 k_ones = 0x0001000100010001ull;
         const u64 k_taken = 0x8000800080008000ull;
-        if ((q0 | q1 | q2 | q3) == 0)
-            uniform = LEVEL_WRITE;
-        else if (q0 == k_ones && q1 == k_ones && q2 == k_ones && q3 == k_ones)
-            uniform = LEVEL_READ;
-        else if ((q0 & q1 & q2 & q3 & k_taken) == k_taken)
-            uniform = LEVEL_NONE;
-        if (uniform != 0xFFFFFFFFu) {
-            bool ok = p.give ? can_take
-                             : (uniform == LEVEL_NONE ? can_take
-                                                      : can_prot || (can_take && uniform == LEVEL_WRITE));
-            if (ok) {
-                if (cur_range == s && cur_hi == p.start && cur_level == uniform) {
-                    cur_hi = p.end;
-                } else {
-                    if (cur_range)
-                        protect_va(cur_range, cur_lo, cur_hi, cur_level);
-                    cur_range = s;
-                    cur_lo = p.start;
-                    cur_hi = p.end;
-                    cur_level = uniform;
+        for (u64 va = va_lo; va < p.end; va += MEM_PAGE_SIZE) {
+            const volatile u16* chunk = &counts[(va - p.start) / HOST_PAGE];
+            const volatile u64* qptr = (const volatile u64*)chunk;
+            u64 q0 = qptr[0], q1 = qptr[1], q2 = qptr[2], q3 = qptr[3];
+            u32 uniform = 0xFFFFFFFFu;
+            if ((q0 | q1 | q2 | q3) == 0)
+                uniform = LEVEL_WRITE;
+            else if (q0 == k_ones && q1 == k_ones && q2 == k_ones && q3 == k_ones)
+                uniform = LEVEL_READ;
+            else if ((q0 & q1 & q2 & q3 & k_taken) == k_taken)
+                uniform = LEVEL_NONE;
+            if (uniform != 0xFFFFFFFFu) {
+                bool ok = p.give ? can_take
+                                 : (uniform == LEVEL_NONE ? can_take
+                                                          : can_prot || (can_take && uniform == LEVEL_WRITE));
+                if (ok) {
+                    if (cur_range == s && cur_hi == va && cur_level == uniform) {
+                        cur_hi = va + MEM_PAGE_SIZE;
+                    } else {
+                        if (cur_range)
+                            protect_va(cur_range, cur_lo, cur_hi, cur_level);
+                        cur_range = s;
+                        cur_lo = va;
+                        cur_hi = va + MEM_PAGE_SIZE;
+                        cur_level = uniform;
+                    }
                 }
+                continue;
             }
-            return;
+            for (u32 hp = 0; hp < FRAME_HOST_PAGES; hp++) {
+                u64 hva = va + (u64)hp * HOST_PAGE;
+                u32 level = level_of(chunk[hp]);
+                bool ok = p.give ? can_take
+                                 : (level == LEVEL_NONE ? can_take
+                                                        : can_prot || (can_take && level == LEVEL_WRITE));
+                if (!ok)
+                    continue;
+                if (cur_range == s && cur_hi == hva && cur_level == level) {
+                    cur_hi = hva + HOST_PAGE;
+                    continue;
+                }
+                if (cur_range)
+                    protect_va(cur_range, cur_lo, cur_hi, cur_level);
+                cur_range = s;
+                cur_lo = hva;
+                cur_hi = hva + HOST_PAGE;
+                cur_level = level;
+            }
         }
+        return;
     }
     for (u64 va = va_lo; va < p.end; va += HOST_PAGE) {
         u16 cnt = counts ? counts[(va - p.start) / HOST_PAGE] : 0;
@@ -867,25 +922,77 @@ static void count_span(const Span& sp, int delta, VaRunList* runs) {
     u16* counts = page_count(sp.start, true);
     if (!counts)
         return;
-    if (sp.end - sp.start == MEM_PAGE_SIZE && (sp.start & (MEM_PAGE_SIZE - 1)) == 0) {
-        u64 q[4];
-        memcpy(q, counts, sizeof(q));
-        const u64 k_ones = 0x0001000100010001ull;
-        if (delta > 0) {
-            if ((q[0] | q[1] | q[2] | q[3]) == 0) {
-                u64 ones[4] = {k_ones, k_ones, k_ones, k_ones};
-                memcpy(counts, ones, sizeof(ones));
-                add_addresses(sp.start, MEM_PAGE_SIZE, LEVEL_READ, false, runs);
-                return;
-            }
-        } else if (q[0] == k_ones && q[1] == k_ones && q[2] == k_ones && q[3] == k_ones) {
-            memset(counts, 0, sizeof(q));
-            add_addresses(sp.start, MEM_PAGE_SIZE, LEVEL_WRITE, false, runs);
-            return;
-        }
-    }
     u32 level = delta > 0 ? LEVEL_READ : LEVEL_WRITE;
     bool check_in_flight = delta > 0 && g_any_tighten_in_flight != 0;
+    if ((sp.start & (MEM_PAGE_SIZE - 1)) == 0 && (sp.end & (MEM_PAGE_SIZE - 1)) == 0) {
+        const u64 k_ones = 0x0001000100010001ull;
+        bool is_frame = (sp.start & CANON_FRAME) != 0;
+        u64 run_start = 0, run_end = 0;
+        for (u64 page_key = sp.start; page_key < sp.end; page_key += MEM_PAGE_SIZE) {
+            u16* pc = &counts[(page_key - sp.start) / HOST_PAGE];
+            u64 q[4];
+            memcpy(q, pc, sizeof(q));
+            if (delta > 0 && (q[0] | q[1] | q[2] | q[3]) == 0) {
+                u64 ones[4] = {k_ones, k_ones, k_ones, k_ones};
+                memcpy(pc, ones, sizeof(ones));
+                if (is_frame) {
+                    if (run_end) {
+                        add_addresses(run_start, run_end - run_start, level, false, runs);
+                        run_end = 0;
+                    }
+                    add_addresses(page_key, MEM_PAGE_SIZE, LEVEL_READ, false, runs);
+                } else if (run_end == page_key) {
+                    run_end = page_key + MEM_PAGE_SIZE;
+                } else {
+                    if (run_end)
+                        add_addresses(run_start, run_end - run_start, level, false, runs);
+                    run_start = page_key;
+                    run_end = page_key + MEM_PAGE_SIZE;
+                }
+                continue;
+            }
+            if (delta < 0 && q[0] == k_ones && q[1] == k_ones && q[2] == k_ones && q[3] == k_ones) {
+                memset(pc, 0, sizeof(q));
+                if (is_frame) {
+                    if (run_end) {
+                        add_addresses(run_start, run_end - run_start, level, false, runs);
+                        run_end = 0;
+                    }
+                    add_addresses(page_key, MEM_PAGE_SIZE, LEVEL_WRITE, false, runs);
+                } else if (run_end == page_key) {
+                    run_end = page_key + MEM_PAGE_SIZE;
+                } else {
+                    if (run_end)
+                        add_addresses(run_start, run_end - run_start, level, false, runs);
+                    run_start = page_key;
+                    run_end = page_key + MEM_PAGE_SIZE;
+                }
+                continue;
+            }
+            for (u32 hp = 0; hp < FRAME_HOST_PAGES; hp++) {
+                u64 key = page_key + (u64)hp * HOST_PAGE;
+                u16 before = pc[hp];
+                pc[hp] = (u16)(delta > 0 ? before + 1 : before - 1);
+                if (level_of(before) == level_of(pc[hp])) {
+                    if (check_in_flight)
+                        add_addresses(key, HOST_PAGE, level_of(pc[hp]), false, runs, true, true);
+                    continue;
+                }
+                bool continues = run_end == key && (!is_frame || hp != 0);
+                if (continues) {
+                    run_end = key + HOST_PAGE;
+                    continue;
+                }
+                if (run_end)
+                    add_addresses(run_start, run_end - run_start, level, false, runs);
+                run_start = key;
+                run_end = key + HOST_PAGE;
+            }
+        }
+        if (run_end)
+            add_addresses(run_start, run_end - run_start, level, false, runs);
+        return;
+    }
     u64 run_start = 0, run_end = 0;
     for (u64 key = sp.start; key < sp.end; key += HOST_PAGE) {
         u16* c = &counts[(key - sp.start) / HOST_PAGE];
@@ -1564,11 +1671,10 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
 
     SmallList<Span, 256> spans;
 
-    // Lock order: range_lock shared -> phys_lock shared (released before Phase B) -> track.lock exclusive.
+    // Lock order: range_lock shared -> track.lock exclusive (frame_at_range_locked needs only range_lock).
     AcquireSRWLockShared(&g_mem.range_lock);
     u64 t1 = prof ? prof_now_qpc() : 0;
     const RangeSlot* last_range = nullptr;
-    bool phys_held = false;
     bool any_take = false;
     bool any_watch = false;
 
@@ -1606,12 +1712,8 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
             continue;
         }
         if ((aligned_start >> MEM_PAGE_SHIFT) == ((aligned_end - 1) >> MEM_PAGE_SHIFT)) {
-            if (!phys_held) {
-                AcquireSRWLockShared(&g_mem.phys_lock);
-                phys_held = true;
-            }
             u32 page = (u32)((aligned_start - (u64)s->info.base) >> MEM_PAGE_SHIFT);
-            u32 id = frame_at_locked(s, page);
+            u32 id = frame_at_range_locked(s, page, false);
             if (id != MEM_INVALID_PFN) {
                 u64 off = aligned_start & (MEM_PAGE_SIZE - 1);
                 u64 key = CANON_FRAME | ((u64)id << MEM_PAGE_SHIFT) | off;
@@ -1620,20 +1722,11 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
             }
             continue;
         }
-        // Multi-page or unaligned placeholder op: drop phys_lock before calling canonical_spans().
-        if (phys_held) {
-            ReleaseSRWLockShared(&g_mem.phys_lock);
-            phys_held = false;
-        }
         SpanList tmp;
         canonical_spans(s, start, end, &tmp);
         for (u32 k = 0; k < tmp.count; k++)
             spans.push(tmp.items[k]);
         prep[i].span_count = tmp.count;
-    }
-    if (phys_held) {
-        ReleaseSRWLockShared(&g_mem.phys_lock);
-        phys_held = false;
     }
 
     u64 t2 = prof ? prof_now_qpc() : 0;
@@ -1777,14 +1870,12 @@ void mem_flush_taken_pages(const void* base, u64 size) {
                     u64 key;
                 };
                 SmallList<PageKey, 16> pks;
-                AcquireSRWLockShared(&g_mem.phys_lock);
                 for (u64 va = start; va < aligned_end;) {
                     u32 page = (u32)((va - (u64)s->info.base) >> MEM_PAGE_SHIFT);
                     u64 page_stop = ALIGN_DOWN(va, MEM_PAGE_SIZE) + MEM_PAGE_SIZE;
                     if (page_stop > aligned_end)
                         page_stop = aligned_end;
-                    bool pending = s->pending && s->pending[page] != MEM_INVALID_PFN;
-                    u32 id = pending ? MEM_INVALID_PFN : frame_at_locked(s, page);
+                    u32 id = frame_at_range_locked(s, page, true);
                     if (id != MEM_INVALID_PFN) {
                         for (u64 pva = va; pva < page_stop; pva += HOST_PAGE)
                             pks.push({pva, CANON_FRAME | ((u64)id << MEM_PAGE_SHIFT) |
@@ -1792,7 +1883,6 @@ void mem_flush_taken_pages(const void* base, u64 size) {
                     }
                     va = page_stop;
                 }
-                ReleaseSRWLockShared(&g_mem.phys_lock);
                 if (pks.count) {
                     AcquireSRWLockShared(&g_track.lock);
                     for (u32 i = 0; i < pks.count; i++) {
@@ -2050,46 +2140,74 @@ bool tracking_write_fault(EXCEPTION_POINTERS* ep, u64 addr, bool* was_taken, u32
     if (key && (stepped[0] || stepped[1]))
         step_pages_now(stepped, stepped_now);
 
+    const u16* race_count_ptr = nullptr;
+    u32 race_stripe_idx = 0;
+    bool race_relax_busy = false, race_tighten_busy = false;
     if (key) {
-        AcquireSRWLockExclusive(&g_track.lock);
-        const u16* count_ptr = page_count_in_range(s, key);
-        u16 count_val = count_ptr ? *count_ptr : 0;
-        if (g_track.taken && (count_val & TAKEN)) {
-            is_taken = true;
-        } else if (count_val & COUNT_MASK) {
-            trapped = end_watches_at(key, count_ptr, &reports, &runs);
-            handled = true;
-            // Only traps left: the store runs alone with the page writable (taken pages were handled above).
-            if (trapped) {
-                known_step = first_step == page || stepped[1] == page;
-                if (!known_step && first_step && stepped[1]) {
-                    if (ep->ContextRecord->Rip == g_step_ip.get()) {
-                        // A repeated string store (memcpy's rep movsb) moving on: it is done with the
-                        // pages before, which are protected again now.
-                        u64 done[2] = {first_step, stepped[1]};
-                        u64 done_keys[2] = {g_step_key[0].get(), g_step_key[1].get()};
-                        for (u32 k = 0; k < 2; k++) {
-                            g_step_page[k].set(0);
-                            g_step_key[k].set(0);
+        const u16* peek_ptr = page_count_in_range(s, key);
+        u16 peek_val = peek_ptr ? *(const volatile u16*)peek_ptr : 0;
+        if (peek_val == 0) {
+            // Shared-lock race check: avoid exclusive g_track.lock when another thread already
+            // cleared this page's watch count. Acquiring g_track.lock shared guarantees any prior
+            // exclusive watch-ending thread has already executed mark_runs_in_flight().
+            AcquireSRWLockShared(&g_track.lock);
+            const u16* count_ptr = page_count_in_range(s, key);
+            u16 count_val = count_ptr ? *count_ptr : 0;
+            if (count_val == 0) {
+                race_count_ptr = count_ptr;
+                race_stripe_idx = protect_stripe_index(page >> PROTECT_STRIPE_SHIFT);
+                race_relax_busy = g_protect_locks[race_stripe_idx].in_flight_relax != 0;
+                race_tighten_busy = g_protect_locks[race_stripe_idx].in_flight_tighten != 0;
+                need_race_check = true;
+            }
+            ReleaseSRWLockShared(&g_track.lock);
+        }
+        if (!need_race_check) {
+            AcquireSRWLockExclusive(&g_track.lock);
+            const u16* count_ptr = page_count_in_range(s, key);
+            u16 count_val = count_ptr ? *count_ptr : 0;
+            if (g_track.taken && (count_val & TAKEN)) {
+                is_taken = true;
+            } else if (count_val & COUNT_MASK) {
+                trapped = end_watches_at(key, count_ptr, &reports, &runs);
+                handled = true;
+                // Only traps left: the store runs alone with the page writable (taken pages were handled
+                // above).
+                if (trapped) {
+                    known_step = first_step == page || stepped[1] == page;
+                    if (!known_step && first_step && stepped[1]) {
+                        if (ep->ContextRecord->Rip == g_step_ip.get()) {
+                            // A repeated string store (memcpy's rep movsb) moving on: it is done with the
+                            // pages before, which are protected again now.
+                            u64 done[2] = {first_step, stepped[1]};
+                            u64 done_keys[2] = {g_step_key[0].get(), g_step_key[1].get()};
+                            for (u32 k = 0; k < 2; k++) {
+                                g_step_page[k].set(0);
+                                g_step_key[k].set(0);
+                            }
+                            InterlockedAdd(&g_step_active, -2);
+                            u32 runs_before = runs.count;
+                            finish_trapped_pages(done, done_keys, stepped_now, stores, &store_count, &runs);
+                            restored = runs.count != runs_before;
+                            first_step = 0;
+                        } else {
+                            LOG_E("memory", "a store at %p reaches a third trapped page",
+                                  (void*)ep->ContextRecord->Rip);
+                            handled = false;
                         }
-                        InterlockedAdd(&g_step_active, -2);
-                        u32 runs_before = runs.count;
-                        finish_trapped_pages(done, done_keys, stepped_now, stores, &store_count, &runs);
-                        restored = runs.count != runs_before;
-                        first_step = 0;
-                    } else {
-                        LOG_E("memory", "a store at %p reaches a third trapped page",
-                              (void*)ep->ContextRecord->Rip);
-                        handled = false;
                     }
                 }
+                mark_runs_in_flight(runs, &stripe_track, restored ? IN_FLIGHT_BOTH : IN_FLIGHT_RELAX);
+                publish_live_empty();
+            } else {
+                race_count_ptr = count_ptr;
+                race_stripe_idx = protect_stripe_index(page >> PROTECT_STRIPE_SHIFT);
+                race_relax_busy = g_protect_locks[race_stripe_idx].in_flight_relax != 0;
+                race_tighten_busy = g_protect_locks[race_stripe_idx].in_flight_tighten != 0;
+                need_race_check = true;
             }
-            mark_runs_in_flight(runs, &stripe_track, restored ? IN_FLIGHT_BOTH : IN_FLIGHT_RELAX);
-            publish_live_empty();
-        } else {
-            need_race_check = true;
+            ReleaseSRWLockExclusive(&g_track.lock);
         }
-        ReleaseSRWLockExclusive(&g_track.lock);
     }
 
     if (is_taken) {
@@ -2128,14 +2246,50 @@ bool tracking_write_fault(EXCEPTION_POINTERS* ep, u64 addr, bool* was_taken, u32
         if (handled)
             ep->ContextRecord->EFlags |= TRAP_FLAG;
     } else if (need_race_check) {
-        // Another thread cleared or changed the page's tracking count since it faulted. Wait for any
-        // in-flight VirtualProtect on this stripe to finish, then check if the page allows writing now.
-        // If that thread has not entered its stripe lock yet, access_allowed returns false and
-        // memory.cpp's exclusive range_lock fallback waits for its sync_va_runs to finish and retries.
-        SRWLOCK* stripe = protect_stripe_lock(page);
-        AcquireSRWLockExclusive(stripe);
-        ReleaseSRWLockExclusive(stripe);
-        handled = access_allowed((const void*)addr, 1);
+        // Another thread cleared or changed the page's tracking count since it faulted. Wait shared on
+        // the stripe lock only when a VirtualProtect is actually in flight on this stripe, and skip
+        // VirtualQuery when our own metadata proves the page is writable (guarded against repeat faults
+        // at the same (page, rip) on this thread).
+        u64 rip = ep->ContextRecord->Rip;
+        bool expected_writable = protectable(s) && !s->custom_protect &&
+                                 ((s->info.flags & MEM_RANGE_PLACEHOLDER) ||
+                                  range_page_committed(s, (page - (u64)s->info.base) / HOST_PAGE));
+        bool not_repeat = g_last_fast_race_page.get() != page || g_last_fast_race_rip.get() != rip;
+        if (!race_relax_busy && !race_tighten_busy) {
+            if (expected_writable && not_repeat) {
+                g_last_fast_race_page.set(page);
+                g_last_fast_race_rip.set(rip);
+                handled = true;
+            } else {
+                g_last_fast_race_page.set(0);
+                handled = access_allowed((const void*)addr, 1);
+            }
+        } else {
+            ProtectStripeLock& psl = g_protect_locks[race_stripe_idx];
+            AcquireSRWLockShared(&psl.lock);
+            ReleaseSRWLockShared(&psl.lock);
+            if (psl.in_flight_relax == 0 && psl.in_flight_tighten == 0 &&
+                (!race_count_ptr || *(const volatile u16*)race_count_ptr == 0) && expected_writable &&
+                not_repeat) {
+                g_last_fast_race_page.set(page);
+                g_last_fast_race_rip.set(rip);
+                handled = true;
+            } else {
+                g_last_fast_race_page.set(0);
+                handled = access_allowed((const void*)addr, 1);
+                // If a relaxing thread incremented in_flight_relax under g_track.lock but had not yet
+                // entered its stripe lock when we passed through, wait briefly under range_lock shared
+                // instead of falling back to an exclusive range_lock stall in memory.cpp.
+                for (u32 tries = 0; !handled && tries < 8 && psl.in_flight_relax != 0; tries++) {
+                    SwitchToThread();
+                    AcquireSRWLockShared(&psl.lock);
+                    ReleaseSRWLockShared(&psl.lock);
+                    handled = access_allowed((const void*)addr, 1);
+                }
+            }
+        }
+    } else if (handled && g_last_fast_race_page.get() == page) {
+        g_last_fast_race_page.set(0);
     }
 
     ReleaseSRWLockShared(&g_mem.range_lock);
