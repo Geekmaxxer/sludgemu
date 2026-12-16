@@ -1914,7 +1914,6 @@ static void WINAPI list_om_set_render_targets(ConsoleCommandList* self, UINT cou
     memset(&o, 0, sizeof(o));
     o.render_target_count = (u8)count;
     o.sample_count = 1;
-    memset(s.bound_targets, 0, sizeof(s.bound_targets));
     s.targets_pending = 0;
     for (UINT i = 0; i < count; i++) {
         u64 handle = single_range ? targets[0].ptr + i * CONSOLE_DESCRIPTOR_SIZE_RTV : targets[i].ptr;
@@ -1924,9 +1923,6 @@ static void WINAPI list_om_set_render_targets(ConsoleCommandList* self, UINT cou
                 target_tiles_touch_id(info.target);
             o.render_target_formats[i] = (u8)info.format;
             o.sample_count = (u8)info.samples;
-            s.bound_targets[i] = info.target;
-            s.bound_target_ranges[i] = info.range;
-            s.targets_pending |= info.target ? (u16)(1u << i) : 0;
         }
     }
     if (s.has_depth) {
@@ -1936,10 +1932,6 @@ static void WINAPI list_om_set_render_targets(ConsoleCommandList* self, UINT cou
                 target_tiles_touch_id(info.target);
             o.depth_format = (u8)info.format;
             o.sample_count = (u8)info.samples;
-            const u32 d = D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT;
-            s.bound_targets[d] = info.read_only ? 0 : info.target;
-            s.bound_target_ranges[d] = info.range;
-            s.targets_pending |= s.bound_targets[d] ? (u16)(1u << d) : 0;
         }
     }
     self->desktop->OMSetRenderTargets(count, count ? s.render_targets : nullptr, FALSE,
