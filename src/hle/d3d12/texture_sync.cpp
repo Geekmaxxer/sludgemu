@@ -1592,6 +1592,7 @@ void texture_sync_mark(u64 address, u64 size, TextureMarkReason reason) {
 }
 
 void texture_sync_mark_resource(ConsoleResource* r, TextureMarkReason reason, bool only_if_gpu_written) {
+    r = console_resource_backing(r);
     if (!r || r->host_written || !texture_sync_tracks(r->desc))
         return;
     long st = *(const volatile long*)&r->sync_state;
@@ -1609,6 +1610,7 @@ void texture_sync_mark_resource(ConsoleResource* r, TextureMarkReason reason, bo
 }
 
 void texture_sync_wake_resource(ConsoleResource* r) {
+    r = console_resource_backing(r);
     if (!r || !r->placed_view || r->host_written || !texture_sync_tracks(r->desc))
         return;
     // Caller just updated r->view_slot_refs via InterlockedExchangeAdd (full barrier).
@@ -1621,7 +1623,8 @@ void texture_sync_wake_resource(ConsoleResource* r) {
 }
 
 void texture_sync_host_written(ConsoleResource* r) {
-    if (r->host_written)
+    r = console_resource_backing(r);
+    if (!r || r->host_written)
         return;
     u64 ref_base = 0, ref_size = 0;
     AcquireSRWLockExclusive(&g_sync.lock);
@@ -1807,7 +1810,8 @@ void texture_sync_init() {
 }
 
 u64 texture_sync_fill_point(const ConsoleResource* r) {
-    if (!g_sync.tile_queue || r->host_written)
+    r = console_resource_backing(r);
+    if (!g_sync.tile_queue || !r || r->host_written)
         return 0;
     if (r->sync_state & (TEX_SYNC_STATE_DIRTY | TEX_SYNC_STATE_DORMANT))
         return UINT64_MAX;

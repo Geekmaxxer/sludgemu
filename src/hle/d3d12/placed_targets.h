@@ -110,3 +110,12 @@ inline bool placed_texture_reusable_for_coarser_mip(const PlacedCoarserReuse& c)
         return false;
     return ((c.gpu_address ^ (c.gpu_address + c.sync_size - 1)) >> 16) == 0;
 }
+
+// Whether a newly placed title-owned read-only texture may share the desktop texture, texture_sync
+// entry, and ViewRecords of an existing canonical placed title texture at the same address.
+inline bool placed_resource_can_share_backing(bool candidate_placed_view, bool candidate_is_alias,
+                                              bool candidate_host_written, u32 candidate_first_mip,
+                                              bool same_desc_and_swizzle) {
+    return !candidate_placed_view && !candidate_is_alias && !candidate_host_written &&
+           candidate_first_mip == 0 && same_desc_and_swizzle;
+}

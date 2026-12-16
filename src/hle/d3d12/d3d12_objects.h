@@ -641,6 +641,9 @@ struct ConsoleResource {
     struct SyncEntry* sync_entry; // owned under g_sync.lock (texture_sync.cpp)
     ConsoleResource* placed_next; // intrusive hash chain under g_placed.lock (resource.cpp)
     bool placed_listed;           // in that table: textures of placed views, and the title's sampled textures
+    // Canonical title-owned texture whose desktop resource, texture_sync entry and ViewRecords this
+    // identical placed read-only resource shares (holding one COM reference; nullptr if canonical).
+    ConsoleResource* shared_backing;
     // Lock-free seqlock cache for buffer desktop translations (console_resource_desktop).
     volatile u32 buf_cache_seq; // odd while writing, even (non-zero) when published
     ID3D12Resource* buf_cache_res;
@@ -654,6 +657,14 @@ struct ConsoleResource {
     bool buf_cache_leased; // buf_cache_res is a private window buffer whose lease the cache owns
     bool pt_pinned;        // buffer holds one view_refs pin over [gpu_address, desc.Width) until destroy
 };
+
+inline ConsoleResource* console_resource_backing(ConsoleResource* r) {
+    return r && r->shared_backing ? r->shared_backing : r;
+}
+
+inline const ConsoleResource* console_resource_backing(const ConsoleResource* r) {
+    return r && r->shared_backing ? r->shared_backing : r;
+}
 
 void console_resource_init();
 // Acquires a retired, unmapped reserved desktop texture matching `desc` (in D3D12_BARRIER_LAYOUT_COMMON)
