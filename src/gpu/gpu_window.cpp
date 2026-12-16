@@ -1,5 +1,6 @@
 #include "gpu/gpu_window.h"
 
+#include <intrin.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,6 +39,7 @@ struct WindowList {
 
 struct WindowSnapshot {
     u32 count;
+    u64 seq;
     WindowSnapshot* retired_next;
     Window entries[1]; // sorted by base, non-overlapping
 };
@@ -49,32 +51,71 @@ static struct {
     u32 replaced_capacity;
     SRWLOCK lock;
     WindowSnapshot* retired_head;
+    u64 snap_seq;
     u64* removed_spans; // [base, end) pairs of windows removed since the last take (directory drain)
     u32 removed_count;
     u32 removed_capacity;
     volatile long removed_pending;
-} g_windows = {{nullptr, 0, 0}, nullptr, 0, 0, SRWLOCK_INIT, nullptr, nullptr, 0, 0, 0};
+} g_windows = {{nullptr, 0, 0}, nullptr, 0, 0, SRWLOCK_INIT, nullptr, 0, nullptr, 0, 0, 0};
 
-// Readers find windows in the published snapshot without the lock: they count themselves in while they
-// look (snap_enter/snap_leave), and replaced snapshots are freed once no reader is in, which then can't
-// hold one (a reader counting in afterwards loads the newer snapshot). Sharded across 64 cache-line-padded
-// reader slots to eliminate cross-core atomic contention across command-recording workers.
-#define WINDOW_SNAP_READER_SLOTS 64u
+// Readers find windows in the published snapshot without the lock or per-call atomic fences: each thread
+// claims one cache-line-padded reader slot once and increments/decrements its own `depth` with a compiler
+// barrier only. Writers swap `g_windows_snap` and call `FlushProcessWriteBuffers()` before scanning `depth`
+// across all slots, guaranteeing any reader holding an older snapshot has published `depth > 0` and any
+// reader starting after the flush observes the new snapshot. Threads beyond the 256-slot table fall back
+// to an atomic overflow counter.
+#define WINDOW_SNAP_READER_SLOTS 256u
+#define WINDOW_SNAP_OVERFLOW     (~0u)
 struct alignas(64) WindowSnapReaderSlot {
-    volatile long count;
+    volatile long tid;   // 0: unclaimed, else GetCurrentThreadId()
+    volatile long depth; // > 0 while owning thread reads g_windows_snap
+    u64 last_seq;        // ABA-safe WindowSnapshot::seq for 1-entry MRU window cache
+    u64 last_base;
+    u64 last_end;
+    u32 last_index;
 };
 alignas(64) static const WindowSnapshot* volatile g_windows_snap = nullptr;
 static WindowSnapReaderSlot g_snap_readers[WINDOW_SNAP_READER_SLOTS];
+alignas(64) static volatile long g_snap_overflow = 0;
 
-static const WindowSnapshot* snap_enter(u32* slot_out) {
-    u32 slot = (GetCurrentThreadId() * 0x9E3779B1u) >> 26;
+static inline u32 snap_slot_for_thread() {
+    long tid = (long)GetCurrentThreadId();
+    u32 start = ((u32)tid * 0x9E3779B1u) >> 24;
+    for (u32 n = 0; n < WINDOW_SNAP_READER_SLOTS; n++) {
+        u32 idx = (start + n) & (WINDOW_SNAP_READER_SLOTS - 1);
+        long cur = g_snap_readers[idx].tid;
+        if (cur == tid)
+            return idx;
+        if (cur == 0) {
+            long prev = InterlockedCompareExchange(&g_snap_readers[idx].tid, tid, 0);
+            if (prev == 0 || prev == tid)
+                return idx;
+        }
+    }
+    return WINDOW_SNAP_OVERFLOW;
+}
+
+static inline const WindowSnapshot* snap_enter(u32* slot_out) {
+    u32 slot = snap_slot_for_thread();
     *slot_out = slot;
-    InterlockedIncrement(&g_snap_readers[slot].count); // a full barrier: the load below comes after
+    if (slot != WINDOW_SNAP_OVERFLOW) {
+        WindowSnapReaderSlot& s = g_snap_readers[slot];
+        s.depth = s.depth + 1;
+        _ReadWriteBarrier(); // writer calls FlushProcessWriteBuffers() before reading depth
+    } else {
+        InterlockedIncrement(&g_snap_overflow);
+    }
     return g_windows_snap;
 }
 
-static void snap_leave(u32 slot) {
-    InterlockedDecrement(&g_snap_readers[slot].count);
+static inline void snap_leave(u32 slot) {
+    if (slot != WINDOW_SNAP_OVERFLOW) {
+        _ReadWriteBarrier(); // x86-64 TSO: snapshot reads complete before depth store is visible
+        WindowSnapReaderSlot& s = g_snap_readers[slot];
+        s.depth = s.depth - 1;
+    } else {
+        InterlockedDecrement(&g_snap_overflow);
+    }
 }
 
 static void publish_window_snapshot_locked() {
@@ -84,6 +125,7 @@ static void publish_window_snapshot_locked() {
     if (!snap)
         FATAL("out of memory tracking GPU windows");
     snap->count = count;
+    snap->seq = ++g_windows.snap_seq;
     snap->retired_next = nullptr;
     if (count)
         memcpy(snap->entries, g_windows.list.entries, (usize)count * sizeof(Window));
@@ -93,12 +135,13 @@ static void publish_window_snapshot_locked() {
         prev->retired_next = g_windows.retired_head;
         g_windows.retired_head = prev;
     }
-    bool all_zero = true;
-    for (u32 i = 0; i < WINDOW_SNAP_READER_SLOTS; i++) {
-        if (InterlockedCompareExchange(&g_snap_readers[i].count, 0, 0) != 0) {
+    if (!g_windows.retired_head)
+        return;
+    FlushProcessWriteBuffers();
+    bool all_zero = InterlockedCompareExchange(&g_snap_overflow, 0, 0) == 0;
+    for (u32 i = 0; all_zero && i < WINDOW_SNAP_READER_SLOTS; i++) {
+        if (g_snap_readers[i].depth != 0)
             all_zero = false;
-            break;
-        }
     }
     if (all_zero) {
         while (WindowSnapshot* r = g_windows.retired_head) {
@@ -125,6 +168,23 @@ static const Window* snapshot_find_window(const WindowSnapshot* snap, u64 addres
     if (at > 0 && address < snap->entries[at - 1].end)
         return &snap->entries[at - 1];
     return nullptr;
+}
+
+static inline const Window* snapshot_find_window_cached(const WindowSnapshot* snap, u64 address, u32 slot) {
+    if (slot != WINDOW_SNAP_OVERFLOW) {
+        WindowSnapReaderSlot& s = g_snap_readers[slot];
+        if (s.last_seq == snap->seq && address >= s.last_base && address < s.last_end)
+            return &snap->entries[s.last_index];
+        const Window* w = snapshot_find_window(snap, address);
+        if (w) {
+            s.last_seq = snap->seq;
+            s.last_base = w->base;
+            s.last_end = w->end;
+            s.last_index = (u32)(w - snap->entries);
+        }
+        return w;
+    }
+    return snapshot_find_window(snap, address);
 }
 
 // Number of translations with base <= address. Lock held.
@@ -628,7 +688,7 @@ static bool translate(u64 address, u64 size, bool quiet, bool open_chunk, bool b
 bool gpu_window_find(u64 address, GpuAddress* out, bool* escaped_out) {
     u32 snap_slot;
     const WindowSnapshot* snap = snap_enter(&snap_slot);
-    const Window* sw = snap ? snapshot_find_window(snap, address) : nullptr;
+    const Window* sw = snap ? snapshot_find_window_cached(snap, address, snap_slot) : nullptr;
     if (!sw) {
         snap_leave(snap_slot);
         return false;
@@ -704,7 +764,7 @@ void gpu_window_escape_buffer(ID3D12Resource* buffer, u64 base, u64 end) {
 bool gpu_window_find_span(u64 address, GpuAddress* out, u64* base_out, u64* end_out, bool* escaped_out) {
     u32 snap_slot;
     const WindowSnapshot* snap = snap_enter(&snap_slot);
-    const Window* sw = snap ? snapshot_find_window(snap, address) : nullptr;
+    const Window* sw = snap ? snapshot_find_window_cached(snap, address, snap_slot) : nullptr;
     if (!sw) {
         snap_leave(snap_slot);
         return false;
@@ -744,6 +804,13 @@ bool gpu_window_overlaps(u64 address, u64 size) {
     const WindowSnapshot* snap = snap_enter(&snap_slot);
     bool overlaps = false;
     if (snap) {
+        if (snap_slot != WINDOW_SNAP_OVERFLOW) {
+            const WindowSnapReaderSlot& s = g_snap_readers[snap_slot];
+            if (s.last_seq == snap->seq && s.last_base < end && s.last_end > address) {
+                snap_leave(snap_slot);
+                return true;
+            }
+        }
         u32 at = snapshot_at_or_below(snap, end - 1);
         overlaps = at > 0 && snap->entries[at - 1].end > address;
     }

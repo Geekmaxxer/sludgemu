@@ -46,7 +46,7 @@ bool log_once_flag(volatile long* flag);
 #define LOG_W_ONCE(ch, ...)                                                                                  \
     do {                                                                                                     \
         static volatile long s_logged_ = 0;                                                                  \
-        if (log_once_flag(&s_logged_))                                                                       \
+        if (!s_logged_ && log_once_flag(&s_logged_))                                                         \
             LOG_W(ch, __VA_ARGS__);                                                                          \
     } while (0)
 
@@ -54,7 +54,7 @@ bool log_once_flag(volatile long* flag);
 #define LOG_E_ONCE(ch, ...)                                                                                  \
     do {                                                                                                     \
         static volatile long s_logged_ = 0;                                                                  \
-        if (log_once_flag(&s_logged_))                                                                       \
+        if (!s_logged_ && log_once_flag(&s_logged_))                                                         \
             LOG_E(ch, __VA_ARGS__);                                                                          \
     } while (0)
 
@@ -62,6 +62,6 @@ bool log_once_flag(volatile long* flag);
 #define UNIMPLEMENTED(ch)                                                                                    \
     do {                                                                                                     \
         static volatile long s_unimpl_hit_ = 0;                                                              \
-        if (log_once_flag(&s_unimpl_hit_))                                                                   \
+        if (!s_unimpl_hit_ && log_once_flag(&s_unimpl_hit_))                                                 \
             LOG_W(ch, "UNIMPLEMENTED: %s (%s:%d)", __FUNCTION__, __FILE__, __LINE__);                        \
     } while (0)

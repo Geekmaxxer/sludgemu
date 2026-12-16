@@ -3,11 +3,12 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <xmmintrin.h>
 
 #define KEY_EMPTY   0ull
 #define KEY_REMOVED 1ull
 
-static u64 mix(u64 v, u64 h) {
+static inline u64 mix(u64 v, u64 h) {
     h ^= v;
     h *= 0x9E3779B97F4A7C15ull;
     return h ^ (h >> 29);
@@ -28,15 +29,40 @@ u64 target_texture_class(const D3D12_RESOURCE_DESC1& d, u32 mips, u64 start) {
     return h ? h : 1; // 0 means no class
 }
 
-static u32 slot_of(u64 key, u64 klass, u32 capacity) {
-    return (u32)(mix(klass, key * 0x9E3779B97F4A7C15ull) >> 32) & (capacity - 1);
+static inline u32 slot_of_zero(u64 key, u32 mask) {
+    u64 h = key * 0x9E3779B97F4A7C15ull;
+    h ^= h >> 29;
+    return (u32)(h >> 32) & mask;
+}
+
+static inline u32 slot_of(u64 key, u64 klass, u32 capacity) {
+    u32 mask = capacity - 1;
+    if (!klass)
+        return slot_of_zero(key, mask);
+    return (u32)(mix(klass, key * 0x9E3779B97F4A7C15ull) >> 32) & mask;
+}
+
+static inline u64* tile_find_zero(const TileClassMap* m, u64 key) {
+    if (!m->capacity || key <= KEY_REMOVED)
+        return nullptr;
+    u32 mask = m->capacity - 1;
+    for (u32 i = slot_of_zero(key, mask), n = 0; n < m->capacity; i = (i + 1) & mask, n++) {
+        TileClassEntry& e = m->entries[i];
+        if (e.key == key && e.klass == 0)
+            return &e.value;
+        if (e.key == KEY_EMPTY)
+            return nullptr;
+    }
+    return nullptr;
 }
 
 u64* tile_class_find(const TileClassMap* m, u64 key, u64 klass) {
-    if (!m->capacity || key == KEY_EMPTY || key == KEY_REMOVED)
+    if (!m->capacity || key <= KEY_REMOVED)
         return nullptr;
-    for (u32 i = slot_of(key, klass, m->capacity), n = 0; n < m->capacity;
-         i = (i + 1) & (m->capacity - 1), n++) {
+    if (!klass)
+        return tile_find_zero(m, key);
+    u32 mask = m->capacity - 1;
+    for (u32 i = slot_of(key, klass, m->capacity), n = 0; n < m->capacity; i = (i + 1) & mask, n++) {
         TileClassEntry& e = m->entries[i];
         if (e.key == key && e.klass == klass)
             return &e.value;
@@ -46,9 +72,9 @@ u64* tile_class_find(const TileClassMap* m, u64 key, u64 klass) {
     return nullptr;
 }
 
-// Room for one more entry: at most half the entries in use, removed ones included.
+// Room for one more entry: at most half the entries in use (backward-shift deletion leaves no tombstones).
 static bool make_room(TileClassMap* m) {
-    if ((m->used + 1) * 2 <= m->capacity)
+    if ((m->live + 1) * 2 <= m->capacity)
         return true;
     u32 capacity = 1024;
     while (capacity < (m->live + 1) * 4)
@@ -56,13 +82,14 @@ static bool make_room(TileClassMap* m) {
     TileClassEntry* entries = (TileClassEntry*)calloc(capacity, sizeof(TileClassEntry));
     if (!entries)
         return false;
+    u32 mask = capacity - 1;
     for (u32 i = 0; i < m->capacity; i++) {
         const TileClassEntry& e = m->entries[i];
-        if (e.key == KEY_EMPTY || e.key == KEY_REMOVED)
+        if (e.key == KEY_EMPTY)
             continue;
         u32 at = slot_of(e.key, e.klass, capacity);
         while (entries[at].key != KEY_EMPTY)
-            at = (at + 1) & (capacity - 1);
+            at = (at + 1) & mask;
         entries[at] = e;
     }
     free(m->entries);
@@ -73,18 +100,33 @@ static bool make_room(TileClassMap* m) {
 }
 
 u64* tile_class_get(TileClassMap* m, u64 key, u64 klass) {
-    if (key == KEY_EMPTY || key == KEY_REMOVED)
+    if (key <= KEY_REMOVED)
         return nullptr;
-    if (u64* v = tile_class_find(m, key, klass))
-        return v;
+    if (m->capacity) {
+        u32 mask = m->capacity - 1;
+        for (u32 i = slot_of(key, klass, m->capacity), n = 0; n < m->capacity; i = (i + 1) & mask, n++) {
+            TileClassEntry& e = m->entries[i];
+            if (e.key == key && e.klass == klass)
+                return &e.value;
+            if (e.key == KEY_EMPTY) {
+                if ((m->live + 1) * 2 <= m->capacity) {
+                    e = {key, klass, 0};
+                    m->used++;
+                    m->live++;
+                    return &e.value;
+                }
+                break;
+            }
+        }
+    }
     if (!make_room(m))
         return nullptr;
+    u32 mask = m->capacity - 1;
     u32 at = slot_of(key, klass, m->capacity);
-    while (m->entries[at].key != KEY_EMPTY && m->entries[at].key != KEY_REMOVED)
-        at = (at + 1) & (m->capacity - 1);
-    if (m->entries[at].key == KEY_EMPTY)
-        m->used++;
+    while (m->entries[at].key != KEY_EMPTY)
+        at = (at + 1) & mask;
     m->entries[at] = {key, klass, 0};
+    m->used++;
     m->live++;
     return &m->entries[at].value;
 }
@@ -94,7 +136,21 @@ void tile_class_erase(TileClassMap* m, u64 key, u64 klass) {
     if (!v)
         return;
     TileClassEntry* e = (TileClassEntry*)((u8*)v - offsetof(TileClassEntry, value));
-    e->key = KEY_REMOVED;
+    u32 mask = m->capacity - 1;
+    u32 hole = (u32)(e - m->entries);
+    for (u32 scan = (hole + 1) & mask;; scan = (scan + 1) & mask) {
+        const TileClassEntry& ne = m->entries[scan];
+        if (ne.key == KEY_EMPTY) {
+            m->entries[hole] = {};
+            break;
+        }
+        u32 home = slot_of(ne.key, ne.klass, m->capacity);
+        if (((hole - home) & mask) < ((scan - home) & mask)) {
+            m->entries[hole] = ne;
+            hole = scan;
+        }
+    }
+    m->used--;
     m->live--;
 }
 
@@ -108,10 +164,13 @@ void tile_class_map_free(TileClassMap* m) {
 // (key, class) counts the textures of the class holding the tile; (key, 0) counts all of them.
 
 bool tile_holder_add(TileClassMap* m, u64 key, u64 klass) {
-    if (!tile_class_get(m, key, 0))
+    u64* total = tile_class_get(m, key, 0);
+    if (!total)
         return false;
+    TileClassEntry* before = m->entries;
     u64* count = tile_class_get(m, key, klass);
-    u64* total = tile_class_find(m, key, 0); // after: making room for `count` may have moved it
+    if (m->entries != before)
+        total = tile_find_zero(m, key); // making room for `count` moved `total`
     if (!count) {
         if (!*total)
             tile_class_erase(m, key, 0);
@@ -128,13 +187,13 @@ void tile_holder_remove(TileClassMap* m, u64 key, u64 klass) {
         return;
     if (--*count == 0)
         tile_class_erase(m, key, klass);
-    u64* total = tile_class_find(m, key, 0);
+    u64* total = tile_find_zero(m, key);
     if (total && --*total == 0)
         tile_class_erase(m, key, 0);
 }
 
 bool tile_held_by_other(const TileClassMap* m, u64 key, u64 klass) {
-    const u64* total = tile_class_find(m, key, 0);
+    const u64* total = tile_find_zero(m, key);
     if (!total)
         return false;
     const u64* count = tile_class_find(m, key, klass);
@@ -152,7 +211,7 @@ void tile_owner_set(TileClassMap* m, u64 key, u64 klass) {
 }
 
 u64 tile_owner(const TileClassMap* m, u64 key) {
-    const u64* owner = tile_class_find(m, key, 0);
+    const u64* owner = tile_find_zero(m, key);
     return owner ? *owner : 0;
 }
 
@@ -161,7 +220,12 @@ void tile_owner_clear(TileClassMap* m, u64 key) {
 }
 
 bool tile_owned_by_other(const TileClassMap* m, const u64* keys, u32 count, u64 klass) {
+    if (!m->capacity || !m->live)
+        return false;
+    u32 mask = m->capacity - 1;
     for (u32 i = 0; i < count; i++) {
+        if (i + 4 < count && keys[i + 4] > KEY_REMOVED)
+            _mm_prefetch((const char*)&m->entries[slot_of_zero(keys[i + 4], mask)], _MM_HINT_T0);
         u64 owner = tile_owner(m, keys[i]);
         if (owner && owner != klass)
             return true;
