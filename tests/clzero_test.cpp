@@ -507,7 +507,7 @@ static void test_cpu_patch() {
     CpuPatchState st = {};
 
     // 1. Live SSE4a tests (both non-AVX SSE2 path and AVX path when supported):
-    // Includes all observed GTA VI encodings + edge cases (dst==src, high regs, len==0, idx+len>64, EXTRQ).
+    // Includes every encoding seen in titles so far + edge cases (dst==src, high regs, len==0, idx+len>64, EXTRQ).
     struct Sse4aCase {
         u8 bytes[8];
         u32 len;

@@ -301,6 +301,16 @@ static bool patch_clwb(u8* ip, const PeImage* image) {
     return ok;
 }
 
+// A #UD at a site another thread patched meanwhile: this thread read the old instruction, which then
+// changed to 0x06 or the call under it, so nothing below recognized it. The patching thread holds the lock
+// from its 0x06 until it records the site: once the lock is free, the call is there to run.
+static bool patched_meanwhile(const u8* ip) {
+    AcquireSRWLockShared(&g_patch_lock);
+    bool known = cpu_patch_site_known(&g_patch_state, ip);
+    ReleaseSRWLockShared(&g_patch_lock);
+    return known;
+}
+
 static LONG CALLBACK compat_handler(EXCEPTION_POINTERS* ep) {
     if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION)
         return EXCEPTION_CONTINUE_SEARCH;
@@ -341,9 +351,9 @@ static LONG CALLBACK compat_handler(EXCEPTION_POINTERS* ep) {
     }
     if (g_patch_clwb && patch_clwb(ip, image))
         return EXCEPTION_CONTINUE_EXECUTION; // resumes on the NOP
-    if (g_patch_monitorx)
-        return patch_wait_instruction(ip);
-    return EXCEPTION_CONTINUE_SEARCH;
+    if (g_patch_monitorx && patch_wait_instruction(ip) == EXCEPTION_CONTINUE_EXECUTION)
+        return EXCEPTION_CONTINUE_EXECUTION;
+    return patched_meanwhile(ip) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
 }
 
 void cpu_compat_init() {
@@ -351,7 +361,9 @@ void cpu_compat_init() {
     g_patch_monitorx = !host_has_monitorx();
     g_emulate_sse4a = !host_has_sse4a();
     g_patch_clwb = !host_has_clwb();
-    g_patch_state.use_avx = cpu_patch_host_has_avx();
+    // The SSE2/GPR stub shapes: they match the legacy-SSE instructions they replace (a VEX.256 reload
+    // would dirty the upper YMM state around title SSE code) and have unwind data (cpu_patch_stub_unwind).
+    g_patch_state.use_avx = false;
     if (!g_emulate_clzero && !g_patch_monitorx && !g_emulate_sse4a && !g_patch_clwb)
         return;
     LOG_I("cpu", "host CPU lacks%s%s%s%s; handling them for console code", g_emulate_clzero ? " CLZERO" : "",

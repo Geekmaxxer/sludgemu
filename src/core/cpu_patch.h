@@ -452,8 +452,54 @@ struct CpuPatchState {
     u32 slab_count;
     const u8* sites[CPU_PATCH_SITES_CAP];
     u32 site_count;
+    RUNTIME_FUNCTION* tables[CPU_PATCH_SITES_LIMIT]; // registered unwind entries (one per stub)
+    u32 table_count;
     bool use_avx;
 };
+
+// Unwind data for a stub, so a fault inside it (a store of a CLZERO loop) can be walked out of: the
+// title's exception handling and crash reports unwind from there. A stub's prologue is pushes and stack
+// allocations only (pushfq, push reg, sub rsp, imm8) before its first other instruction; the AVX stub
+// shapes interleave other instructions and are described by nothing here (production uses the SSE2/GPR
+// shapes, see cpu_compat.cpp).
+struct CpuStubUnwind {
+    u8 codes[16][2]; // in prologue order: offset after the instruction, UnwindOp | OpInfo << 4
+    u32 count;
+    u32 prolog;
+};
+
+static inline void cpu_patch_stub_unwind(const u8* code, u32 len, CpuStubUnwind* uw) {
+    const u8 k_push_nonvol = 0, k_alloc_small = 2;
+    uw->count = 0;
+    u32 i = 0;
+    while (i < len && uw->count < 16 && i < 255) {
+        u8 op = 0, info = 0;
+        if (code[i] == 0x9c) { // pushfq: 8 bytes of stack
+            i += 1;
+            op = k_alloc_small;
+            info = 0;
+        } else if (code[i] >= 0x50 && code[i] <= 0x57) {
+            info = (u8)(code[i] - 0x50);
+            i += 1;
+            op = k_push_nonvol;
+        } else if (code[i] == 0x41 && i + 1 < len && code[i + 1] >= 0x50 && code[i + 1] <= 0x57) {
+            info = (u8)(8 + code[i + 1] - 0x50);
+            i += 2;
+            op = k_push_nonvol;
+        } else if (code[i] == 0x48 && i + 3 < len && code[i + 1] == 0x83 && code[i + 2] == 0xec &&
+                   code[i + 3] && (code[i + 3] & 7) == 0 && code[i + 3] <= 128) {
+            info = (u8)(code[i + 3] / 8 - 1);
+            i += 4;
+            op = k_alloc_small;
+        } else {
+            break;
+        }
+        uw->codes[uw->count][0] = (u8)i;
+        uw->codes[uw->count][1] = (u8)(op | (info << 4));
+        uw->count++;
+    }
+    uw->prolog = i;
+}
 
 static inline bool cpu_patch_rel32_ok(const u8* ip, const u8* target) {
     s64 disp = (s64)(uintptr_t)target - (s64)(uintptr_t)(ip + 5);
@@ -563,7 +609,7 @@ static inline const u8* cpu_patch_alloc_near(CpuPatchState* st, const u8* ip, co
                                              u32 stub_len) {
     if (!stub_bytes || !stub_len || stub_len > CPU_PATCH_SLAB_SIZE)
         return nullptr;
-    u32 aligned = (u32)ALIGN_UP((u64)stub_len, 16);
+    u32 aligned = (u32)ALIGN_UP((u64)stub_len, 16) + 64; // with room for its unwind data
     CpuPatchSlab* chosen = nullptr;
     for (u32 i = 0; i < st->slab_count; i++) {
         CpuPatchSlab& s = st->slabs[i];
@@ -584,13 +630,42 @@ static inline const u8* cpu_patch_alloc_near(CpuPatchState* st, const u8* ip, co
         chosen->cap = CPU_PATCH_SLAB_SIZE;
     }
     u8* dst = chosen->base + chosen->used;
+    // After the stub: its UNWIND_INFO (codes in reverse prologue order, an even count), then the
+    // RUNTIME_FUNCTION naming both (it must stay valid while registered: the slab is never reused).
+    CpuStubUnwind uw;
+    cpu_patch_stub_unwind(stub_bytes, stub_len, &uw);
+    u32 info_at = (u32)ALIGN_UP((u64)stub_len, 4);
+    u32 info_len = 4 + 2 * (u32)ALIGN_UP((u64)uw.count, 2);
+    u32 rf_at = info_at + info_len;
+    u32 total = rf_at + (u32)sizeof(RUNTIME_FUNCTION);
+    u32 total_aligned = (u32)ALIGN_UP((u64)total, 16);
+    if (chosen->used + total_aligned > chosen->cap || st->table_count >= CPU_PATCH_SITES_LIMIT)
+        return nullptr;
     DWORD old = 0;
-    if (!VirtualProtect(dst, stub_len, PAGE_EXECUTE_READWRITE, &old))
+    if (!VirtualProtect(dst, total, PAGE_EXECUTE_READWRITE, &old))
         return nullptr;
     memcpy(dst, stub_bytes, stub_len);
-    VirtualProtect(dst, stub_len, PAGE_EXECUTE_READ, &old);
+    u8* info = dst + info_at;
+    memset(dst + stub_len, 0xcc, info_at - stub_len);
+    info[0] = 1; // version 1, no flags
+    info[1] = (u8)uw.prolog;
+    info[2] = (u8)uw.count;
+    info[3] = 0; // no frame register
+    for (u32 k = 0; k < uw.count; k++) {
+        info[4 + 2 * k] = uw.codes[uw.count - 1 - k][0];
+        info[5 + 2 * k] = uw.codes[uw.count - 1 - k][1];
+    }
+    if (uw.count & 1)
+        info[4 + 2 * uw.count] = info[5 + 2 * uw.count] = 0;
+    RUNTIME_FUNCTION* rf = (RUNTIME_FUNCTION*)(dst + rf_at);
+    rf->BeginAddress = (DWORD)(dst - chosen->base);
+    rf->EndAddress = (DWORD)(dst + stub_len - chosen->base);
+    rf->UnwindData = (DWORD)(info - chosen->base);
+    VirtualProtect(dst, total, PAGE_EXECUTE_READ, &old);
     FlushInstructionCache(GetCurrentProcess(), dst, stub_len);
-    chosen->used += aligned;
+    if (RtlAddFunctionTable(rf, 1, (DWORD64)(uintptr_t)chosen->base))
+        st->tables[st->table_count++] = rf;
+    chosen->used += total_aligned;
     return dst;
 }
 
@@ -632,6 +707,8 @@ static inline bool cpu_patch_write_call(u8* ip, u32 insn_len, const u8* target) 
 }
 
 static inline void cpu_patch_destroy(CpuPatchState* st) {
+    for (u32 i = 0; i < st->table_count; i++)
+        RtlDeleteFunctionTable(st->tables[i]);
     for (u32 i = 0; i < st->slab_count; i++) {
         if (st->slabs[i].base)
             VirtualFree(st->slabs[i].base, 0, MEM_RELEASE);
