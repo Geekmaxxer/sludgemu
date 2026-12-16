@@ -4040,6 +4040,7 @@ struct RaceStormCtx {
     u32 id;
     volatile long* stop;
     volatile LONG64* writes;
+    volatile long* writing; // writers that wrote once
 };
 
 static DWORD WINAPI race_storm_writer(void* arg) {
@@ -4049,6 +4050,8 @@ static DWORD WINAPI race_storm_writer(void* arg) {
         u32 p = (iter + c->id) % c->page_count;
         u32 off = (c->id * 64u) + ((iter & 15u) * 256u);
         *(volatile u32*)(c->base + (u64)p * PAGE + off) = iter ^ (c->id << 24);
+        if (!iter)
+            InterlockedIncrement(c->writing);
         iter++;
     }
     InterlockedAdd64(c->writes, (LONG64)iter);
@@ -4150,13 +4153,18 @@ static void test_tracking_race_fastpath() {
 
             volatile long stop = 0;
             volatile LONG64 total_writes = 0;
+            volatile long writing = 0;
             RaceStormCtx ctx[4] = {};
             HANDLE threads[4] = {};
             for (u32 t = 0; t < 4; t++) {
-                ctx[t] = {ph, n_pages, t, &stop, &total_writes};
+                ctx[t] = {ph, n_pages, t, &stop, &total_writes, &writing};
                 threads[t] = CreateThread(nullptr, 0, race_storm_writer, &ctx[t], 0, nullptr);
                 CHECK(threads[t] != nullptr);
             }
+            // The storm needs the writers running: re-arming watches already armed is quick enough to end
+            // before a thread starts.
+            for (u32 ms = 0; writing < 4 && ms < 5000; ms++)
+                Sleep(1);
             for (u32 iter = 0; iter < 600; iter++) {
                 u32 p = iter % n_pages;
                 mem_watch_writes(ph + (u64)p * PAGE, PAGE, kClientA);
