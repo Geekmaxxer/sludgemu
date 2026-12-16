@@ -2534,9 +2534,9 @@ static bool mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 deskto
     u32 rec_epoch = *(const volatile u32*)&t->records.epoch;
     ConsoleDescriptorHeap::NativeView* seen = heap->native ? &heap->native[desktop_index] : nullptr;
     bool same = seen && seen->generation && seen->address == id && seen_is_record(seen->records);
-    if (same && rec_epoch != 0 && seen->epoch != 0 && (u32)(rec_epoch - seen->epoch) < 8u) {
-        // Touched within the last 8 epochs (<=2.0 s; grace is 16 epochs = 4.0 s): guaranteed live, skip
-        // ViewRecord lookup.
+    if (same && rec_epoch != 0 && seen->epoch != 0 &&
+        (u32)(rec_epoch - seen->epoch) < VIEW_RECORD_SKIP_EPOCHS) {
+        // Touched within half the grace window: guaranteed live, skip ViewRecord lookup.
         if (heap->shadow_cpu && !(type_word & DESCRIPTOR_MARKER_IMAGE)) {
             u64 t0, t1;
             memcpy(&t0, console + 16, 8);
@@ -3247,7 +3247,8 @@ static void mirror_range(ConsoleDescriptorHeap* heap, u32 first, u32 count, u32 
                        ((tw = (u32)(q[0] >> 32)) & 0xFF) == (u32)heap->desktop_type &&
                        (tw & DESCRIPTOR_MARKER_RECORD)) {
                 if (seen->generation && seen_is_record(seen->records) && seen->address == q[1]) {
-                    if (fast_rec_epoch != 0 && seen->epoch != 0 && (u32)(fast_rec_epoch - seen->epoch) < 7u &&
+                    if (fast_rec_epoch != 0 && seen->epoch != 0 &&
+                        (u32)(fast_rec_epoch - seen->epoch) < VIEW_RECORD_SKIP_EPOCHS - 1u &&
                         ((tw & DESCRIPTOR_MARKER_IMAGE) || (seen->tail[0] == q[2] && seen->tail[1] == q[3])))
                         continue;
                 }

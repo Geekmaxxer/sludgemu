@@ -64,9 +64,13 @@ static_assert(sizeof(ViewKey) == 120, "view key layout");
 #define VIEW_RECORD_MAX_CHUNKS  1024
 
 // Epochs advance at most this often (view_records_tick): unreferenced records go some seconds after their
-// last use, however fast or slow frames are.
+// last use, however fast or slow frames are. Mirror fast paths skip ViewRecord touches while within
+// VIEW_RECORD_SKIP_EPOCHS (half the grace window, keeping at least a full half-window safety margin).
 #define VIEW_RECORD_EPOCH_MS     250
-#define VIEW_RECORD_GRACE_EPOCHS 16
+#define VIEW_RECORD_GRACE_EPOCHS 8
+#define VIEW_RECORD_SKIP_EPOCHS  (VIEW_RECORD_GRACE_EPOCHS / 2)
+static_assert(VIEW_RECORD_SKIP_EPOCHS >= 2 && VIEW_RECORD_SKIP_EPOCHS * 2 <= VIEW_RECORD_GRACE_EPOCHS,
+              "skip window must stay strictly inside half the grace window");
 
 enum ViewRecordState : u8 {
     VIEW_RECORD_FREE,
