@@ -494,7 +494,7 @@ bool gpu_eager_record(ID3D12GraphicsCommandList* list, GpuRing* staging) {
         l7->SetComputeRootShaderResourceView(ROOT_LIST, staging->buffer->GetGPUVirtualAddress() + entries);
         l7->SetComputeRootUnorderedAccessView(ROOT_EAGER, g_eager.eager_address);
         l7->SetComputeRootUnorderedAccessView(ROOT_SNAPSHOTS, g_eager.snapshots_address);
-        l7->Dispatch(syncs, 16, 1); // a group per 4 KiB of each page
+        l7->Dispatch(syncs, 1, 1);
         g_eager.stats.merges += syncs;
     }
     g_eager.sync_count = 0;
