@@ -306,23 +306,23 @@ static void test_root_view_cache() {
     root_view_epoch_bump_all(&table);
     CHECK(root_view_epoch_read(&table, cbv_va) != e3);
 
-    // g_root_views entry merge: coalesces flags on same key when pin_pages >= prev_pages.
+    // g_root_views entries are replaced whole: a span pinned for some flags never gains others.
     const u64 page_idx = 0x12345ull;
     const u64 base_key = (page_idx << (ROOT_VIEW_EPOCH_BITS + ROOT_VIEW_PAGES_BITS + ROOT_VIEW_FLAG_BITS)) |
                          (7ull << (ROOT_VIEW_PAGES_BITS + ROOT_VIEW_FLAG_BITS));
     u64 entry = 0;
     CHECK(root_view_entry_merge(0, base_key, 2, 4 /* unaligned */, &entry));
     CHECK(entry == (base_key | (2ull << ROOT_VIEW_FLAG_BITS) | 4ull));
-    // Wider SRV (64 pages, wide=2) on same key merges flags (4 | 2 = 6).
+    // A wider view (64 pages, wide=2) replaces it with its own flags only.
     u64 entry2 = 0;
     CHECK(root_view_entry_merge(entry, base_key, 64, 2 /* wide */, &entry2));
-    CHECK(entry2 == (base_key | (64ull << ROOT_VIEW_FLAG_BITS) | 6ull));
-    // Redundant lookup with subset of flags and <= pages produces no write.
+    CHECK(entry2 == (base_key | (64ull << ROOT_VIEW_FLAG_BITS) | 2ull));
+    // A lookup with a subset of the flags and no more pages writes nothing.
     u64 entry3 = 0;
-    CHECK(!root_view_entry_merge(entry2, base_key, 2, 4, &entry3));
-    // Smaller pin_pages with a brand-new flag does not falsely carry wider prior flags.
+    CHECK(!root_view_entry_merge(entry2, base_key, 2, 2, &entry3));
+    // A new flag replaces the entry, even with fewer pages.
     u64 entry4 = 0;
-    CHECK(root_view_entry_merge(base_key | (64ull << ROOT_VIEW_FLAG_BITS) | 2ull, base_key, 2, 4, &entry4));
+    CHECK(root_view_entry_merge(entry2, base_key, 2, 4, &entry4));
     CHECK(entry4 == (base_key | (2ull << ROOT_VIEW_FLAG_BITS) | 4ull));
 }
 

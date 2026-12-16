@@ -60,8 +60,9 @@ inline void root_view_epoch_bump_all(RootViewEpochTable* t) {
 }
 
 // Computes an updated g_root_views entry when `seen` missed or had fewer pages/flags than
-// (`base_key`, `pin_pages`, `need_flags`). Preserves prior flags when `same_key && pin_pages >= prev_pages`
-// so CBV (unaligned) and SRV (wide) views on the same page coalesce instead of thrashing each other.
+// (`base_key`, `pin_pages`, `need_flags`). Entries are replaced whole, never merged: the pages an entry
+// covers are the ones pinned for its own flags, so flags of another view must not be added to a span
+// pinned without them (a wide view's span is too short for a wide unaligned one).
 inline bool root_view_entry_merge(u64 seen, u64 base_key, u64 pin_pages, u64 need_flags, u64* out_entry) {
     const u64 key_mask = ~((1ull << (ROOT_VIEW_PAGES_BITS + ROOT_VIEW_FLAG_BITS)) - 1u);
     const u64 flag_mask = (1ull << ROOT_VIEW_FLAG_BITS) - 1u;
@@ -69,21 +70,8 @@ inline bool root_view_entry_merge(u64 seen, u64 base_key, u64 pin_pages, u64 nee
     bool same_key = (seen & key_mask) == base_key;
     u64 prev_flags = same_key ? (seen & flag_mask) : 0u;
     u64 prev_pages = same_key ? ((seen >> ROOT_VIEW_FLAG_BITS) & pages_mask) : 0u;
-    if (!same_key) {
-        *out_entry = base_key | (pin_pages << ROOT_VIEW_FLAG_BITS) | need_flags;
-        return true;
-    }
-    if (pin_pages >= prev_pages) {
-        u64 merged_flags = prev_flags | need_flags;
-        if (merged_flags != prev_flags || pin_pages > prev_pages) {
-            *out_entry = base_key | (pin_pages << ROOT_VIEW_FLAG_BITS) | merged_flags;
-            return true;
-        }
+    if (same_key && (need_flags & ~prev_flags) == 0 && pin_pages <= prev_pages)
         return false;
-    }
-    if ((need_flags & ~prev_flags) != 0) {
-        *out_entry = base_key | (pin_pages << ROOT_VIEW_FLAG_BITS) | need_flags;
-        return true;
-    }
-    return false;
+    *out_entry = base_key | (pin_pages << ROOT_VIEW_FLAG_BITS) | need_flags;
+    return true;
 }

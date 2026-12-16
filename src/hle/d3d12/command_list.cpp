@@ -414,12 +414,9 @@ static void store_root_page_cache(ConsoleCommandList* self, u64 page_va, u64 des
     if (!self->root_page_gen)
         self->root_page_gen = 1;
     ConsoleCommandList::RootPageEntry& e = self->root_page_cache[root_page_slot(page_va >> MEM_PAGE_SHIFT)];
-    // Preserve prior flags only when the new span covers at least as many pages on the same key.
-    u8 merged_flags = (e.list_gen == self->root_page_gen && e.page_va == page_va && e.epoch == epoch &&
-                       pin_pages >= e.pin_pages)
-                          ? (u8)(e.flags | flags)
-                          : flags;
-    e = {page_va, desktop_page_va, epoch, self->root_page_gen, (u16)pin_pages, merged_flags, 0};
+    // Replaced whole, never merged: the pages an entry covers are the ones pinned for its own flags,
+    // so flags of another view must not be added to a span pinned without them.
+    e = {page_va, desktop_page_va, epoch, self->root_page_gen, (u16)pin_pages, flags, 0};
 }
 
 // Root descriptors and buffer views: title GPU addresses become desktop ones. Address 0 stays 0.
@@ -1141,46 +1138,10 @@ static ID3D12GraphicsCommandList8* held_list_pool_take(D3D12_COMMAND_LIST_TYPE t
 // Clears only the live control/mask/count/pointer fields of ListState (leaving ~7 KiB of payload
 // arrays such as RootArgs::value/heap/constants, UserData::image/views, vertex_buffers, viewports,
 // scissors and sample_positions untouched until their guards are set).
+// Everything a recording set goes (ROOT_ARG_NONE and D3D_PRIMITIVE_TOPOLOGY_UNDEFINED are 0): a field
+// left out of a selective reset would carry one recording's state into the next.
 static void reset_list_state(ListState* s) {
-    s->heaps[0] = s->heaps[1] = nullptr;
-    s->title_heaps[0] = s->title_heaps[1] = nullptr;
-    s->graphics.signature = nullptr;
-    s->compute.signature = nullptr;
-    memset(s->graphics.kind, ROOT_ARG_NONE, sizeof(s->graphics.kind));
-    memset(s->compute.kind, ROOT_ARG_NONE, sizeof(s->compute.kind));
-    s->user_data_dirty[0] = s->user_data_dirty[1] = false;
-    s->emitted_user_data[0].valid = s->emitted_user_data[1].valid = false;
-    s->root_dirty_mask[0] = s->root_dirty_mask[1] = 0;
-    s->emitted_table_pso[0] = s->emitted_table_pso[1] = nullptr;
-    s->resolved_pipeline[0] = s->resolved_pipeline[1] = nullptr;
-    s->resolved_desktop[0] = s->resolved_desktop[1] = nullptr;
-    s->resolved_signature[0] = s->resolved_signature[1] = nullptr;
-    s->pipeline = nullptr;
-    s->bound = nullptr;
-    s->bound_signature[0] = s->bound_signature[1] = nullptr;
-    s->outputs = {};
-    s->topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
-    s->vertex_buffer_mask = 0;
-    s->has_index_buffer = false;
-    s->viewport_count = 0;
-    s->scissor_count = 0;
-    s->has_targets = false;
-    s->render_target_count = 0;
-    s->has_depth = false;
-    s->has_blend_factor = false;
-    s->has_stencil_ref = false;
-    s->has_depth_bounds = false;
-    s->predication = nullptr;
-    s->has_sample_mask_x = false;
-    s->resolved_quad_mask = false;
-    s->has_shading_rate = false;
-    s->shading_rate_image = nullptr;
-    s->has_view_instance_mask = false;
-    s->sample_positions_per_pixel = 0;
-    s->sample_position_pixels = 0;
-    s->stream_output_mask = 0;
-    s->in_render_pass = false;
-    s->targets_pending = 0;
+    memset(s, 0, sizeof(*s));
 }
 
 // --- segments ----------------------------------------------------------------------------------------
@@ -1218,8 +1179,11 @@ static HRESULT begin_segment(ConsoleCommandList* self, u32 index) {
     }
     if (!seg.list) {
         seg.list = held_list_pool_take(self->type);
-        if (seg.list && index > 0)
-            self->live_tail_lists++;
+        if (seg.list) {
+            gpu_set_name(seg.list, "title list %p part %u", (void*)self, index); // not its last owner's
+            if (index > 0)
+                self->live_tail_lists++;
+        }
     }
     if (seg.list) {
         hr = seg.list->Reset(desktop_alloc, nullptr);
@@ -1502,7 +1466,7 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
     self->open_occlusion_count = 0;
     if ((++self->reset_count & 63u) == 0)
         depth_twins_report();
-    if ((self->reset_count & 4095u) == 0)
+    if ((self->reset_count & 1023u) == 0)
         root_view_epoch_bump_all(
             &g_root_view_epochs); // periodic safety refresh (mapping changes bump buckets)
     reset_list_state(&self->state);
