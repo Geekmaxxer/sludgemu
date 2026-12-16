@@ -9,7 +9,7 @@
 // at all whatever its count, until it is given back.
 //
 // Lock order: range lock, then phys lock (briefly, to find frames), then the tracking lock.
-// VirtualProtect runs outside the tracking lock under per-512 KiB stripe locks while range_lock is
+// VirtualProtect runs outside the tracking lock under per-64 KiB stripe locks while range_lock is
 // still held (never hold g_track.lock and any stripe lock together; multi-stripe coalescing acquires
 // stripe locks strictly in ascending stripe-index order).
 // Listeners are called with no locks held.
@@ -514,7 +514,7 @@ static void protect_va(const RangeSlot* s, u64 start, u64 end, u32 level) {
 }
 
 // Address ranges whose protection changed, collected under g_track.lock and applied after releasing
-// g_track.lock via sync_va_runs() under per-512 KiB stripe locks.
+// g_track.lock via sync_va_runs() under per-64 KiB stripe locks.
 struct VaRun {
     u64 start, end, canon_start;
     const RangeSlot* range;
@@ -802,7 +802,7 @@ static bool collect_stripes_sorted(u64 start, u64 end, u16* stripes, u32* count,
 }
 
 // Synchronizes OS page protections for all collected VA runs to each page's current tracking level.
-// Called with g_mem.range_lock held and g_track.lock NOT held; serializes VirtualProtect per 512 KiB
+// Called with g_mem.range_lock held and g_track.lock NOT held; serializes VirtualProtect per 64 KiB
 // VA stripe (acquiring multiple stripes strictly in ascending index order to coalesce contiguous
 // multi-stripe runs into a single VirtualProtect call) so concurrent threads racing on the same page
 // always converge on the latest count.
