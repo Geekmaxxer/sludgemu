@@ -1,10 +1,12 @@
 // Unit tests for bulk CLZERO loop emulation and consecutive-loop chaining (core/clzero_emu.h).
 
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
 
 #include "core/clzero_emu.h"
+#include "core/cpu_patch.h"
 #include "test.h"
 
 static bool all_bytes_eq(const u8* p, usize n, u8 val) {
@@ -13,6 +15,733 @@ static bool all_bytes_eq(const u8* p, usize n, u8 val) {
             return false;
     }
     return true;
+}
+
+// --- cpu_patch live-execution, guard-page, and multithreaded race tests ------------------------------
+
+static void test_emit4(CpuStubBuf* b, u32 v) {
+    if (b->n + 4 <= b->cap) {
+        memcpy(b->p + b->n, &v, 4);
+        b->n += 4;
+    } else {
+        b->overflow = true;
+    }
+}
+
+static void test_emit_ymm_rbx(CpuStubBuf* b, u8 reg, u32 disp, bool is_load, bool use_avx) {
+    u8 r_hi = (reg >> 3) & 1;
+    u8 r_lo = reg & 7;
+    u8 op = is_load ? 0x6f : 0x7f;
+    u8 modrm = (u8)(0x83 | (r_lo << 3)); // [rbx + disp32]
+    if (use_avx) {
+        cpu_stub_emit1(b, 0xc4);
+        cpu_stub_emit1(b, (u8)((r_hi ? 0x00 : 0x80) | 0x61));
+        cpu_stub_emit1(b, 0x7e);
+        cpu_stub_emit1(b, op);
+        cpu_stub_emit1(b, modrm);
+    } else {
+        cpu_stub_emit1(b, 0xf3);
+        if (r_hi)
+            cpu_stub_emit1(b, 0x44);
+        cpu_stub_emit1(b, 0x0f);
+        cpu_stub_emit1(b, op);
+        cpu_stub_emit1(b, modrm);
+    }
+    test_emit4(b, disp);
+}
+
+static void test_emit_ymm_rsp_disp(CpuStubBuf* b, u8 reg, u8 disp, bool is_load, bool use_avx) {
+    u8 r_hi = (reg >> 3) & 1;
+    u8 r_lo = reg & 7;
+    u8 op = is_load ? 0x6f : 0x7f;
+    u8 modrm = (u8)(0x44 | (r_lo << 3)); // [rsp + disp8]
+    if (use_avx) {
+        cpu_stub_emit1(b, 0xc4);
+        cpu_stub_emit1(b, (u8)((r_hi ? 0x00 : 0x80) | 0x61));
+        cpu_stub_emit1(b, 0x7e);
+        cpu_stub_emit1(b, op);
+        cpu_stub_emit1(b, modrm);
+    } else {
+        cpu_stub_emit1(b, 0xf3);
+        if (r_hi)
+            cpu_stub_emit1(b, 0x44);
+        cpu_stub_emit1(b, 0x0f);
+        cpu_stub_emit1(b, op);
+        cpu_stub_emit1(b, modrm);
+    }
+    cpu_stub_emit1(b, 0x24);
+    cpu_stub_emit1(b, disp);
+}
+
+static void test_emit_mov_reg_rbx(CpuStubBuf* b, u8 reg, u32 disp, bool load) {
+    cpu_stub_emit1(b, (u8)(0x48 | ((reg & 8) ? 4 : 0)));
+    cpu_stub_emit1(b, load ? 0x8b : 0x89);
+    cpu_stub_emit1(b, (u8)(0x83 | ((reg & 7) << 3)));
+    test_emit4(b, disp);
+}
+
+struct Sse4aLiveFrame {
+    alignas(32) u64 dst_in[4];
+    alignas(32) u64 src_in[4];
+    alignas(32) u64 dst_out[4];
+    alignas(32) u64 src_out[4];
+    u64 flags_in;
+    u64 flags_out;
+    u64 gpr_out[3]; // rax, rcx, rdx
+};
+
+static u64 test_sse4a_ref(const CpuPatchSse4aImm& op, u64 dst_lo, u64 src_lo) {
+    u64 mask = (op.len == 0 || op.len >= 64) ? ~0ull : ((1ull << op.len) - 1ull);
+    if (!op.is_insert)
+        return (dst_lo >> op.idx) & mask;
+    u64 shifted = mask << op.idx;
+    return (dst_lo & ~shifted) | ((src_lo << op.idx) & shifted);
+}
+
+static void test_run_sse4a_case(CpuPatchState* st, const u8* insn, u32 insn_len, bool use_avx) {
+    CpuPatchSse4aImm op = {};
+    CHECK(cpu_patch_decode_sse4a_imm(insn, insn + insn_len, &op));
+    CHECK(op.insn_len == insn_len);
+
+    u8 stub[128];
+    u32 stub_len = cpu_patch_emit_sse4a_stub(op, use_avx, stub, sizeof(stub));
+    CHECK(stub_len > 0 && stub_len <= sizeof(stub));
+
+    u8* code = (u8*)VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    CHECK(code != nullptr);
+    if (!code || !stub_len) {
+        if (code)
+            VirtualFree(code, 0, MEM_RELEASE);
+        return;
+    }
+
+    const u8* target = cpu_patch_alloc_near(st, code, stub, stub_len);
+    CHECK(target != nullptr);
+
+    CpuStubBuf b = {code, 0, 4096, false};
+    // push rbx; mov rbx, rcx; sub rsp, 64
+    cpu_stub_emit1(&b, 0x53);
+    cpu_stub_emit1(&b, 0x48);
+    cpu_stub_emit1(&b, 0x89);
+    cpu_stub_emit1(&b, 0xcb);
+    cpu_stub_emit1(&b, 0x48);
+    cpu_stub_emit1(&b, 0x83);
+    cpu_stub_emit1(&b, 0xec);
+    cpu_stub_emit1(&b, 0x40);
+
+    // Save caller's dst/src XMM/YMM (xmm6..15 are callee-saved on Win64).
+    test_emit_ymm_rsp_disp(&b, op.dst, 0, false, use_avx);
+    if (op.src != op.dst)
+        test_emit_ymm_rsp_disp(&b, op.src, 32, false, use_avx);
+
+    // Load test inputs into dst (and src if distinct).
+    test_emit_ymm_rbx(&b, op.dst, (u32)offsetof(Sse4aLiveFrame, dst_in), true, use_avx);
+    if (op.src != op.dst)
+        test_emit_ymm_rbx(&b, op.src, (u32)offsetof(Sse4aLiveFrame, src_in), true, use_avx);
+
+    // Load sentinel GPRs: rax, rcx, rdx.
+    cpu_stub_emit1(&b, 0x48);
+    cpu_stub_emit1(&b, 0xb8);
+    cpu_stub_emit8(&b, 0x1122334455667788ull);
+    cpu_stub_emit1(&b, 0x48);
+    cpu_stub_emit1(&b, 0xb9);
+    cpu_stub_emit8(&b, 0x2233445566778899ull);
+    cpu_stub_emit1(&b, 0x48);
+    cpu_stub_emit1(&b, 0xba);
+    cpu_stub_emit8(&b, 0x33445566778899aaull);
+
+    // Load preset RFLAGS: push qword ptr [rbx + flags_in]; popfq
+    cpu_stub_emit1(&b, 0xff);
+    cpu_stub_emit1(&b, 0xb3);
+    test_emit4(&b, (u32)offsetof(Sse4aLiveFrame, flags_in));
+    cpu_stub_emit1(&b, 0x9d);
+
+    // Inline original SSE4a bytes, then patch them in place with cpu_patch_write_call.
+    u32 site_off = b.n;
+    for (u32 i = 0; i < insn_len; i++)
+        cpu_stub_emit1(&b, insn[i]);
+
+    // Capture RFLAGS: pushfq; pop qword ptr [rbx + flags_out]
+    cpu_stub_emit1(&b, 0x9c);
+    cpu_stub_emit1(&b, 0x8f);
+    cpu_stub_emit1(&b, 0x83);
+    test_emit4(&b, (u32)offsetof(Sse4aLiveFrame, flags_out));
+
+    // Store sentinel GPRs.
+    test_emit_mov_reg_rbx(&b, 0, (u32)offsetof(Sse4aLiveFrame, gpr_out) + 0, false);
+    test_emit_mov_reg_rbx(&b, 1, (u32)offsetof(Sse4aLiveFrame, gpr_out) + 8, false);
+    test_emit_mov_reg_rbx(&b, 2, (u32)offsetof(Sse4aLiveFrame, gpr_out) + 16, false);
+
+    // Store dst (and src if distinct).
+    test_emit_ymm_rbx(&b, op.dst, (u32)offsetof(Sse4aLiveFrame, dst_out), false, use_avx);
+    if (op.src != op.dst)
+        test_emit_ymm_rbx(&b, op.src, (u32)offsetof(Sse4aLiveFrame, src_out), false, use_avx);
+
+    // Restore caller's XMM/YMM, vzeroupper (if AVX), add rsp, 64; pop rbx; ret.
+    if (op.src != op.dst)
+        test_emit_ymm_rsp_disp(&b, op.src, 32, true, use_avx);
+    test_emit_ymm_rsp_disp(&b, op.dst, 0, true, use_avx);
+    if (use_avx) {
+        cpu_stub_emit1(&b, 0xc5);
+        cpu_stub_emit1(&b, 0xf8);
+        cpu_stub_emit1(&b, 0x77);
+    }
+    cpu_stub_emit1(&b, 0x48);
+    cpu_stub_emit1(&b, 0x83);
+    cpu_stub_emit1(&b, 0xc4);
+    cpu_stub_emit1(&b, 0x40);
+    cpu_stub_emit1(&b, 0x5b);
+    cpu_stub_emit1(&b, 0xc3);
+
+    CHECK(!b.overflow);
+    CHECK(target && cpu_patch_write_call(code + site_off, insn_len, target));
+
+    Sse4aLiveFrame f = {};
+    f.dst_in[0] = 0xdeadbeefcafebabeull;
+    f.dst_in[1] = 0x0123456789abcdefull;
+    f.dst_in[2] = 0xaa55aa5511223344ull;
+    f.dst_in[3] = 0x55aa55aa99887766ull;
+    f.src_in[0] = 0xf0e1d2c3b4a59687ull;
+    f.src_in[1] = 0x13579bdf2468ace0ull;
+    f.src_in[2] = 0x7766554433221100ull;
+    f.src_in[3] = 0x8899aabbccddeeffull;
+    f.flags_in = 0x202ull | CLZERO_FLAG_CF | CLZERO_FLAG_AF | CLZERO_FLAG_SF | CLZERO_FLAG_OF;
+
+    typedef void (*Sse4aFn)(Sse4aLiveFrame*);
+    ((Sse4aFn)(void*)code)(&f);
+
+    u64 src_lo = (op.src == op.dst) ? f.dst_in[0] : f.src_in[0];
+    CHECK(f.dst_out[0] == test_sse4a_ref(op, f.dst_in[0], src_lo));
+    CHECK(f.dst_out[1] == f.dst_in[1]);
+    if (use_avx) {
+        CHECK(f.dst_out[2] == f.dst_in[2]);
+        CHECK(f.dst_out[3] == f.dst_in[3]);
+    }
+    if (op.src != op.dst) {
+        CHECK(f.src_out[0] == f.src_in[0]);
+        CHECK(f.src_out[1] == f.src_in[1]);
+        if (use_avx) {
+            CHECK(f.src_out[2] == f.src_in[2]);
+            CHECK(f.src_out[3] == f.src_in[3]);
+        }
+    }
+    CHECK((f.flags_out & CLZERO_ARITH_FLAGS) == (f.flags_in & CLZERO_ARITH_FLAGS));
+    CHECK(f.gpr_out[0] == 0x1122334455667788ull);
+    CHECK(f.gpr_out[1] == 0x2233445566778899ull);
+    CHECK(f.gpr_out[2] == 0x33445566778899aaull);
+
+    VirtualFree(code, 0, MEM_RELEASE);
+}
+
+struct ClzeroLiveFrame {
+    alignas(32) u64 ymm0_in[4];
+    alignas(32) u64 ymm0_out[4];
+    u64 start;
+    u64 limit;
+    u64 rax_out;
+    u64 end_out;
+    u64 flags_out;
+};
+
+static void test_run_clzero_pat1_reg(CpuPatchState* st, u8 end_reg, bool use_avx, u8* buf, usize buf_len,
+                                     usize start_off, usize limit_off, u64 exp_rax_off, u32 exp_flags_mask,
+                                     u32 exp_flags_val, bool skip_fill = false) {
+    u8 loop_bytes[12] = {
+        0x0f,
+        0x01,
+        0xfc, // clzero
+        0x48,
+        0x83,
+        0xc0,
+        0x40, // add rax, 64
+        (u8)(0x48 | ((end_reg & 8) ? 4 : 0)),
+        0x39, // cmp rax, rEnd
+        (u8)(0xc0 | ((end_reg & 7) << 3)),
+        0x72,
+        0xf4, // jb -12
+    };
+    CpuPatchClzeroPat1 op = {};
+    CHECK(cpu_patch_decode_clzero_pat1(loop_bytes, loop_bytes + sizeof(loop_bytes), &op));
+    CHECK(op.end_reg == end_reg && op.insn_len == 12);
+
+    u8 stub[128];
+    u32 stub_len = cpu_patch_emit_clzero_pat1_stub(op, use_avx, stub, sizeof(stub));
+    CHECK(stub_len > 0 && stub_len <= sizeof(stub));
+
+    u8* code = (u8*)VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    CHECK(code != nullptr);
+    if (!code || !stub_len) {
+        if (code)
+            VirtualFree(code, 0, MEM_RELEASE);
+        return;
+    }
+    const u8* target = cpu_patch_alloc_near(st, code, stub, stub_len);
+    CHECK(target != nullptr);
+
+    // Use r12 as frame base (always distinct from end_reg if end_reg != 12; none of our test regs is 12).
+    CpuStubBuf b = {code, 0, 4096, false};
+    // push r12; push rbx; push r15; mov r12, rcx; sub rsp, 32
+    cpu_stub_emit1(&b, 0x41);
+    cpu_stub_emit1(&b, 0x54); // push r12
+    cpu_stub_emit1(&b, 0x53); // push rbx
+    cpu_stub_emit1(&b, 0x41);
+    cpu_stub_emit1(&b, 0x57); // push r15
+    cpu_stub_emit1(&b, 0x49);
+    cpu_stub_emit1(&b, 0x89);
+    cpu_stub_emit1(&b, 0xcc); // mov r12, rcx
+    cpu_stub_emit1(&b, 0x48);
+    cpu_stub_emit1(&b, 0x83);
+    cpu_stub_emit1(&b, 0xec);
+    cpu_stub_emit1(&b, 0x20); // sub rsp, 32
+
+    if (use_avx) {
+        // Load ymm0 from [r12 + ymm0_in]: C4 C1 7E 6F 84 24 <disp32> (B=0 -> r12!)
+        cpu_stub_emit1(&b, 0xc4);
+        cpu_stub_emit1(&b, 0xc1);
+        cpu_stub_emit1(&b, 0x7e);
+        cpu_stub_emit1(&b, 0x6f);
+        cpu_stub_emit1(&b, 0x84);
+        cpu_stub_emit1(&b, 0x24);
+        test_emit4(&b, (u32)offsetof(ClzeroLiveFrame, ymm0_in));
+    }
+
+    // Load rax = [r12 + start], rEnd = [r12 + limit] (SIB 24 for r12!).
+    cpu_stub_emit1(&b, 0x49);
+    cpu_stub_emit1(&b, 0x8b);
+    cpu_stub_emit1(&b, 0x84);
+    cpu_stub_emit1(&b, 0x24);
+    test_emit4(&b, (u32)offsetof(ClzeroLiveFrame, start));
+
+    cpu_stub_emit1(&b, (u8)(0x49 | ((end_reg & 8) ? 4 : 0)));
+    cpu_stub_emit1(&b, 0x8b);
+    cpu_stub_emit1(&b, (u8)(0x84 | ((end_reg & 7) << 3)));
+    cpu_stub_emit1(&b, 0x24);
+    test_emit4(&b, (u32)offsetof(ClzeroLiveFrame, limit));
+
+    u32 site_off = b.n;
+    for (u32 i = 0; i < 12; i++)
+        cpu_stub_emit1(&b, loop_bytes[i]);
+
+    // Capture flags: pushfq; pop qword ptr [r12 + flags_out]
+    cpu_stub_emit1(&b, 0x9c);
+    cpu_stub_emit1(&b, 0x41);
+    cpu_stub_emit1(&b, 0x8f);
+    cpu_stub_emit1(&b, 0x84);
+    cpu_stub_emit1(&b, 0x24);
+    test_emit4(&b, (u32)offsetof(ClzeroLiveFrame, flags_out));
+
+    // Store rax and rEnd.
+    cpu_stub_emit1(&b, 0x49);
+    cpu_stub_emit1(&b, 0x89);
+    cpu_stub_emit1(&b, 0x84);
+    cpu_stub_emit1(&b, 0x24);
+    test_emit4(&b, (u32)offsetof(ClzeroLiveFrame, rax_out));
+
+    cpu_stub_emit1(&b, (u8)(0x49 | ((end_reg & 8) ? 4 : 0)));
+    cpu_stub_emit1(&b, 0x89);
+    cpu_stub_emit1(&b, (u8)(0x84 | ((end_reg & 7) << 3)));
+    cpu_stub_emit1(&b, 0x24);
+    test_emit4(&b, (u32)offsetof(ClzeroLiveFrame, end_out));
+
+    if (use_avx) {
+        cpu_stub_emit1(&b, 0xc4);
+        cpu_stub_emit1(&b, 0xc1);
+        cpu_stub_emit1(&b, 0x7e);
+        cpu_stub_emit1(&b, 0x7f);
+        cpu_stub_emit1(&b, 0x84);
+        cpu_stub_emit1(&b, 0x24);
+        test_emit4(&b, (u32)offsetof(ClzeroLiveFrame, ymm0_out));
+        cpu_stub_emit1(&b, 0xc5);
+        cpu_stub_emit1(&b, 0xf8);
+        cpu_stub_emit1(&b, 0x77); // vzeroupper
+    }
+
+    // add rsp, 32; pop r15; pop rbx; pop r12; ret
+    cpu_stub_emit1(&b, 0x48);
+    cpu_stub_emit1(&b, 0x83);
+    cpu_stub_emit1(&b, 0xc4);
+    cpu_stub_emit1(&b, 0x20);
+    cpu_stub_emit1(&b, 0x41);
+    cpu_stub_emit1(&b, 0x5f);
+    cpu_stub_emit1(&b, 0x5b);
+    cpu_stub_emit1(&b, 0x41);
+    cpu_stub_emit1(&b, 0x5c);
+    cpu_stub_emit1(&b, 0xc3);
+
+    CHECK(!b.overflow);
+    CHECK(target && cpu_patch_write_call(code + site_off, 12, target));
+
+    if (!skip_fill)
+        memset(buf, 0xA5, buf_len);
+    ClzeroLiveFrame f = {};
+    f.ymm0_in[0] = 0x1111222233334444ull;
+    f.ymm0_in[1] = 0x5555666677778888ull;
+    f.ymm0_in[2] = 0x9999aaaabbbbccccull;
+    f.ymm0_in[3] = 0xddddeeeeffff0001ull;
+    f.start = (u64)(uintptr_t)(buf + start_off);
+    f.limit = (u64)(uintptr_t)(buf + limit_off);
+
+    typedef void (*ClzeroFn)(ClzeroLiveFrame*);
+    ((ClzeroFn)(void*)code)(&f);
+
+    CHECK(f.rax_out == (u64)(uintptr_t)(buf + exp_rax_off));
+    CHECK(f.end_out == f.limit);
+    CHECK((f.flags_out & exp_flags_mask) == exp_flags_val);
+    if (use_avx) {
+        CHECK(f.ymm0_out[0] == f.ymm0_in[0]);
+        CHECK(f.ymm0_out[1] == f.ymm0_in[1]);
+        CHECK(f.ymm0_out[2] == f.ymm0_in[2]);
+        CHECK(f.ymm0_out[3] == f.ymm0_in[3]);
+    }
+    VirtualFree(code, 0, MEM_RELEASE);
+}
+
+// Scoped VEH state for guard-page write-watch continuation test.
+static u8* g_test_ro_page = nullptr;
+static volatile long g_test_ro_hits = 0;
+
+static LONG CALLBACK test_ro_veh(EXCEPTION_POINTERS* ep) {
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
+        ep->ExceptionRecord->NumberParameters >= 2 && g_test_ro_page) {
+        u64 addr = (u64)ep->ExceptionRecord->ExceptionInformation[1];
+        u64 base = (u64)(uintptr_t)g_test_ro_page;
+        if (addr >= base && addr < base + 4096) {
+            DWORD old = 0;
+            if (VirtualProtect(g_test_ro_page, 4096, PAGE_READWRITE, &old)) {
+                InterlockedIncrement(&g_test_ro_hits);
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+        }
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+// Scoped VEH state for multithreaded #UD patching race test.
+static SRWLOCK g_race_lock = SRWLOCK_INIT;
+static CpuPatchState g_race_state = {};
+static u8* g_race_code_base = nullptr;
+static usize g_race_code_size = 0;
+static volatile long g_race_traps = 0;
+
+static LONG CALLBACK test_race_veh(EXCEPTION_POINTERS* ep) {
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION)
+        return EXCEPTION_CONTINUE_SEARCH;
+    u8* ip = (u8*)ep->ContextRecord->Rip;
+    if (!g_race_code_base || ip < g_race_code_base || ip + 3 > g_race_code_base + g_race_code_size)
+        return EXCEPTION_CONTINUE_SEARCH;
+    InterlockedIncrement(&g_race_traps);
+
+    AcquireSRWLockExclusive(&g_race_lock);
+    if (cpu_patch_site_known(&g_race_state, ip) && ip[0] == 0xe8) {
+        ReleaseSRWLockExclusive(&g_race_lock);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    CpuPatchSse4aImm sop = {};
+    if (cpu_patch_decode_sse4a_imm(ip, g_race_code_base + g_race_code_size, &sop)) {
+        u8 stub[128];
+        u32 slen = cpu_patch_emit_sse4a_stub(sop, g_race_state.use_avx, stub, sizeof(stub));
+        const u8* tgt = slen ? cpu_patch_alloc_near(&g_race_state, ip, stub, slen) : nullptr;
+        if (tgt && cpu_patch_write_call(ip, sop.insn_len, tgt)) {
+            cpu_patch_site_record(&g_race_state, ip);
+            ReleaseSRWLockExclusive(&g_race_lock);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
+    CpuPatchClzeroPat1 cop = {};
+    if (cpu_patch_decode_clzero_pat1(ip, g_race_code_base + g_race_code_size, &cop)) {
+        u8 stub[128];
+        u32 slen = cpu_patch_emit_clzero_pat1_stub(cop, g_race_state.use_avx, stub, sizeof(stub));
+        const u8* tgt = slen ? cpu_patch_alloc_near(&g_race_state, ip, stub, slen) : nullptr;
+        if (tgt && cpu_patch_write_call(ip, cop.insn_len, tgt)) {
+            cpu_patch_site_record(&g_race_state, ip);
+            ReleaseSRWLockExclusive(&g_race_lock);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_race_lock);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+struct RaceWorkerCtx {
+    HANDLE start_event;
+    u64 (*fn)(u64 x, u8* buf, u8* end);
+    u32 id;
+    volatile long* errors;
+};
+
+static DWORD WINAPI test_race_worker(void* param) {
+    RaceWorkerCtx* ctx = (RaceWorkerCtx*)param;
+    alignas(64) u8 buf[256];
+    WaitForSingleObject(ctx->start_event, INFINITE);
+    for (u32 i = 0; i < 50000; i++) {
+        memset(buf, 0x5A, sizeof(buf));
+        u64 x = 0x123456780000abcdull ^ ((u64)ctx->id << 40) ^ i;
+        u64 got = ctx->fn(x, buf, buf + sizeof(buf));
+        u64 exp = (x & ~0xffff0000ull) | 0xbeef0000ull;
+        if (got != exp || !all_bytes_eq(buf, sizeof(buf), 0x00)) {
+            InterlockedIncrement(ctx->errors);
+            break;
+        }
+    }
+    return 0;
+}
+
+static bool test_host_has_sse4a_or_clzero() {
+    int r[4];
+    __cpuid(r, 0x80000000);
+    if ((u32)r[0] >= 0x80000001u) {
+        __cpuid(r, 0x80000001);
+        if (r[2] & (1 << 6))
+            return true;
+    }
+    if ((u32)r[0] >= 0x80000008u) {
+        __cpuid(r, 0x80000008);
+        if (r[1] & 1)
+            return true;
+    }
+    return false;
+}
+
+static void test_cpu_patch() {
+    const bool has_avx = cpu_patch_host_has_avx();
+    CpuPatchState st = {};
+
+    // 1. Live SSE4a tests (both non-AVX SSE2 path and AVX path when supported):
+    // Includes all observed GTA VI encodings + edge cases (dst==src, high regs, len==0, idx+len>64, EXTRQ).
+    struct Sse4aCase {
+        u8 bytes[8];
+        u32 len;
+    };
+    static const Sse4aCase k_sse4a_cases[] = {
+        {{0xf2, 0x0f, 0x78, 0xc1, 0x10, 0x10}, 6},       // INSERTQ xmm0, xmm1, 16, 16
+        {{0xf2, 0x44, 0x0f, 0x78, 0xcf, 0x08, 0x00}, 7}, // INSERTQ xmm9, xmm7, 8, 0
+        {{0xf2, 0x45, 0x0f, 0x78, 0xdc, 0x10, 0x10}, 7}, // INSERTQ xmm11, xmm12, 16, 16
+        {{0xf2, 0x0f, 0x78, 0xc0, 0x08, 0x18}, 6},       // INSERTQ xmm0, xmm0, 8, 24 (dst==src)
+        {{0xf2, 0x0f, 0x78, 0xe5, 0x10, 0x30}, 6},       // INSERTQ xmm4, xmm5, 16, 48
+        {{0xf2, 0x41, 0x0f, 0x78, 0xd7, 0x00, 0x00}, 7}, // INSERTQ xmm2, xmm15, 0, 0 (len==0)
+        {{0xf2, 0x41, 0x0f, 0x78, 0xde, 0x00, 0x10}, 7}, // INSERTQ xmm3, xmm14, 0, 16
+        {{0xf2, 0x0f, 0x78, 0xca, 0x20, 0x30}, 6},       // INSERTQ xmm1, xmm2, 32, 48 (idx+len>64)
+        {{0x66, 0x0f, 0x78, 0xc0, 0x10, 0x10}, 6},       // EXTRQ xmm0, 16, 16
+        {{0x66, 0x41, 0x0f, 0x78, 0xc5, 0x08, 0x18}, 7}, // EXTRQ xmm13, 8, 24
+        {{0x66, 0x0f, 0x78, 0xc7, 0x00, 0x00}, 6},       // EXTRQ xmm7, 0, 0
+        {{0x66, 0x41, 0x0f, 0x78, 0xc0, 0x00, 0x0c}, 7}, // EXTRQ xmm8, 0, 12
+    };
+    for (u32 mode = 0; mode < (has_avx ? 2u : 1u); mode++) {
+        bool use_avx = mode == 1;
+        for (u32 i = 0; i < ARRAY_COUNT(k_sse4a_cases); i++)
+            test_run_sse4a_case(&st, k_sse4a_cases[i].bytes, k_sse4a_cases[i].len, use_avx);
+    }
+
+    // 2. Pattern-1 CLZERO decoder rejects rEnd == RSP (4) and rEnd == RAX (0).
+    {
+        alignas(64) static const u8 k_rsp_end[12] = {
+            0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xe0, 0x72, 0xf4, // cmp rax, rsp
+        };
+        CpuPatchClzeroPat1 bad = {};
+        CHECK(!cpu_patch_decode_clzero_pat1(k_rsp_end, k_rsp_end + sizeof(k_rsp_end), &bad));
+    }
+
+    // 3. Live Pattern-1 CLZERO tests across rEnd registers, unaligned start, and single-line (AVX & GPR).
+    alignas(64) u8 clz_buf[512];
+    static const u8 k_end_regs[] = {10, 9, 8, 2, 1, 3, 15}; // R10, R9, R8, RDX, RCX, RBX, R15
+    for (u32 mode = 0; mode < (has_avx ? 2u : 1u); mode++) {
+        bool use_avx = mode == 1;
+        for (u32 i = 0; i < ARRAY_COUNT(k_end_regs); i++) {
+            test_run_clzero_pat1_reg(&st, k_end_regs[i], use_avx, clz_buf, sizeof(clz_buf), 64, 320, 320,
+                                     CLZERO_ARITH_FLAGS, CLZERO_FLAG_ZF | CLZERO_FLAG_PF);
+            CHECK(all_bytes_eq(clz_buf, 64, 0xA5));
+            CHECK(all_bytes_eq(clz_buf + 64, 256, 0x00));
+            CHECK(all_bytes_eq(clz_buf + 320, 192, 0xA5));
+        }
+        // Unaligned start (+17, limit +200 -> 3 lines [0..192) zeroed, RAX = +209).
+        test_run_clzero_pat1_reg(&st, 10, use_avx, clz_buf, sizeof(clz_buf), 17, 200, 209,
+                                 CLZERO_FLAG_CF | CLZERO_FLAG_ZF, 0);
+        CHECK(all_bytes_eq(clz_buf, 192, 0x00));
+        CHECK(all_bytes_eq(clz_buf + 192, 64, 0xA5));
+
+        // Single-line (cur == limit -> 1 line zeroed, RAX = +64).
+        test_run_clzero_pat1_reg(&st, 10, use_avx, clz_buf, sizeof(clz_buf), 64, 64, 128,
+                                 CLZERO_FLAG_CF | CLZERO_FLAG_ZF, 0);
+        CHECK(all_bytes_eq(clz_buf, 64, 0xA5));
+        CHECK(all_bytes_eq(clz_buf + 64, 64, 0x00));
+        CHECK(all_bytes_eq(clz_buf + 128, 64, 0xA5));
+    }
+
+    // 4. Live 5-loop chained sequence (29,696 B matching title state reset), all 5 loops patched in place.
+    {
+        static const u8 k_chain5_raw[] = {
+            0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x4c, 0x39, 0xd0, 0x72, 0xf4, 0x4c, 0x89, 0xd0, 0x49,
+            0x81, 0xc2, 0x80, 0x1b, 0x00, 0x00, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x4c, 0x39, 0xd0, 0x72, 0xf4, 0x4c, 0x89, 0xc8, 0x49,
+            0x81, 0xc1, 0xc0, 0x0c, 0x00, 0x00, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x4c, 0x39, 0xc8, 0x72, 0xf4, 0x4c, 0x89, 0xc0, 0x49,
+            0x81, 0xc0, 0xc0, 0x0e, 0x00, 0x00, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x4c, 0x39, 0xc0, 0x72, 0xf4, 0x48, 0x89, 0xd0, 0x48,
+            0x81, 0xc2, 0x80, 0x03, 0x00, 0x00, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xd0, 0x72, 0xf4, 0xc3,
+        };
+        const usize total_len = 0x3980u + 0x1b80u + 0x0cc0u + 0x0ec0u + 0x0380u; // 29,696 B
+        u8* code = (u8*)VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+        u8* raw = (u8*)VirtualAlloc(nullptr, total_len + 128, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        CHECK(code != nullptr && raw != nullptr);
+        if (code && raw) {
+            // Wrapper: mov rax, rcx (base); mov r10, rdx; call chain; ret
+            // Expects args: rcx=base, rdx=base+0x3980, r8=r9_start, r9=r8_start? Simpler: pass u64 regs[5] in
+            // rcx!
+            CpuStubBuf b = {code, 0, 4096, false};
+            // rcx = u64* args = {rax, r10, r9, r8, rdx}
+            // mov rax, [rcx+0]; mov r10, [rcx+8]; mov r9, [rcx+16]; mov r8, [rcx+24]; mov rdx, [rcx+32]
+            cpu_stub_emit1(&b, 0x48);
+            cpu_stub_emit1(&b, 0x8b);
+            cpu_stub_emit1(&b, 0x01); // mov rax, [rcx]
+            cpu_stub_emit1(&b, 0x4c);
+            cpu_stub_emit1(&b, 0x8b);
+            cpu_stub_emit1(&b, 0x51);
+            cpu_stub_emit1(&b, 0x08);
+            cpu_stub_emit1(&b, 0x4c);
+            cpu_stub_emit1(&b, 0x8b);
+            cpu_stub_emit1(&b, 0x49);
+            cpu_stub_emit1(&b, 0x10);
+            cpu_stub_emit1(&b, 0x4c);
+            cpu_stub_emit1(&b, 0x8b);
+            cpu_stub_emit1(&b, 0x41);
+            cpu_stub_emit1(&b, 0x18);
+            cpu_stub_emit1(&b, 0x48);
+            cpu_stub_emit1(&b, 0x8b);
+            cpu_stub_emit1(&b, 0x51);
+            cpu_stub_emit1(&b, 0x20);
+            u32 chain_off = b.n;
+            for (usize i = 0; i < sizeof(k_chain5_raw); i++)
+                cpu_stub_emit1(&b, k_chain5_raw[i]);
+            CHECK(!b.overflow);
+
+            for (u32 k = 0; k < 5; k++) {
+                u8* site = code + chain_off + k * 32;
+                CpuPatchClzeroPat1 op = {};
+                CHECK(cpu_patch_decode_clzero_pat1(site, code + 4096, &op));
+                u8 stub[128];
+                u32 slen = cpu_patch_emit_clzero_pat1_stub(op, has_avx, stub, sizeof(stub));
+                const u8* tgt = slen ? cpu_patch_alloc_near(&st, site, stub, slen) : nullptr;
+                CHECK(tgt && cpu_patch_write_call(site, 12, tgt));
+            }
+
+            memset(raw, 0xA5, total_len + 128);
+            u8* base = raw + 64;
+            u64 args[5] = {
+                (u64)(uintptr_t)base,
+                (u64)(uintptr_t)(base + 0x3980),
+                (u64)(uintptr_t)(base + 0x3980 + 0x1b80),
+                (u64)(uintptr_t)(base + 0x3980 + 0x1b80 + 0x0cc0),
+                (u64)(uintptr_t)(base + 0x3980 + 0x1b80 + 0x0cc0 + 0x0ec0),
+            };
+            typedef u64 (*ChainFn)(const u64*);
+            u64 final_rax = ((ChainFn)(void*)code)(args);
+            CHECK(final_rax == (u64)(uintptr_t)(base + total_len));
+            CHECK(all_bytes_eq(raw, 64, 0xA5));
+            CHECK(all_bytes_eq(base, total_len, 0x00));
+            CHECK(all_bytes_eq(base + total_len, 64, 0xA5));
+        }
+        if (code)
+            VirtualFree(code, 0, MEM_RELEASE);
+        if (raw)
+            VirtualFree(raw, 0, MEM_RELEASE);
+    }
+
+    // 5. Mid-loop PAGE_READONLY write-watch fault continuation test.
+    {
+        u8* pages = (u8*)VirtualAlloc(nullptr, 3 * 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        CHECK(pages != nullptr);
+        if (pages) {
+            memset(pages, 0x5A, 3 * 4096);
+            DWORD old = 0;
+            CHECK(VirtualProtect(pages + 4096, 4096, PAGE_READONLY, &old) != 0);
+            g_test_ro_page = pages + 4096;
+            InterlockedExchange(&g_test_ro_hits, 0);
+            PVOID veh = AddVectoredExceptionHandler(1, test_ro_veh);
+            CHECK(veh != nullptr);
+            if (veh) {
+                test_run_clzero_pat1_reg(&st, 10, has_avx, pages, 3 * 4096, 0, 3 * 4096, 3 * 4096,
+                                         CLZERO_ARITH_FLAGS, CLZERO_FLAG_ZF | CLZERO_FLAG_PF, true);
+                RemoveVectoredExceptionHandler(veh);
+                CHECK(g_test_ro_hits == 1);
+                CHECK(all_bytes_eq(pages, 3 * 4096, 0x00));
+            }
+            g_test_ro_page = nullptr;
+            VirtualFree(pages, 0, MEM_RELEASE);
+        }
+    }
+
+    // 6. Multithreaded live #UD race test (4 threads x 50,000 iterations hitting unpatched INSERTQ + CLZERO).
+    {
+        u8* code = (u8*)VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+        CHECK(code != nullptr);
+        if (code) {
+            // u64 fn(u64 x [rcx], u8* buf [rdx], u8* end [r8]):
+            //   movq xmm0, rcx; mov r9d, 0xbeef; movq xmm1, r9; mov rax, rdx; mov r10, r8;
+            //   insertq xmm0, xmm1, 16, 16;
+            //   clzero; add rax, 64; cmp rax, r10; jb -12;
+            //   movq rax, xmm0; ret
+            static const u8 k_race_fn[] = {
+                0x66, 0x48, 0x0f, 0x6e, 0xc1,             // movq xmm0, rcx
+                0x41, 0xb9, 0xef, 0xbe, 0x00, 0x00,       // mov r9d, 0xbeef
+                0x66, 0x49, 0x0f, 0x6e, 0xc9,             // movq xmm1, r9
+                0x48, 0x89, 0xd0,                         // mov rax, rdx
+                0x4d, 0x89, 0xc2,                         // mov r10, r8
+                0xf2, 0x0f, 0x78, 0xc1, 0x10, 0x10,       // INSERTQ xmm0, xmm1, 16, 16
+                0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, // clzero; add rax, 64
+                0x4c, 0x39, 0xd0, 0x72, 0xf4,             // cmp rax, r10; jb -12
+                0x66, 0x48, 0x0f, 0x7e, 0xc0,             // movq rax, xmm0
+                0xc3,                                     // ret
+            };
+            memcpy(code, k_race_fn, sizeof(k_race_fn));
+            DWORD old = 0;
+            CHECK(VirtualProtect(code, 4096, PAGE_EXECUTE_READ, &old) != 0);
+            FlushInstructionCache(GetCurrentProcess(), code, sizeof(k_race_fn));
+
+            memset(&g_race_state, 0, sizeof(g_race_state));
+            g_race_state.use_avx = has_avx;
+            g_race_code_base = code;
+            g_race_code_size = sizeof(k_race_fn);
+            InterlockedExchange(&g_race_traps, 0);
+
+            PVOID veh = AddVectoredExceptionHandler(1, test_race_veh);
+            HANDLE start_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            CHECK(veh != nullptr && start_ev != nullptr);
+            if (veh && start_ev) {
+                volatile long errors = 0;
+                HANDLE threads[4] = {};
+                RaceWorkerCtx ctxs[4] = {};
+                typedef u64 (*RaceFn)(u64, u8*, u8*);
+                for (u32 t = 0; t < 4; t++) {
+                    ctxs[t] = {start_ev, (RaceFn)(void*)code, t, &errors};
+                    threads[t] = CreateThread(nullptr, 0, test_race_worker, &ctxs[t], 0, nullptr);
+                    CHECK(threads[t] != nullptr);
+                }
+                SetEvent(start_ev);
+                WaitForMultipleObjects(4, threads, TRUE, INFINITE);
+                for (u32 t = 0; t < 4; t++)
+                    if (threads[t])
+                        CloseHandle(threads[t]);
+                CHECK(errors == 0);
+                if (!test_host_has_sse4a_or_clzero()) {
+                    CHECK(g_race_traps >= 2 && g_race_traps <= 16);
+                    CHECK(g_race_state.site_count == 2);
+                } else {
+                    CHECK(g_race_traps <= 16);
+                }
+            }
+            if (veh)
+                RemoveVectoredExceptionHandler(veh);
+            if (start_ev)
+                CloseHandle(start_ev);
+            g_race_code_base = nullptr;
+            g_race_code_size = 0;
+            cpu_patch_destroy(&g_race_state);
+            VirtualFree(code, 0, MEM_RELEASE);
+        }
+    }
+
+    cpu_patch_destroy(&st);
 }
 
 void test_clzero() {
@@ -549,4 +1278,7 @@ void test_clzero() {
             VirtualFree(data, 0, MEM_RELEASE);
         }
     }
+
+    // --- Test 16+: In-place native patching for SSE4a and Pattern-1 CLZERO (core/cpu_patch.h) --------
+    test_cpu_patch();
 }
