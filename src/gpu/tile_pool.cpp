@@ -53,6 +53,9 @@ static struct {
 // Lock-free fast-path count and heap mask of live GPU_TILE_TEXTURE heaps currently marked draining.
 static volatile long g_tex_draining_count = 0;
 static volatile LONG64 g_tex_draining_mask[GPU_TILE_HEAP_MASK_WORDS];
+// Monotonic generation bumped on every GPU_TILE_PINNED heap create / retire / release so page-table
+// pool views skip scanning all 256 heap slots on unchanged flushes.
+static volatile LONG g_pinned_view_gen = 1;
 
 static void release_tile_locked(u32 tile) {
     TileHeap& h = g_pool.heaps[tile / GPU_TILE_HEAP_TILES];
@@ -104,6 +107,8 @@ static void release_heap_locked(TileHeap& h) {
     gpu_retire(h.heap);
     h.heap = nullptr;
     h.retiring = false;
+    if (h.kind == GPU_TILE_PINNED)
+        InterlockedIncrement(&g_pinned_view_gen);
     set_draining_locked(h, false);
     if (h.kind == GPU_TILE_TEXTURE)
         g_pool.tex_heaps--;
@@ -134,10 +139,12 @@ static void reclaim_locked() {
         if (!h.heap || h.retiring || h.kind != GPU_TILE_PINNED || h.free != GPU_TILE_HEAP_TILES ||
             ++empty_pinned <= SPARE_HEAPS_PER_CLASS)
             continue;
-        if (h.viewed)
+        if (h.viewed) {
             h.retiring = true; // released once the view unmapped it
-        else
+            InterlockedIncrement(&g_pinned_view_gen);
+        } else {
             release_heap_locked(h);
+        }
     }
     // Texture heaps pack 255..down (keep the highest empty spare, release lower tail heaps immediately).
     u32 empty_tex = 0;
@@ -257,6 +264,8 @@ static bool create_heap_locked(u32 slot, GpuTileClass kind) {
     memset(h.taken, 0, sizeof(h.taken));
     MemoryBarrier();
     h.heap = heap;
+    if (kind == GPU_TILE_PINNED)
+        InterlockedIncrement(&g_pinned_view_gen);
     g_pool.heap_count++;
     if (kind == GPU_TILE_TEXTURE)
         g_pool.tex_heaps++;
@@ -451,6 +460,10 @@ ID3D12Heap* gpu_tile_heap_view(u32 heap, u32* serial) {
 bool gpu_tile_heap_retiring(u32 heap) {
     // Set under the lock; read without it: a heap seen too late is unmapped by the next call.
     return g_pool.heaps[heap].retiring;
+}
+
+u32 gpu_tile_pinned_generation() {
+    return (u32) * (const volatile LONG*)&g_pinned_view_gen;
 }
 
 void gpu_tile_heap_unviewed(u32 heap) {

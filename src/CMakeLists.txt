@@ -227,6 +227,7 @@ add_executable(sludgemu WIN32
     gpu/tile_classes.cpp
     gpu/page_tables.h
     gpu/page_tables.cpp
+    gpu/pt_watch_map.h
     gpu/page_entries.h
     gpu/page_entries.cpp
     gpu/page_write.h
