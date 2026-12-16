@@ -2416,11 +2416,16 @@ static bool mirror_native_constant_buffer(ConsoleDescriptorHeap* heap, u32 deskt
                 bool w_escaped = false;
                 u32 gen_before = gpu_window_generation();
                 if (gpu_window_find_span(address, &w, &wbase, &wend, &w_escaped)) {
-                    u32 slot_idx = wc->count < WINDOW_CACHE_ENTRIES
-                                       ? wc->count++
-                                       : (wc->evict++ & (WINDOW_CACHE_ENTRIES - 1));
-                    if (wc->entries[slot_idx].buffer && !wc->entries[slot_idx].permanent)
-                        wc->entries[slot_idx].buffer->Release();
+                    // Slots past `count` were never filled (caches start with only `count` set): only an
+                    // evicted entry holds a reference to drop.
+                    u32 slot_idx;
+                    if (wc->count < WINDOW_CACHE_ENTRIES) {
+                        slot_idx = wc->count++;
+                    } else {
+                        slot_idx = wc->evict++ & (WINDOW_CACHE_ENTRIES - 1);
+                        if (wc->entries[slot_idx].buffer && !wc->entries[slot_idx].permanent)
+                            wc->entries[slot_idx].buffer->Release();
+                    }
                     WindowCacheEntry ne = {};
                     ne.base = wbase;
                     ne.end = wend;
@@ -2608,11 +2613,16 @@ static bool mirror_native_buffer(ConsoleDescriptorHeap* heap, u32 desktop_index,
                 bool w_escaped = false;
                 u32 gen_before = gpu_window_generation();
                 if (gpu_window_find_span(base, &w, &wbase, &wend, &w_escaped)) {
-                    u32 slot_idx = wc->count < WINDOW_CACHE_ENTRIES
-                                       ? wc->count++
-                                       : (wc->evict++ & (WINDOW_CACHE_ENTRIES - 1));
-                    if (wc->entries[slot_idx].buffer && !wc->entries[slot_idx].permanent)
-                        wc->entries[slot_idx].buffer->Release();
+                    // Slots past `count` were never filled (caches start with only `count` set): only an
+                    // evicted entry holds a reference to drop.
+                    u32 slot_idx;
+                    if (wc->count < WINDOW_CACHE_ENTRIES) {
+                        slot_idx = wc->count++;
+                    } else {
+                        slot_idx = wc->evict++ & (WINDOW_CACHE_ENTRIES - 1);
+                        if (wc->entries[slot_idx].buffer && !wc->entries[slot_idx].permanent)
+                            wc->entries[slot_idx].buffer->Release();
+                    }
                     WindowCacheEntry ne = {};
                     ne.base = wbase;
                     ne.end = wend;
