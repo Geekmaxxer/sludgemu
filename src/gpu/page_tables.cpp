@@ -16,6 +16,7 @@
 #include "gpu/gpu_window.h"
 #include "gpu/page_entries.h"
 #include "gpu/page_write.h"
+#include "gpu/pt_watch_map.h"
 #include "gpu/tile_pool.h"
 
 // --- layout ------------------------------------------------------------------------------------------
@@ -54,6 +55,7 @@ enum UnitFlags {
     UNIT_ROUTE_SHIFT = 10,
     UNIT_ROUTE_MASK = 7u << 10,
     UNIT_HOST_CURRENT = 1u << 13, // confirmed by copyback or a device overwrite since the last take
+    UNIT_HOST_READY = 1u << 14,   // MEM_RANGE_SECTION page confirmed committed at SectionUnits::host_base
 };
 
 enum PtRouteReason : u32 {
@@ -142,6 +144,8 @@ struct SectionUnits {
     u64 base;
     u64 size;
     Unit* units;
+    u8* host_base;   // cached host view base for MEM_RANGE_SECTION (nullptr until first committed page)
+    bool is_section; // true if MEM_RANGE_SECTION (never decommitted before range release)
 };
 
 struct PendingMap {
@@ -197,14 +201,6 @@ template <typename T> struct Array {
     }
 };
 
-// Open addressing over page addresses (0: empty slot, 1: removed).
-struct WatchMap {
-    u64* vas;
-    u64* keys;
-    u32 capacity; // a power of two, or 0
-    u32 used;     // slots not empty, removed ones included
-};
-
 #define HOT_BUCKETS 128
 
 struct HotRegion {
@@ -231,6 +227,8 @@ static struct {
     SRWLOCK download_lock;
     bool live;
     Segment segments[PT_MAX_SEGMENTS];
+    u32 active_segments[PT_MAX_SEGMENTS]; // indices of created segments, append-only under g_pt.lock
+    volatile long active_segment_count;
     SegmentViewRefs* view_refs[PT_MAX_SEGMENTS]; // hierarchical live persistent buffer view pins (lock-free atomic)
     PageEntries entries; // of every segment, counting the entries mapping each tile
     Unit* frames; // by frame ID
@@ -240,8 +238,8 @@ static struct {
     volatile u16* tile_write_4k;  // per pool tile: mirrors Unit::write_4k for lock-free partial-write checks
     volatile LONG64 tile_reuse_seq; // even/odd seqlock around tile_write_4k clearing in free_unit_tile
     // Work for the next submission.
-    WatchMap watched; // address of each armed watch -> its unit's key
-    Array<u64> work;  // unit keys (UNIT_LISTED)
+    PtWatchMap watched; // address of each armed watch -> its unit's key (zero-tombstone)
+    Array<u64> work;    // unit keys (UNIT_LISTED)
     Array<PendingMap> maps;
     // Tiles units let go of: the segments map them until the next flush applies `maps`, so they go back
     // to the pool only once that flush is counted (see release_freed_tiles).
@@ -265,6 +263,7 @@ static struct {
     // Every tile of the pool, for copies: POOL_VIEW_HEAPS heaps per view (see pool_tile).
     ID3D12Resource* pool_views[POOL_VIEWS];
     u32 pool_serials[GPU_TILE_MAX_HEAPS]; // the heaps the views map (gpu_tile_heap_serial; 0: none)
+    u32 pool_gen_seen;                    // last gpu_tile_pinned_generation() synced into pool_views
     ID3D12Resource* zeros;                // a tile of zeros (upload heap)
     ID3D12Resource* readback;             // a tile's worth of readback memory
     u8* readback_mapped;
@@ -366,7 +365,8 @@ static SectionUnits* add_section(const MemRange& range) {
         units[i].tile = GPU_NO_TILE;
         units[i].va = (u64)range.base + (i << MEM_PAGE_SHIFT);
     }
-    SectionUnits entry = {(u64)range.base, range.size, units};
+    SectionUnits entry = {(u64)range.base, range.size, units, nullptr,
+                          (range.flags & MEM_RANGE_SECTION) != 0};
     g_pt.sections.push(entry);
     u32 at = g_pt.sections.count - 1;
     while (at > 0 && g_pt.sections.items[at - 1].base > entry.base) {
@@ -386,6 +386,19 @@ static Unit* unit_of(u64 key) {
     return s ? &s->units[(key - s->base) >> MEM_PAGE_SHIFT] : nullptr;
 }
 
+static inline Unit* unit_of_cached(u64 key, SectionUnits** last_sec) {
+    if (key & FRAME_KEY) {
+        u64 id = key & ~FRAME_KEY;
+        return id < g_pt.frame_count ? &g_pt.frames[id] : nullptr;
+    }
+    SectionUnits* s = *last_sec;
+    if (!s || key < s->base || key >= s->base + s->size) {
+        s = find_section(key);
+        *last_sec = s;
+    }
+    return s ? &s->units[(key - s->base) >> MEM_PAGE_SHIFT] : nullptr;
+}
+
 static void list_unit(Unit* u, u64 key) {
     if (u->flags & UNIT_LISTED)
         return;
@@ -395,68 +408,15 @@ static void list_unit(Unit* u, u64 key) {
 
 // --- armed watches by address ------------------------------------------------------------------------
 
-#define WATCH_EMPTY   0ull
-#define WATCH_REMOVED 1ull
-
-static u32 watch_slot(u64 va, u32 capacity) {
-    return (u32)(((va >> MEM_PAGE_SHIFT) * 0x9E3779B97F4A7C15ull) >> 32) & (capacity - 1);
-}
-
-static void watched_put(u64 va, u64 key);
-
-static void watched_grow() {
-    WatchMap old = g_pt.watched;
-    u32 capacity = old.capacity ? old.capacity * 2 : 4096;
-    g_pt.watched.vas = (u64*)calloc(capacity, sizeof(u64));
-    g_pt.watched.keys = (u64*)malloc(capacity * sizeof(u64));
-    if (!g_pt.watched.vas || !g_pt.watched.keys)
-        FATAL("out of memory for GPU page tables");
-    g_pt.watched.capacity = capacity;
-    g_pt.watched.used = 0;
-    for (u32 i = 0; i < old.capacity; i++)
-        if (old.vas[i] > WATCH_REMOVED)
-            watched_put(old.vas[i], old.keys[i]);
-    free(old.vas);
-    free(old.keys);
-}
-
 // Notes the unit `key` watched at `va` (replacing what was noted there). Page tables lock held.
 static void watched_put(u64 va, u64 key) {
-    if ((g_pt.watched.used + 1) * 2 > g_pt.watched.capacity)
-        watched_grow();
-    WatchMap& m = g_pt.watched;
-    u32 removed = m.capacity;
-    for (u32 i = watch_slot(va, m.capacity);; i = (i + 1) & (m.capacity - 1)) {
-        if (m.vas[i] == va) {
-            m.keys[i] = key;
-            return;
-        }
-        if (m.vas[i] == WATCH_REMOVED && removed == m.capacity)
-            removed = i;
-        if (m.vas[i] == WATCH_EMPTY) {
-            if (removed == m.capacity)
-                m.used++;
-            else
-                i = removed;
-            m.vas[i] = va;
-            m.keys[i] = key;
-            return;
-        }
-    }
+    if (!pt_watch_map_put(&g_pt.watched, va, key))
+        FATAL("out of memory for GPU page tables");
 }
 
 // The unit noted as watched at `va`, forgotten; 0 if none. Page tables lock held.
 static u64 watched_take(u64 va) {
-    WatchMap& m = g_pt.watched;
-    if (!m.capacity)
-        return 0;
-    for (u32 i = watch_slot(va, m.capacity); m.vas[i] != WATCH_EMPTY; i = (i + 1) & (m.capacity - 1)) {
-        if (m.vas[i] == va) {
-            m.vas[i] = WATCH_REMOVED;
-            return m.keys[i];
-        }
-    }
-    return 0;
+    return pt_watch_map_take(&g_pt.watched, va);
 }
 
 // The unit backing title page `va` (in `range`), or nullptr where the title maps nothing; with `create`,
@@ -718,6 +678,11 @@ static bool create_segment(u32 index) {
     s.desktop_address = buffer->GetGPUVirtualAddress();
     // Published last (after entries, view_refs, and desktop_address): lock-free fast path reads s.buffer first.
     InterlockedExchangePointer((void* volatile*)&s.buffer, buffer);
+    long seg_pos = g_pt.active_segment_count;
+    if ((u32)seg_pos < PT_MAX_SEGMENTS) {
+        g_pt.active_segments[seg_pos] = index;
+        InterlockedIncrement(&g_pt.active_segment_count);
+    }
     return true;
 }
 
@@ -1088,10 +1053,13 @@ bool gpu_page_tables_try_pin(u64 address, u64 size, GpuAccess access, GpuAddress
 void gpu_page_tables_segment_pin(ID3D12Resource* segment_buffer, u64 offset, u64 size, bool add) {
     if (!g_pt.live || !segment_buffer || !size || offset >= PT_SEGMENT_SIZE)
         return;
+    u32 n_active = (u32) * (const volatile long*)&g_pt.active_segment_count;
+    _ReadBarrier();
     u32 index = PT_MAX_SEGMENTS;
-    for (u32 i = 0; i < PT_MAX_SEGMENTS; i++) {
-        if (*(ID3D12Resource* const volatile*)&g_pt.segments[i].buffer == segment_buffer) {
-            index = i;
+    for (u32 k = 0; k < n_active; k++) {
+        u32 seg = g_pt.active_segments[k];
+        if (*(ID3D12Resource* const volatile*)&g_pt.segments[seg].buffer == segment_buffer) {
+            index = seg;
             break;
         }
     }
@@ -1814,16 +1782,18 @@ static void drain_pt_watch_inbox_locked() {
     InterlockedExchange(&g_pt_watch_inbox.pending, 0);
     ReleaseSRWLockExclusive(&g_pt_watch_inbox.lock);
 
+    SectionUnits* last_sec = nullptr;
     for (u32 i = 0; i < n; i++) {
         u64 base = batch[i].base;
         u64 size = batch[i].size;
         for (u64 va = ALIGN_UP(base, MEM_PAGE_SIZE); va + MEM_PAGE_SIZE <= base + size; va += MEM_PAGE_SIZE) {
-            u64 key = 0;
-            Unit* u = tiled_unit_at(va, &key);
-            if (u && (u->flags & UNIT_WATCHED) && u->va == va) {
+            u64 key = watched_take(va);
+            if (!key)
+                continue;
+            Unit* u = unit_of_cached(key, &last_sec);
+            if (u && u->tile != GPU_NO_TILE && (u->flags & UNIT_WATCHED) && u->va == va) {
                 u->flags = (u->flags & ~UNIT_WATCHED) | UNIT_DIRTY;
                 list_unit(u, key);
-                watched_take(va);
                 g_pt.counters.watch_faults++;
             }
         }
@@ -1845,8 +1815,11 @@ static void on_mapping_changed(const u8* base, u64 size) {
     if (sec && (!mem_query_range((const void*)sec->base, &range) || (u64)range.base != sec->base ||
                 range.size != sec->size)) {
         stale_range(sec->base, sec->size);
-        for (u64 i = 0; i < sec->size >> MEM_PAGE_SHIFT; i++)
+        for (u64 i = 0; i < sec->size >> MEM_PAGE_SHIFT; i++) {
+            if (sec->units[i].flags & UNIT_WATCHED)
+                watched_take(sec->units[i].va);
             free_unit_tile(&sec->units[i]);
+        }
         free(sec->units);
         u32 at = (u32)(sec - g_pt.sections.items);
         memmove(sec, sec + 1, (g_pt.sections.count - at - 1) * sizeof(SectionUnits));
@@ -1873,6 +1846,8 @@ static void on_frames_freed(u64 count, const u64* pfns) {
             for (u32 k = 0; k < n && k < ARRAY_COUNT(vas); k++)
                 stale_range(vas[k], MEM_PAGE_SIZE);
         }
+        if (u.flags & UNIT_WATCHED)
+            watched_take(u.va);
         free_unit_tile(&u);
         u.flags &= UNIT_LISTED; // a listed key finds nothing to do; a return finds it gone
         u.va = 0;
@@ -2006,6 +1981,10 @@ static ID3D12Resource* pool_tile(u32 tile, u64* offset) {
 // them: gpu_tile_heap_retiring), so the views never name a released heap. A heap a view maps is neither
 // released nor replaced before the view unmaps it.
 static void map_pool_heaps(u32* unviewed, u32* unviewed_count) {
+    u32 gen = gpu_tile_pinned_generation();
+    if (gen == g_pt.pool_gen_seen)
+        return;
+    _ReadBarrier();
     for (u32 h = 0; h < GPU_TILE_MAX_HEAPS; h++) {
         D3D12_TILED_RESOURCE_COORDINATE at = {(h % POOL_VIEW_HEAPS) * GPU_TILE_HEAP_TILES, 0, 0, 0};
         D3D12_TILE_REGION_SIZE region = {GPU_TILE_HEAP_TILES, FALSE, 0, 0, 0};
@@ -2032,6 +2011,7 @@ static void map_pool_heaps(u32* unviewed, u32* unviewed_count) {
                                        D3D12_TILE_MAPPING_FLAG_NONE);
         g_pt.pool_serials[h] = serial;
     }
+    g_pt.pool_gen_seen = gen;
 }
 
 static void release_unviewed_heaps(const u32* unviewed, u32* count) {
@@ -2101,15 +2081,42 @@ static int compare_maps(const void* a, const void* b) {
 
 // Where the CPU's copy of a unit is: its frame through the linear view (nullptr while the frame has no
 // system memory: it reads zero), or a section page through the section's host view.
-static u8* host_page(Unit* u, u64 key, bool bind) {
+static u8* host_page(Unit* u, u64 key, bool bind, SectionUnits** last_sec = nullptr) {
     if (key & FRAME_KEY) {
         u64 pfn = (key & ~FRAME_KEY) << MEM_PAGE_NUMBER_SHIFT;
         return bind ? mem_physical_ptr(pfn) : mem_physical_bound_ptr(pfn);
     }
+    SectionUnits* s = nullptr;
+    if (!bind && (u->flags & (UNIT_HOST | UNIT_HOST_READY)) == (UNIT_HOST | UNIT_HOST_READY)) {
+        s = last_sec ? *last_sec : nullptr;
+        if (!s || u->va < s->base || u->va >= s->base + s->size) {
+            s = find_section(u->va);
+            if (last_sec)
+                *last_sec = s;
+        }
+        if (s && s->host_base)
+            return s->host_base + (u->va - s->base);
+    }
     // Preparing lazy backing can fail under commit pressure. Verify before touching the host view.
     if (bind)
         mem_prepare((const void*)u->va, MEM_PAGE_SIZE);
-    return mem_backing_host_ptr((const void*)u->va, MEM_PAGE_SIZE, false);
+    u8* host = mem_backing_host_ptr((const void*)u->va, MEM_PAGE_SIZE, false);
+    if (host && (u->flags & UNIT_HOST)) {
+        if (!s) {
+            s = last_sec ? *last_sec : nullptr;
+            if (!s || u->va < s->base || u->va >= s->base + s->size) {
+                s = find_section(u->va);
+                if (last_sec)
+                    *last_sec = s;
+            }
+        }
+        if (s && s->is_section) {
+            if (!s->host_base)
+                s->host_base = host - (u->va - s->base);
+            u->flags |= UNIT_HOST_READY;
+        }
+    }
+    return host;
 }
 
 // An address showing frame unit `key` now, or 0.
@@ -2126,6 +2133,7 @@ struct Upload {
     u32 tile;
     const u8* host; // title memory holding the data, or nullptr (zeroed)
     u64 key;
+    Unit* u;       // unit backing `key` (valid under exclusive g_pt.lock)
     bool fresh;    // the tile holds nothing written yet
     bool changed;  // only the dwords that differ from the unit's snapshot go up (see Snapshots)
     u32 first_run; // changed or partial upload_mask: its runs in s_runs
@@ -2133,6 +2141,106 @@ struct Upload {
     u32 staged_bytes; // bytes staged in g_pt.staging for this unit
     u16 upload_mask;  // 4 KiB sub-pages safe to upload (excludes already-taken GPU-written sub-pages)
 };
+
+struct WcCopyJob {
+    u8* dst;
+    const u8* src;
+};
+
+#define PT_COPY_WORKERS 3u
+#define PT_COPY_PAR_MIN 8u
+#define PT_COPY_CHUNK   2u
+
+static struct {
+    const WcCopyJob* jobs;
+    u32 count;
+    volatile LONG gen;
+    volatile LONG next;
+    volatile LONG done_workers;
+    u32 workers;
+} g_pt_copy;
+
+static Array<WcCopyJob> s_wc_jobs; // under the page tables lock
+
+static void pt_copy_run_jobs() {
+    const WcCopyJob* jobs = g_pt_copy.jobs;
+    u32 count = g_pt_copy.count;
+    bool ran = false;
+    for (;;) {
+        u32 i = (u32)InterlockedExchangeAdd(&g_pt_copy.next, (LONG)PT_COPY_CHUNK);
+        if (i >= count)
+            break;
+        u32 end = i + PT_COPY_CHUNK;
+        if (end > count)
+            end = count;
+        for (; i < end; i++)
+            mem_copy_wc_nofence(jobs[i].dst, jobs[i].src, GPU_TILE_SIZE);
+        ran = true;
+    }
+    if (ran)
+        mem_wc_fence();
+}
+
+static DWORD WINAPI pt_copy_worker_proc(void*) {
+    LONG seen = 0;
+    for (;;) {
+        LONG cur = InterlockedCompareExchange(&g_pt_copy.gen, 0, 0);
+        while (cur == seen) {
+            WaitOnAddress((void*)&g_pt_copy.gen, &seen, sizeof(seen), INFINITE);
+            cur = InterlockedCompareExchange(&g_pt_copy.gen, 0, 0);
+        }
+        seen = cur;
+        pt_copy_run_jobs();
+        if (InterlockedIncrement(&g_pt_copy.done_workers) == (LONG)g_pt_copy.workers)
+            WakeByAddressSingle((void*)&g_pt_copy.done_workers);
+    }
+}
+
+static void start_pt_copy_workers() {
+    u32 created = 0;
+    for (u32 i = 0; i < PT_COPY_WORKERS; i++) {
+        HANDLE t = CreateThread(nullptr, 0, pt_copy_worker_proc, nullptr, 0, nullptr);
+        if (t) {
+            SetThreadDescription(t, L"sludgemu pt copy");
+            CloseHandle(t);
+            created++;
+        }
+    }
+    g_pt_copy.workers = created;
+}
+
+static void run_wc_copy_jobs() {
+    u32 count = s_wc_jobs.count;
+    if (!count)
+        return;
+    if (count < PT_COPY_PAR_MIN || !g_pt_copy.workers) {
+        for (u32 i = 0; i < count; i++)
+            mem_copy_wc_nofence(s_wc_jobs.items[i].dst, s_wc_jobs.items[i].src, GPU_TILE_SIZE);
+        mem_wc_fence();
+        s_wc_jobs.count = 0;
+        return;
+    }
+    g_pt_copy.jobs = s_wc_jobs.items;
+    g_pt_copy.count = count;
+    g_pt_copy.next = 0;
+    g_pt_copy.done_workers = 0;
+    InterlockedIncrement(&g_pt_copy.gen);
+    WakeByAddressAll((void*)&g_pt_copy.gen);
+    pt_copy_run_jobs();
+    LONG target = (LONG)g_pt_copy.workers;
+    LONG done = InterlockedCompareExchange(&g_pt_copy.done_workers, 0, 0);
+    while (done < target) {
+        for (u32 spin = 0; spin < 256 && done < target; spin++) {
+            _mm_pause();
+            done = *(const volatile LONG*)&g_pt_copy.done_workers;
+        }
+        if (done < target) {
+            WaitOnAddress((void*)&g_pt_copy.done_workers, &done, sizeof(done), INFINITE);
+            done = InterlockedCompareExchange(&g_pt_copy.done_workers, 0, 0);
+        }
+    }
+    s_wc_jobs.count = 0;
+}
 
 struct WorkCandidate {
     Unit* u;
@@ -2178,9 +2286,11 @@ static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
     s_watched_out.count = 0;
     s_take_masks.count = 0;
     u32 take = 0; // this flush's take point, once a unit is taken
+    const bool dev_out = mem_device_writes_outstanding();
+    SectionUnits* last_sec = nullptr;
     for (u32 i = 0; i < g_pt.work.count; i++) {
         u64 key = g_pt.work.items[i];
-        Unit* u = unit_of(key);
+        Unit* u = unit_of_cached(key, &last_sec);
         if (!u)
             continue;
         u->flags &= ~UNIT_LISTED;
@@ -2190,15 +2300,15 @@ static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
             u->va = frame_address(key); // 0 while mapped nowhere: listed again when the GPU reaches it
         bool cpu = (u->flags & UNIT_CPU) && u->va;
         bool fresh = (u->flags & UNIT_FRESH) != 0;
-        bool device = cpu && mem_device_writes_pending(u->va, MEM_PAGE_SIZE);
-        device = device || ((key & FRAME_KEY) &&
+        bool device = dev_out && cpu && mem_device_writes_pending(u->va, MEM_PAGE_SIZE);
+        device = device || (dev_out && (key & FRAME_KEY) &&
                             mem_device_writes_pending_frame((key & ~FRAME_KEY) << MEM_PAGE_NUMBER_SHIFT));
         if (device) {
             // A device (a file read, DirectStorage) writes it now, which fails on a watched or taken page
             // instead of faulting; its report brings the data. Meanwhile the GPU reads zeros, not
             // whatever the tile held before.
             if (fresh)
-                s_uploads.push({u->tile, nullptr, key, true, false, 0, 0, 0, 0xFFFFu});
+                s_uploads.push({u->tile, nullptr, key, u, true, false, 0, 0, 0, 0xFFFFu});
             u->flags &= ~UNIT_FRESH;
             s_deferred.push(key);
             continue;
@@ -2281,12 +2391,12 @@ static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
             // flush carried yet (gpu/eager_units.h).
             gpu_eager_merge(u->eager - 1u);
         } else if ((u->flags & UNIT_DIRTY) && upload_mask) {
-            const u8* host = host_page(u, c.key, false);
+            const u8* host = host_page(u, c.key, false, &last_sec);
             if (!host)
                 drop_snapshot(u); // the tile gets zeros, which a snapshot wouldn't know
             // With a snapshot, GPU work may have written the tile since it was copied back.
             bool changed = host && u->snapshot && !c.fresh;
-            s_uploads.push({u->tile, host, c.key, c.fresh, changed, 0, 0, 0, upload_mask});
+            s_uploads.push({u->tile, host, c.key, u, c.fresh, changed, 0, 0, 0, upload_mask});
         }
         u->flags &= ~(UNIT_DIRTY | UNIT_FRESH);
         // Taken where our own address of its CPU copy lets a download land without touching the title's.
@@ -2344,7 +2454,7 @@ static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
         }
         u32 n = 0;
         if (up.changed) {
-            n = page_diff_masked((const u32*)up.host, unit_of(up.key)->snapshot, up.upload_mask, s_page_runs);
+            n = page_diff_masked((const u32*)up.host, up.u->snapshot, up.upload_mask, s_page_runs);
         } else {
             u32 hp = 0;
             while (hp < 16) {
@@ -2415,6 +2525,7 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
         *alloc_ticks += pt3 - pt2;
     bool recorded = false;
     bool used_wc = false;
+    s_wc_jobs.count = 0;
     ID3D12Resource* run_pool = nullptr;
     u64 run_dst = 0, run_src = 0, run_bytes = 0;
     auto flush_whole_run = [&]() {
@@ -2431,7 +2542,7 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
         if (up.host && staged && (up.changed || up.upload_mask != 0xFFFFu)) {
             flush_whole_run();
             // The staged dwords are the snapshot's from now on: read once, so both hold the same values.
-            u32* snapshot = up.changed ? unit_of(up.key)->snapshot : nullptr;
+            u32* snapshot = up.changed ? up.u->snapshot : nullptr;
             bool dispatch = snapshot && up.run_count > PT_COPY_RUNS; // only changed pages have that many
             for (u32 r = up.first_run; r < up.first_run + up.run_count; r++) {
                 u64 offset = (u64)s_runs.items[r].first * 4, size = (u64)s_runs.items[r].count * 4;
@@ -2463,8 +2574,7 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
             continue;
         }
         if (up.host && staged) {
-            mem_copy_wc_nofence(g_pt.staging.mapped + at, up.host, GPU_TILE_SIZE);
-            used_wc = true;
+            s_wc_jobs.push({g_pt.staging.mapped + at, up.host});
             if (run_bytes && run_pool == pool && run_dst + run_bytes == dst && run_src + run_bytes == at) {
                 run_bytes += GPU_TILE_SIZE;
             } else {
@@ -2476,7 +2586,7 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
             }
             at += GPU_TILE_SIZE;
             g_pt.counters.whole_pages++;
-            Unit* up_u = unit_of(up.key);
+            Unit* up_u = up.u;
             u32 up_route = (up_u->flags & UNIT_ROUTE_MASK) >> UNIT_ROUTE_SHIFT;
             if (up.key & FRAME_KEY)
                 g_pt.counters.whole_frame++;
@@ -2496,7 +2606,7 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
         }
         if (up.host) {
             // Uploaded later; until then the tile isn't the newer copy for sub-pages just taken this flush.
-            Unit* u = unit_of(up.key);
+            Unit* u = up.u;
             if (u->flags & UNIT_TAKEN) {
                 u16 give_mask = (u16)(u->taken_4k & up.upload_mask);
                 if (give_mask) {
@@ -2510,9 +2620,10 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
             list_unit(u, up.key);
         }
     }
+    flush_whole_run();
     if (used_wc)
         mem_wc_fence();
-    flush_whole_run();
+    run_wc_copy_jobs();
     if (copy_ticks)
         *copy_ticks += prof_now_qpc() - pt3;
     return recorded;
@@ -2827,11 +2938,14 @@ static void flush_locked() {
         units_staging = copied ? g_pt.staging.buffer : nullptr;
         if (units_staging)
             units_staging->AddRef();
-        // The eager units' tables (and merges) take a third region: the directory's buffer is held the same way.
-        directory_staging = recording ? g_pt.staging.buffer : nullptr;
-        if (directory_staging)
+        bool dir_copied = recording && gpu_directory_record(l.list, &g_pt.staging);
+        copied = dir_copied || copied;
+        // The eager units' tables (and merges) take a third region: hold the directory's buffer only if
+        // distinct.
+        if (dir_copied && g_pt.staging.buffer && g_pt.staging.buffer != units_staging) {
+            directory_staging = g_pt.staging.buffer;
             directory_staging->AddRef();
-        copied = (recording && gpu_directory_record(l.list, &g_pt.staging)) || copied;
+        }
         copied = (recording && gpu_eager_record(l.list, &g_pt.staging)) || copied;
         returned = recording ? record_returns(l.list) : 0;
         copied = copied || returned;
@@ -2852,9 +2966,9 @@ static void flush_locked() {
     }
     if (!copied && !g_pt.maps.count) {
         if (directory_staging)
-            gpu_retire(directory_staging);
+            directory_staging->Release();
         if (units_staging)
-            gpu_retire(units_staging);
+            units_staging->Release();
         if (unviewed_count) {
             g_pt.last_submission = gpu_queue_execute(g_pt.queue, g_pt.slot, 0, nullptr);
             release_unviewed_heaps(unviewed, &unviewed_count);
@@ -2883,10 +2997,18 @@ static void flush_locked() {
     if (prof)
         prof_record(PROF_PT_EXECUTE, prof_qpc_to_us(exec_ticks + (prof_now_qpc() - pt_t3)), 0, "gpu",
                     "PTExecute");
-    if (units_staging)
-        gpu_retire(units_staging); // released once the GPU is done with the list
-    if (directory_staging)
-        gpu_retire(directory_staging);
+    if (units_staging) {
+        if (units_staging == g_pt.staging.buffer)
+            units_staging->Release();
+        else
+            gpu_retire(units_staging); // ring grew mid-flush: keep alive past this list
+    }
+    if (directory_staging) {
+        if (directory_staging == g_pt.staging.buffer)
+            directory_staging->Release();
+        else
+            gpu_retire(directory_staging);
+    }
     if (copied) {
         l.submission = number;
         gpu_ring_submitted(&g_pt.staging, number);
@@ -3522,6 +3644,7 @@ void gpu_page_tables_init() {
     g_pt_watch_inbox.capacity = g_pt_watch_inbox.items ? PT_WATCH_INBOX_MIN : 0;
     ReleaseSRWLockExclusive(&g_pt_watch_inbox.lock);
     grow_watch_drain_locked(PT_WATCH_INBOX_MIN); // nothing drains yet
+    start_pt_copy_workers();
     g_pt.live = true;
 }
 

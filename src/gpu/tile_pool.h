@@ -175,6 +175,8 @@ u32 gpu_tile_heap_serial(u32 tile);
 ID3D12Heap* gpu_tile_heap_view(u32 heap, u32* serial);
 bool gpu_tile_heap_retiring(u32 heap);
 void gpu_tile_heap_unviewed(u32 heap); // released now if it retired
+// Monotonic generation bumped whenever a GPU_TILE_PINNED heap is created, marked retiring, or released.
+u32 gpu_tile_pinned_generation();
 inline u32 gpu_tile_offset(u32 tile) {
     return tile % GPU_TILE_HEAP_TILES;
 }
