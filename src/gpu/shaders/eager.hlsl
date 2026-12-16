@@ -11,7 +11,8 @@
 // cs_flush (a group per slot): a slot that is live (t0, a dword per slot) takes its summary, then the bits
 // of each 4 KiB the summary names, and copies the dwords they name from the tile to title memory and the
 // slot's snapshot (u2).
-// cs_sync (a group per entry of t0: the slot, then the 4 KiB to sync, a bit each): the slot's snapshot
+// cs_sync (a group per entry of t0, the slot and then the 4 KiB to sync, a bit each, and per 4 KiB of
+// the page: the parts read title memory at once rather than one after another): the slot's snapshot
 // holds what the tile and title memory last agreed on. A dword of title memory that differs from it was
 // written by the CPU since: it goes to the tile. A dword of the tile that differs from it was written by GPU
 // work (one that noted nothing, or whose flush hasn't run yet): it goes to title memory. Either way the
@@ -103,23 +104,24 @@ void cs_flush(uint t : SV_GroupIndex, uint3 group : SV_GroupID) {
 [numthreads(256, 1, 1)]
 void cs_sync(uint t : SV_GroupIndex, uint3 group : SV_GroupID) {
     uint2 entry = list.Load2(group.x * 8);
+    uint part = group.y; // 4 KiB of the page
+    if (((entry.y >> part) & 1) == 0)
+        return;
     uint slot = entry.x;
     RWByteAddressBuffer tile = ResourceDescriptorHeap[slot * 2];
     RWByteAddressBuffer mem = ResourceDescriptorHeap[slot * 2 + 1];
-    for (uint parts = entry.y; parts != 0; parts &= parts - 1) {
-        uint at = firstbitlow(parts) * 4096 + t * 16;
-        uint snap = slot * SNAPSHOT_BYTES + at;
-        uint4 s = snapshots.Load4(snap);
-        uint4 tv = tile.Load4(at);
-        uint4 mv = mem.Load4(at);
-        [unroll] for (uint k = 0; k < 4; k++) {
-            if (mv[k] != s[k]) {
-                tile.Store(at + k * 4, mv[k]);
-                snapshots.Store(snap + k * 4, mv[k]);
-            } else if (tv[k] != s[k]) {
-                mem.Store(at + k * 4, tv[k]);
-                snapshots.Store(snap + k * 4, tv[k]);
-            }
+    uint at = part * 4096 + t * 16;
+    uint snap = slot * SNAPSHOT_BYTES + at;
+    uint4 s = snapshots.Load4(snap);
+    uint4 tv = tile.Load4(at);
+    uint4 mv = mem.Load4(at);
+    [unroll] for (uint k = 0; k < 4; k++) {
+        if (mv[k] != s[k]) {
+            tile.Store(at + k * 4, mv[k]);
+            snapshots.Store(snap + k * 4, mv[k]);
+        } else if (tv[k] != s[k]) {
+            mem.Store(at + k * 4, tv[k]);
+            snapshots.Store(snap + k * 4, tv[k]);
         }
     }
 }
