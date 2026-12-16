@@ -2,6 +2,7 @@
 
 #include <string.h>
 
+#include "hle/d3d12/descriptor_shadow.h"
 #include "hle/d3d12/texture_sync.h"
 #include "hle/d3d12/view_records.h"
 #include "test.h"
@@ -694,8 +695,118 @@ static void test_wake_compact() {
     }
 }
 
+static void test_shadow_record_fast_builders() {
+    auto check_eq = [](const u32 a[SHADER_SHADOW_RECORD_BYTES / 4],
+                       const u32 b[SHADER_SHADOW_RECORD_BYTES / 4]) {
+        CHECK(memcmp(a, b, SHADER_SHADOW_RECORD_BYTES) == 0);
+    };
+
+    // 1. Native CBV (aligned, biased, and zero-record) with non-zero title tail bytes.
+    {
+        const u64 addrs[3] = {0x1234567800ull, 0x123456780Cull, 0ull};
+        const u32 recs[3] = {16u, 64u, 0u};
+        for (u32 i = 0; i < 3; i++) {
+            u8 slot[32];
+            u64 q[4] = {
+                (addrs[i] & NATIVE_CBV_ADDRESS_MASK) | (NATIVE_CBV_STRIDE_BITS << 48),
+                (u64)recs[i] | (NATIVE_CBV_FORMAT_BITS << 32),
+                0x1122334455667788ull ^ i,
+                0x99AABBCCDDEEFF00ull + i,
+            };
+            memcpy(slot, q, sizeof(slot));
+            u32 expect[SHADER_SHADOW_RECORD_BYTES / 4];
+            u32 got[SHADER_SHADOW_RECORD_BYTES / 4];
+            shadow_record(slot, nullptr, expect);
+            shadow_record_cbv(slot, got);
+            check_eq(got, expect);
+        }
+    }
+
+    // 2. Native buffer views (SRV, SRV_WIN, UAV; viewed and zero_records fallback).
+    {
+        const u32 kinds[3] = {NATIVE_BUF_KIND_SRV, NATIVE_BUF_KIND_SRV_WIN, NATIVE_BUF_KIND_UAV};
+        for (u32 ki = 0; ki < 3; ki++) {
+            u32 kind = kinds[ki];
+            u64 q0 = (0x2468ACE004ull + (u64)ki * 4) | ((u64)(ki == 0 ? 0 : 16) << 48);
+            u32 recs = 256u + ki;
+            u64 q1 = (u64)recs | ((u64)native_buffer_make_tag(q0, recs, kind) << 32);
+            u8 slot[32];
+            u64 q[4] = {q0, q1, 0xCAFEBABE01020304ull, 0xDEADBEEF05060708ull};
+            memcpy(slot, q, sizeof(slot));
+
+            u32 expect[SHADER_SHADOW_RECORD_BYTES / 4];
+            u32 got[SHADER_SHADOW_RECORD_BYTES / 4];
+            shadow_record(slot, nullptr, expect);
+            shadow_record_native_buf(slot, kind, false, got);
+            check_eq(got, expect);
+
+            u8 zero_slot[32];
+            memcpy(zero_slot, slot, sizeof(zero_slot));
+            u64 zero_q1 = (u64)native_buffer_make_tag(q0, 0, kind) << 32;
+            memcpy(zero_slot + 8, &zero_q1, sizeof(zero_q1));
+            shadow_record(zero_slot, nullptr, expect);
+            shadow_record_native_buf(slot, kind, true, got);
+            check_eq(got, expect);
+        }
+    }
+
+    // 3. View record slots (image SRV/UAV, raw buffer SRV/UAV, typed R32 UAV; live and null).
+    {
+        const u32 type_words[] = {
+            (u32)D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV | ((u32)SHADOW_VIEW_SRV << 8) |
+                DESCRIPTOR_MARKER_IMAGE | DESCRIPTOR_MARKER_RECORD |
+                ((u32)SHADOW_ELEMENT_FLOAT << DESCRIPTOR_MARKER_ELEMENT_SHIFT),
+            (u32)D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV | ((u32)SHADOW_VIEW_UAV << 8) |
+                DESCRIPTOR_MARKER_IMAGE | DESCRIPTOR_MARKER_RECORD |
+                ((u32)SHADOW_ELEMENT_UINT << DESCRIPTOR_MARKER_ELEMENT_SHIFT),
+            (u32)D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV | ((u32)SHADOW_VIEW_UAV << 8) |
+                DESCRIPTOR_MARKER_RECORD | DESCRIPTOR_MARKER_RAW_VIEW | DESCRIPTOR_MARKER_READ_ONLY |
+                ((u32)SHADOW_ELEMENT_FLOAT << DESCRIPTOR_MARKER_ELEMENT_SHIFT),
+            (u32)D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV | ((u32)SHADOW_VIEW_UAV << 8) |
+                DESCRIPTOR_MARKER_RECORD | DESCRIPTOR_MARKER_BUFFER_R32 |
+                ((u32)SHADOW_ELEMENT_SINT << DESCRIPTOR_MARKER_ELEMENT_SHIFT),
+        };
+        const u32 view_bits[8] = {0x1234567Cu, 0x00100001u, 0x00000400u, 0x0002403Cu,
+                                  0x55667788u, 0x99AABBCCu, 0xDDEEFF00u, 0x13579BDFu};
+        for (u32 i = 0; i < ARRAY_COUNT(type_words); i++) {
+            u8 slot[32];
+            u32 hdr[4] = {DESCRIPTOR_MARKER_MAGIC, type_words[i], 0x100u + i, 0x1u};
+            memcpy(slot, hdr, 16);
+            u64 tail[2] = {0xA0A1A2A3A4A5A6A7ull, 0xB0B1B2B3B4B5B6B7ull};
+            memcpy(slot + 16, tail, 16);
+
+            u32 expect[SHADER_SHADOW_RECORD_BYTES / 4];
+            u32 got[SHADER_SHADOW_RECORD_BYTES / 4];
+            shadow_record(slot, view_bits, expect);
+            shadow_record_view(slot, type_words[i], view_bits, got);
+            check_eq(got, expect);
+
+            shadow_record(slot, nullptr, expect);
+            shadow_record_view(slot, type_words[i], nullptr, got);
+            check_eq(got, expect);
+        }
+    }
+
+    // 4. Data and zero slots.
+    {
+        u8 zero[32] = {};
+        u8 data[32];
+        for (u32 i = 0; i < 32; i++)
+            data[i] = (u8)(0x31u + i * 7u);
+        u32 expect[SHADER_SHADOW_RECORD_BYTES / 4];
+        u32 got[SHADER_SHADOW_RECORD_BYTES / 4];
+        shadow_record(zero, nullptr, expect);
+        shadow_record_data(zero, got);
+        check_eq(got, expect);
+        shadow_record(data, nullptr, expect);
+        shadow_record_data(data, got);
+        check_eq(got, expect);
+    }
+}
+
 void test_view_records() {
     test_key_descriptions();
+    test_shadow_record_fast_builders();
     test_dedup_and_references();
     test_add_ref_n();
     test_generation_aba_and_release_guard();
