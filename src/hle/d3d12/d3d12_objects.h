@@ -94,7 +94,12 @@ HRESULT console_fence_signal_cpu(ConsoleFence* fence, u64 value);
 // Borrowed; nullptr if the address isn't GPU-visible.
 ID3D12Fence* console_sync_fence(u64 address);
 // A queue reaches GPU work waiting for the counter at `address` to reach `value` (see fence.cpp).
-void console_counter_wait(u64 address, u64 value);
+// `desktop`: the queue the work goes to, or nullptr. Returns whether the page tables were synced for
+// that queue (on its timeline) rather than on the CPU.
+bool console_counter_wait(u64 address, u64 value, ID3D12CommandQueue* desktop);
+// A queue signals `fence` (before the signal is queued or held back): if it follows a title counter, CPU
+// releases of that counter can't assume they are its only release (console_counter_wait).
+void console_counter_note_gpu_signal(ID3D12Fence* fence);
 // Non-blocking diagnostic dump of console fences and title counters (for fatal crash logs).
 void console_fences_dump();
 

@@ -25,7 +25,6 @@
 #include "gpu/rt_structures.h"
 #include "gpu/shader_programs.h"
 #include "gpu/streamline.h"
-#include "hle/d3d12/counter_sync.h"
 #include "hle/d3d12/frame_pacing.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/d3d12_tables.h"
@@ -438,7 +437,6 @@ static void run_op(BacklogOp& op, void* ctx_ptr) {
         break;
     case BACKLOG_SIGNAL:
         gpu_queue_signal_on(self->desktop, op.fence, op.value);
-        console_counter_note_gpu_signal(op.fence, op.value);
         gpu_retire(op.fence);
         wake_held_waits(self);
         break;
@@ -753,17 +751,6 @@ static u64 submit(ConsoleCommandQueue* self, u32 count, ID3D12CommandList* const
     return number;
 }
 
-// Whether the first `limit` ops of `b` already wait on `fence`. Prevents a held-back signal on
-// the same queue from untrapping a counter wait that sits ahead of it in the same backlog.
-static bool backlog_waits_on_fence(const QueueBacklog& b, ID3D12Fence* fence, u32 limit) {
-    for (u32 i = 0; i < limit; i++) {
-        const BacklogOp* prev = backlog_peek(&b, i);
-        if (prev && prev->kind == BACKLOG_WAIT && prev->fence == fence)
-            return true;
-    }
-    return false;
-}
-
 // A desktop fence signal or wait on the queue, in order with its submissions. A wait nothing queued
 // ends yet is held back until something does. Queue lock held.
 static void fence_op(ConsoleCommandQueue* self, BacklogKind kind, ID3D12Fence* fence, u64 value,
@@ -772,6 +759,8 @@ static void fence_op(ConsoleCommandQueue* self, BacklogKind kind, ID3D12Fence* f
         u64 comp = fence->GetCompletedValue();
         if (comp != UINT64_MAX && comp >= value)
             return;
+    } else {
+        console_counter_note_gpu_signal(fence); // before anything can see the signal queued
     }
     bool hold = self->backlog.count ||
                 (kind == BACKLOG_WAIT && !wait_covered && !gpu_fence_wait_covered(fence, value));
@@ -779,7 +768,6 @@ static void fence_op(ConsoleCommandQueue* self, BacklogKind kind, ID3D12Fence* f
     if (!op) {
         if (kind == BACKLOG_SIGNAL) {
             gpu_queue_signal_on(self->desktop, fence, value);
-            console_counter_note_gpu_signal(fence, value);
             wake_held_waits(self);
         } else {
             gpu_queue_wait_on(self->desktop, fence, value);
@@ -790,8 +778,6 @@ static void fence_op(ConsoleCommandQueue* self, BacklogKind kind, ID3D12Fence* f
     fence->AddRef();
     op->fence = fence;
     op->value = value;
-    if (kind == BACKLOG_SIGNAL && !backlog_waits_on_fence(self->backlog, fence, self->backlog.count - 1))
-        console_counter_note_gpu_signal(fence, value);
     if (self->backlog.count == 1)
         backlog_run(self); // covered meanwhile, or the wait arms
 }
@@ -1163,7 +1149,7 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
             case LIST_SYNC_WAIT: {
                 bool covered = gpu_fence_wait_covered(seg.fence, seg.value);
                 if (seg.counter && !covered) {
-                    if (console_counter_wait_submit(seg.counter, seg.value, self->desktop))
+                    if (console_counter_wait(seg.counter, seg.value, self->desktop))
                         pt_synced = true;
                 }
                 fence_op(self, BACKLOG_WAIT, seg.fence, seg.value, covered);
