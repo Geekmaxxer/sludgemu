@@ -507,7 +507,45 @@ static void run_compaction_case(CompactGpu& g, const char* label, DXGI_FORMAT fm
     compact_release(heap_a);
 }
 
+static void test_tile_heap_mask() {
+    GpuTileHeapMask a, b, empty;
+    gpu_tile_heap_mask_clear(&a);
+    gpu_tile_heap_mask_clear(&b);
+    gpu_tile_heap_mask_clear(&empty);
+    CHECK(!gpu_tile_heap_mask_intersects(a, b));
+    CHECK(!gpu_tile_heap_mask_intersects(a, empty));
+    CHECK(!gpu_tile_heap_mask_test_tile(a, GPU_NO_TILE));
+    CHECK(!gpu_tile_heap_mask_test_heap(a, GPU_TILE_MAX_HEAPS));
+
+    // Boundary heaps across all four 64-bit words.
+    const u32 boundaries[] = {0u, 63u, 64u, 127u, 128u, 191u, 192u, 255u};
+    for (u32 i = 0; i < ARRAY_COUNT(boundaries); i++) {
+        u32 h = boundaries[i];
+        gpu_tile_heap_mask_clear(&a);
+        gpu_tile_heap_mask_clear(&b);
+        u32 tile = h * GPU_TILE_HEAP_TILES + (i * 73u) % GPU_TILE_HEAP_TILES;
+        gpu_tile_heap_mask_set_tile(&a, tile);
+        CHECK(gpu_tile_heap_mask_test_heap(a, h));
+        CHECK(gpu_tile_heap_mask_test_tile(a, tile));
+        CHECK(!gpu_tile_heap_mask_test_heap(a, h ^ 1u));
+        CHECK(!gpu_tile_heap_mask_intersects(a, b));
+        gpu_tile_heap_mask_set_heap(&b, h ^ 1u);
+        CHECK(!gpu_tile_heap_mask_intersects(a, b));
+        gpu_tile_heap_mask_set_heap(&b, h);
+        CHECK(gpu_tile_heap_mask_intersects(a, b));
+    }
+
+    // Ignoring GPU_NO_TILE and out-of-range heaps must leave the mask clean.
+    gpu_tile_heap_mask_clear(&a);
+    gpu_tile_heap_mask_set_tile(&a, GPU_NO_TILE);
+    gpu_tile_heap_mask_set_heap(&a, GPU_TILE_MAX_HEAPS);
+    gpu_tile_heap_mask_set_heap(&a, GPU_TILE_MAX_HEAPS + 99u);
+    gpu_tile_heap_mask_set_tile(&a, GPU_TILE_MAX_HEAPS * GPU_TILE_HEAP_TILES);
+    CHECK(!gpu_tile_heap_mask_intersects(a, b));
+}
+
 void test_texture_tile_compaction() {
+    test_tile_heap_mask();
     CompactGpu g;
     const char* why = nullptr;
     if (!compact_gpu_init(g, &why)) {

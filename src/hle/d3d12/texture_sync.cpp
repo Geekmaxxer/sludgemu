@@ -48,13 +48,12 @@ struct SyncEntry {
     u64 dirty_strips;     // bitmask of dirty strips (~0ull = full texture)
     u64 dirty_subs;       // bitmask of dirty subresources for loaded non-linear textures (~0ull = all)
     SyncEntry* pool_next; // freelist link when pooled
-    u32 no_direct_map_epoch; // g_sync.map_epoch when plan_copy_from_title_memory failed with df=7/8
-    u32 no_direct_win_gen;   // gpu_window_generation() at that failure (required for df=8 closed chunk)
-    u32 all_mapped_epoch;    // g_sync.map_epoch when [start, end) was verified all-mapped (0 = unknown)
+    u32 no_direct_win_gen;    // gpu_window_generation() when no_direct_fail == 8 was cached
     u32 tiles_view_first_mip; // cached view_first_mip at last clean update_tiles()
     u32 tiled_idx;            // index in g_sync.tiled_entries, or 0xFFFFFFFFu if absent
     u32 dirty_gen;            // bumped on every mark_entry_dirty_locked (pending compaction validates it)
-    u8 no_direct_fail;        // 7 (scattered frames) or 8 (closed physical chunk), else 0
+    u8 no_direct_fail;        // 7 (scattered frames) or 8 (closed physical chunk), else 0 (cleared on MAP)
+    bool all_mapped_valid;    // [start, end) verified all-mapped since last overlapping TEX_MARK_MAP
     bool tiles_dirty;         // true when reserved tile mappings need re-checking in update_tiles()
     bool tiles_all_mapped;    // true when last clean update_tiles() ran with all_mapped == true
     bool tiles_any_mapped;    // cached return value of last clean update_tiles()
@@ -386,10 +385,12 @@ static struct {
     // tiled_count and the compact timings are read lock-free (texture_sync_pending, the submit fast
     // path): volatile, like dirty/removed_count above; written only under the lock.
     SyncEntry** tiled_entries;
+    GpuTileHeapMask* tiled_heap_masks; // parallel to tiled_entries: bit per heap holding mapped tiles
     volatile long tiled_count;
     u32 tiled_capacity;
     u32 compact_cursor;
     volatile LONG64 compact_last_ms;
+    volatile LONG64 compact_pace_ms;
     volatile LONG64 compact_check_ms;
     volatile LONG compact_pending_active; // 1 while a selected batch awaits its point (under lock)
     volatile LONG compact_pending_invalid; // a batch entry was removed since selection (see below)
@@ -572,19 +573,31 @@ static void tiled_entries_add_locked(SyncEntry* e) {
         return;
     if ((u32)g_sync.tiled_count == g_sync.tiled_capacity) {
         u32 cap = g_sync.tiled_capacity ? g_sync.tiled_capacity * 2 : 512;
-        SyncEntry** grown = (SyncEntry**)realloc(g_sync.tiled_entries, (usize)cap * sizeof(SyncEntry*));
-        if (!grown) {
+        SyncEntry** grown_entries = (SyncEntry**)malloc((usize)cap * sizeof(SyncEntry*));
+        GpuTileHeapMask* grown_masks = (GpuTileHeapMask*)malloc((usize)cap * sizeof(GpuTileHeapMask));
+        if (!grown_entries || !grown_masks) {
+            free(grown_entries);
+            free(grown_masks);
             // Rendering is unaffected (the entry just never compacts), but say so once: silently
             // skipping it here left a texture that no compaction diagnostic could ever explain.
             LOG_E_ONCE("d3d12", "out of memory tracking a reserved texture for tile compaction; it won't compact");
             return;
         }
-        g_sync.tiled_entries = grown;
+        if (g_sync.tiled_count) {
+            memcpy(grown_entries, g_sync.tiled_entries, (usize)g_sync.tiled_count * sizeof(SyncEntry*));
+            memcpy(grown_masks, g_sync.tiled_heap_masks, (usize)g_sync.tiled_count * sizeof(GpuTileHeapMask));
+        }
+        free(g_sync.tiled_entries);
+        free(g_sync.tiled_heap_masks);
+        g_sync.tiled_entries = grown_entries;
+        g_sync.tiled_heap_masks = grown_masks;
         g_sync.tiled_capacity = cap;
     }
-    e->tiled_idx = (u32)g_sync.tiled_count;
-    g_sync.tiled_entries[g_sync.tiled_count] = e;
-    g_sync.tiled_count = g_sync.tiled_count + 1;
+    u32 idx = (u32)g_sync.tiled_count;
+    e->tiled_idx = idx;
+    g_sync.tiled_entries[idx] = e;
+    gpu_tile_heap_mask_clear(&g_sync.tiled_heap_masks[idx]);
+    g_sync.tiled_count = (long)(idx + 1);
 }
 
 static void tiled_entries_remove_locked(SyncEntry* e) {
@@ -596,6 +609,7 @@ static void tiled_entries_remove_locked(SyncEntry* e) {
     if (idx != last) {
         SyncEntry* moved = g_sync.tiled_entries[last];
         g_sync.tiled_entries[idx] = moved;
+        g_sync.tiled_heap_masks[idx] = g_sync.tiled_heap_masks[last];
         moved->tiled_idx = idx;
     }
     e->tiled_idx = 0xFFFFFFFFu;
@@ -1061,6 +1075,54 @@ static void restore_wake_urgent_locked(SyncEntry& e) {
     dirty_list_push_front(e.resource);
 }
 
+// Bounded generation-stamped set deduplicating identical whole-span (start, size) watch ops within one
+// record_uploads pass under g_sync.lock. Probes are capped so saturation safely falls through to push.
+#define WATCH_DEDUP_SLOTS  1024u
+#define WATCH_DEDUP_PROBES 16u
+static u64 s_watch_dedup_start[WATCH_DEDUP_SLOTS];
+static u64 s_watch_dedup_size[WATCH_DEDUP_SLOTS];
+static u32 s_watch_dedup_gen[WATCH_DEDUP_SLOTS];
+static u32 s_watch_dedup_epoch = 0;
+
+static void watch_dedup_begin_locked() {
+    if (++s_watch_dedup_epoch == 0) {
+        memset(s_watch_dedup_gen, 0, sizeof(s_watch_dedup_gen));
+        s_watch_dedup_epoch = 1;
+    }
+}
+
+static u32 watch_dedup_hash(u64 start, u64 size) {
+    u64 h = (start >> 8) * 0x9E3779B97F4A7C15ull ^ (size * 0xBF58476D1CE4E5B9ull);
+    return (u32)((h ^ (h >> 32)) & (WATCH_DEDUP_SLOTS - 1u));
+}
+
+static bool watch_dedup_contains_locked(u64 start, u64 size) {
+    u32 slot = watch_dedup_hash(start, size);
+    for (u32 p = 0; p < WATCH_DEDUP_PROBES; p++) {
+        u32 i = (slot + p) & (WATCH_DEDUP_SLOTS - 1u);
+        if (s_watch_dedup_gen[i] != s_watch_dedup_epoch)
+            return false;
+        if (s_watch_dedup_start[i] == start && s_watch_dedup_size[i] == size)
+            return true;
+    }
+    return false;
+}
+
+static void watch_dedup_insert_locked(u64 start, u64 size) {
+    u32 slot = watch_dedup_hash(start, size);
+    for (u32 p = 0; p < WATCH_DEDUP_PROBES; p++) {
+        u32 i = (slot + p) & (WATCH_DEDUP_SLOTS - 1u);
+        if (s_watch_dedup_gen[i] != s_watch_dedup_epoch) {
+            s_watch_dedup_start[i] = start;
+            s_watch_dedup_size[i] = size;
+            s_watch_dedup_gen[i] = s_watch_dedup_epoch;
+            return;
+        }
+        if (s_watch_dedup_start[i] == start && s_watch_dedup_size[i] == size)
+            return;
+    }
+}
+
 static void push_watch_op(MemWatchTakeOp** ops, u32* cap_p, u32* count, u64 start, u64 size) {
     if (*count == *cap_p) {
         u32 cap = *cap_p ? *cap_p * 2 : 64;
@@ -1077,12 +1139,15 @@ static void push_entry_watches(const SyncEntry& e, u64 dirty_strips, u32* watch_
                                u32* strip_watch_count) {
     u64 size = e.end - e.start;
     if (!e.strip_count) {
+        if (watch_dedup_contains_locked(e.start, size))
+            return;
         // Device writes and placed/mip marks on already-loaded textures can leave this watch intact.
         // Query the tracker: a fault or remap may already have removed it before its notification arrives.
         if ((e.last_mark_reason == TEX_MARK_DEV ||
              (e.loaded && (e.last_mark_reason == TEX_MARK_PLACED || e.last_mark_reason == TEX_MARK_MIPS))) &&
             mem_write_watch_armed((const void*)e.start, size))
             return;
+        watch_dedup_insert_locked(e.start, size);
         push_watch_op(&s_watch_ops, &s_watch_ops_cap, watch_count, e.start, size);
         return;
     }
@@ -1478,6 +1543,8 @@ static void report_refused() {
           (long)g_sync.zero_filled);
 }
 
+static void linear_plan_invalidate_mapping(LinearPlan* lp);
+
 void texture_sync_mark(u64 address, u64 size, TextureMarkReason reason) {
     u64 end = address + size;
     u64 ref_base = 0, ref_size = 0;
@@ -1486,6 +1553,12 @@ void texture_sync_mark(u64 address, u64 size, TextureMarkReason reason) {
     u32 newly_marked = 0;
     sync_span_index_for_each_overlap(&g_sync.span_index, address, end, [&](const SyncSpanItem& it) {
         SyncEntry& e = *(SyncEntry*)it.payload;
+        if (reason == TEX_MARK_MAP) {
+            e.all_mapped_valid = false;
+            e.no_direct_fail = 0;
+            if (e.lin_plan)
+                linear_plan_invalidate_mapping(e.lin_plan);
+        }
         // The memory holds what was there before a GPU copy into the texture (texture_sync_host_written).
         bool refused = e.resource->host_written;
         if (texture_sync_traced(e.resource->desc))
@@ -1828,7 +1901,10 @@ static bool compaction_pending_lockfree() {
         return false; // checked under lock against compact_point
     if (gpu_tile_pool_has_draining()) {
         u64 now_ms = GetTickCount64();
-        return (LONG64)(now_ms - (u64)g_sync.compact_last_ms) >= (LONG64)COMPACT_PACE_MS;
+        u64 pace = (u64) * (const volatile LONG64*)&g_sync.compact_pace_ms;
+        if (!pace)
+            pace = COMPACT_PACE_MS;
+        return (LONG64)(now_ms - (u64) * (const volatile LONG64*)&g_sync.compact_last_ms) >= (LONG64)pace;
     }
     if (!g_sync.tiled_count)
         return false;
@@ -2120,11 +2196,15 @@ struct LinearPlan {
     // as the process. Private windows can be replaced, so they are looked up again on every upload.
     ID3D12Resource* perm_buffer;
     u64 perm_offset;
-    u32 perm_map_epoch;
     u32 perm_win_gen;
     bool has_open_window;
     LinearMipSpec mips[1];
 };
+
+static void linear_plan_invalidate_mapping(LinearPlan* lp) {
+    lp->has_open_window = false;
+    lp->perm_buffer = nullptr;
+}
 
 // Computes and caches layout-derived linear copy specs on `e` once per console_layout_generation(),
 // avoiding repeated 7 KiB ConsoleTextureLayout stack copies and layout-cache locks on hot linear uploads.
@@ -2246,7 +2326,7 @@ static bool plan_copy_from_title_memory(SyncEntry& e, u64 size, u32 cur_map_epoc
         }
     };
 
-    if (lp->has_open_window && cur_map_epoch && lp->perm_map_epoch == cur_map_epoch) {
+    if (lp->has_open_window) {
         bool has_newer = *pt_newer_checked_io ? *pt_has_newer_io
                                               : gpu_page_tables_any_gpu_newer_tile(r->gpu_address, size);
         *pt_newer_checked_io = true;
@@ -2284,7 +2364,6 @@ static bool plan_copy_from_title_memory(SyncEntry& e, u64 size, u32 cur_map_epoc
             map_epoch_now() == cur_map_epoch &&
             gpu_window_generation() == cur_win_gen) {
             lp->has_open_window = true;
-            lp->perm_map_epoch = cur_map_epoch;
             lp->perm_win_gen = cur_win_gen;
             if (window.permanent) {
                 lp->perm_buffer = window.buffer;
@@ -3157,6 +3236,8 @@ static bool update_tiles(TextureUploadSources* sources, SyncEntry& e, ID3D12Reso
     TextureTiles* t = e.tiles;
     bool any = false, changed = false, point_taken = false;
     GpuRetirePoint point; // for the unmappings, taken at the first
+    GpuTileHeapMask heap_mask;
+    gpu_tile_heap_mask_clear(&heap_mask);
     // Mips no view reads (more detailed than the first viewed one) get no tiles: their memory is
     // another texture's while the title streams this one (see ConsoleResource::view_first_mip).
     if (!unmap_only)
@@ -3220,8 +3301,12 @@ static bool update_tiles(TextureUploadSources* sources, SyncEntry& e, ID3D12Reso
             count_mapped(t, g, want ? 1 : -1, newly_mapped_subs);
             changed = true;
         }
+        if (is_mapped)
+            gpu_tile_heap_mask_set_tile(&heap_mask, t->tiles[g.first]);
         any |= is_mapped;
     }
+    if (e.tiled_idx != 0xFFFFFFFFu)
+        g_sync.tiled_heap_masks[e.tiled_idx] = heap_mask;
     flush_tiles(texture, &s_map_batch);
     flush_tiles(texture, &s_unmap_batch);
     if (changed)
@@ -3731,6 +3816,19 @@ static void compact_clear_pending() {
     InterlockedExchange(&g_sync.compact_pending_active, 0);
 }
 
+static void tiled_heap_mask_recompute_locked(const SyncEntry* e) {
+    if (!e || e->tiled_idx == 0xFFFFFFFFu || !e->tiles)
+        return;
+    GpuTileHeapMask mask;
+    gpu_tile_heap_mask_clear(&mask);
+    const TextureTiles* t = e->tiles;
+    for (u32 g = 0; g != t->group_count; g++) {
+        if ((t->group_flags[g] & (TILE_GROUP_MAPPED | TILE_GROUP_UNMAP_PENDING)) == TILE_GROUP_MAPPED)
+            gpu_tile_heap_mask_set_tile(&mask, t->tiles[t->tmpl->groups[g].first]);
+    }
+    g_sync.tiled_heap_masks[e->tiled_idx] = mask;
+}
+
 // Unmaps every clone tile a selected (but not executed) batch mapped, counts that unmapping on the
 // tile queue, and only then frees the new tiles and retires the clones/textures. Freeing tiles a
 // clone still maps (the old Close-failure path) would hand them out again under a live mapping.
@@ -3748,8 +3846,11 @@ static void compact_abort_pending() {
         flush_tiles(c.tmp, &s_unmap_batch);
     }
     submit_tile_changes(); // counts the unmappings above (and any other pending mapping change)
+    GpuRetirePoint point;
+    if (g_sync.compact_batch_n)
+        gpu_retire_point(&point);
     for (u32 i = 0; i != g_sync.compact_batch_n; i++) {
-        gpu_retire(g_sync.compact_batch[i].tmp);
+        console_reserved_texture_retire(g_sync.compact_batch[i].tmp, point);
         gpu_retire(g_sync.compact_batch[i].tex);
     }
     if (g_sync.compact_new_tiles_n)
@@ -3819,11 +3920,15 @@ static u64 compact_execute_pending() {
                 t->tiles[tg.first + k] = nt[k];
         }
         flush_tiles(c.tex, &s_map_batch);
+        tiled_heap_mask_recompute_locked(c.entry);
     }
     u64 remap_num = gpu_queue_execute(g_sync.tile_queue, g_sync.tile_slot, 0, nullptr);
     g_sync.tiles_changed = false;
+    GpuRetirePoint point;
+    if (g_sync.compact_batch_n)
+        gpu_retire_point(&point);
     for (u32 i = 0; i != g_sync.compact_batch_n; i++) {
-        gpu_retire(g_sync.compact_batch[i].tmp);
+        console_reserved_texture_retire(g_sync.compact_batch[i].tmp, point);
         gpu_retire(g_sync.compact_batch[i].tex);
     }
     if (g_sync.compact_new_tiles_n)
@@ -3853,14 +3958,21 @@ static u64 compact_draining_tiles_locked() {
     u64 now_ms = GetTickCount64();
     if ((LONG64)(now_ms - (u64)g_sync.compact_check_ms) >= (LONG64)COMPACT_CHECK_MS) {
         g_sync.compact_check_ms = (LONG64)now_ms;
+        g_sync.compact_pace_ms = (LONG64)COMPACT_PACE_MS;
         gpu_tiles_update_compaction();
     }
     if (!gpu_tile_pool_has_draining())
         return 0;
-    if (COMPACT_PACE_MS > now_ms - (u64)g_sync.compact_last_ms)
+    u64 pace = (u64)g_sync.compact_pace_ms;
+    if (!pace)
+        pace = COMPACT_PACE_MS;
+    if ((LONG64)(now_ms - (u64)g_sync.compact_last_ms) < (LONG64)pace)
         return 0;
     g_sync.compact_last_ms = (LONG64)now_ms;
     gpu_handed_point(&g_sync.compact_point);
+
+    GpuTileHeapMask draining_mask;
+    gpu_tile_draining_mask(&draining_mask);
 
     u32 batch_n = 0, moved_n = 0, new_tiles_n = 0;
     ID3D12GraphicsCommandList8* compact_list = nullptr;
@@ -3874,6 +3986,8 @@ static u64 compact_draining_tiles_locked() {
          scanned++) {
         u32 idx = g_sync.compact_cursor;
         g_sync.compact_cursor = (idx + 1 != count) ? (idx + 1) : 0;
+        if (!gpu_tile_heap_mask_intersects(g_sync.tiled_heap_masks[idx], draining_mask))
+            continue;
         SyncEntry* e = g_sync.tiled_entries[idx];
         if (!e || !e->tiles || e->dirty || !e->loaded || e->resource->host_written)
             continue;
@@ -3883,10 +3997,12 @@ static u64 compact_draining_tiles_locked() {
         const TextureTiles* t = e->tiles;
         bool has_draining = false;
         for (u32 g = 0; g != t->group_count; g++) {
-            if ((t->group_flags[g] & (TILE_GROUP_MAPPED | TILE_GROUP_UNMAP_PENDING)) == TILE_GROUP_MAPPED &&
-                gpu_tile_is_draining(t->tiles[t->tmpl->groups[g].first])) {
-                has_draining = true;
-                break;
+            if ((t->group_flags[g] & (TILE_GROUP_MAPPED | TILE_GROUP_UNMAP_PENDING)) == TILE_GROUP_MAPPED) {
+                u32 tile0 = t->tiles[t->tmpl->groups[g].first];
+                if (gpu_tile_heap_mask_test_tile(draining_mask, tile0) && gpu_tile_is_draining(tile0)) {
+                    has_draining = true;
+                    break;
+                }
             }
         }
         if (!has_draining)
@@ -3897,7 +4013,8 @@ static u64 compact_draining_tiles_locked() {
             if ((t->group_flags[g] & (TILE_GROUP_MAPPED | TILE_GROUP_UNMAP_PENDING)) != TILE_GROUP_MAPPED)
                 continue;
             const TileGroupTemplate& tg = t->tmpl->groups[g];
-            if (!gpu_tile_is_draining(t->tiles[tg.first]))
+            u32 tile0 = t->tiles[tg.first];
+            if (!gpu_tile_heap_mask_test_tile(draining_mask, tile0) || !gpu_tile_is_draining(tile0))
                 continue;
             if (tg.count > TILE_BATCH) {
                 // Standard groups hold one tile; only a packed group can pass a batch. Packed mips
@@ -3924,17 +4041,20 @@ static u64 compact_draining_tiles_locked() {
         if (moved_n == first_group)
             continue;
         D3D12_RESOURCE_DESC desc = tex->GetDesc();
-        ID3D12Resource* tmp = nullptr;
-        HRESULT hr = gpu_device()->CreateReservedResource2(&desc, D3D12_BARRIER_LAYOUT_COMMON, nullptr,
-                                                           nullptr, 0, nullptr, IID_PPV_ARGS(&tmp));
-        if (FAILED(hr) || !tmp) {
-            if (!gpu_device_lost(hr))
-                LOG_E("d3d12", "texture compaction: cannot create a clone texture (0x%08lx); batch skipped",
-                      (unsigned long)hr);
-            gpu_tiles_free(new_tiles_n - first_tile, &g_sync.compact_new_tiles[first_tile]);
-            moved_n = first_group;
-            new_tiles_n = first_tile;
-            break;
+        ID3D12Resource* tmp = console_reserved_texture_acquire(desc);
+        if (!tmp) {
+            HRESULT hr = gpu_device()->CreateReservedResource2(&desc, D3D12_BARRIER_LAYOUT_COMMON, nullptr,
+                                                               nullptr, 0, nullptr, IID_PPV_ARGS(&tmp));
+            if (FAILED(hr) || !tmp) {
+                if (!gpu_device_lost(hr))
+                    LOG_E("d3d12",
+                          "texture compaction: cannot create a clone texture (0x%08lx); batch skipped",
+                          (unsigned long)hr);
+                gpu_tiles_free(new_tiles_n - first_tile, &g_sync.compact_new_tiles[first_tile]);
+                moved_n = first_group;
+                new_tiles_n = first_tile;
+                break;
+            }
         }
         tex->AddRef();
         for (u32 m = first_group; m != moved_n; m++) {
@@ -3960,8 +4080,10 @@ static u64 compact_draining_tiles_locked() {
                 }
                 flush_tiles(tmp, &s_unmap_batch);
                 submit_tile_changes();
+                GpuRetirePoint point;
+                gpu_retire_point(&point);
                 gpu_tiles_free(new_tiles_n - first_tile, &g_sync.compact_new_tiles[first_tile]);
-                gpu_retire(tmp);
+                console_reserved_texture_retire(tmp, point);
                 gpu_retire(tex);
                 moved_n = first_group;
                 new_tiles_n = first_tile;
@@ -3994,11 +4116,15 @@ static u64 compact_draining_tiles_locked() {
     g_sync.compact_new_tiles_n = new_tiles_n;
     if (!batch_n) {
         // No list was begun (it begins only once a texture is ready to record), so nothing to close,
-        // submit or unmap: any rolled-back texture already freed its tiles above.
+        // submit or unmap: any rolled-back texture already freed its tiles above. If a full scan found
+        // no movable tiles (e.g. only host_written or dirty tiles remain), back off to COMPACT_CHECK_MS.
+        g_sync.compact_pace_ms = (LONG64)(stop_alloc ? COMPACT_PACE_MS : COMPACT_CHECK_MS);
         compact_clear_pending();
-        gpu_tiles_reclaim();
+        if (stop_alloc)
+            gpu_tiles_reclaim();
         return 0;
     }
+    g_sync.compact_pace_ms = (LONG64)COMPACT_PACE_MS;
     HRESULT close_hr = compact_list->Close();
     if (FAILED(close_hr)) {
         if (!gpu_device_lost(close_hr))
@@ -4243,6 +4369,7 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
         *hit_limit = false;
     if (rollback)
         rollback->count = 0;
+    watch_dedup_begin_locked();
     bool prof = prof_enabled();
     u64 r0 = prof ? prof_now_qpc() : 0;
     u64 scan_map = 0, scan_res = 0, scan_tiles = 0, scan_trans = 0, scan_watch = 0;
@@ -4335,10 +4462,9 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
         u64 mapped_bm[TILE_BITMAP_WORDS];
         const u64* bm_ptr = nullptr;
         bool mapped, any_mapped;
-        // The epoch moves after a mapping change is visible, so this cache can answer "all mapped" for
-        // one pass after an unmap; the MAP mark that follows every bump loads the texture again then.
+        // The mapping listener marks every overlapping entry with TEX_MARK_MAP, clearing all_mapped_valid.
         u32 cur_map_epoch = map_epoch_now();
-        if (cur_map_epoch && e.all_mapped_epoch == cur_map_epoch) {
+        if (e.all_mapped_valid) {
             mapped = true;
             any_mapped = true;
         } else if (bm_pages && bm_pages <= ARRAY_COUNT(mapped_bm) * 64) {
@@ -4346,17 +4472,11 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
             mapped = mapped_count == bm_pages;
             any_mapped = mapped_count != 0;
             bm_ptr = mapped_bm;
-            if (mapped && cur_map_epoch && map_epoch_now() == cur_map_epoch)
-                e.all_mapped_epoch = cur_map_epoch;
-            else
-                e.all_mapped_epoch = 0;
+            e.all_mapped_valid = mapped && cur_map_epoch && map_epoch_now() == cur_map_epoch;
         } else {
             mapped = mem_is_mapped((const void*)e.start, e_size);
             any_mapped = mapped || mem_any_mapped((const void*)e.start, e_size);
-            if (mapped && cur_map_epoch && map_epoch_now() == cur_map_epoch)
-                e.all_mapped_epoch = cur_map_epoch;
-            else
-                e.all_mapped_epoch = 0;
+            e.all_mapped_valid = mapped && cur_map_epoch && map_epoch_now() == cur_map_epoch;
         }
         // Never filled, and a GPU copy into it is coming: loaded anyway, with zeros for memory that isn't
         // mapped, so what the copy doesn't write isn't what its place in the tile pool held (reserved
@@ -4373,7 +4493,7 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
         if (mapped && e.linear) {
             u32 cur_win_gen = gpu_window_generation();
             bool skip_direct = false;
-            if (!e.resource->reserved && cur_map_epoch && e.no_direct_map_epoch == cur_map_epoch &&
+            if (!e.resource->reserved &&
                 (e.no_direct_fail == 7 || (e.no_direct_fail == 8 && e.no_direct_win_gen == cur_win_gen))) {
                 pt_newer_checked = true;
                 pt_has_newer = gpu_page_tables_any_gpu_newer_tile(e.start, e_size);
@@ -4381,7 +4501,6 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
                     dir_fail = e.no_direct_fail;
                     skip_direct = true;
                 } else {
-                    e.no_direct_map_epoch = 0;
                     e.no_direct_fail = 0;
                 }
             }
@@ -4411,7 +4530,6 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
                         g_sync.dirty_list[kept++] = e.resource;
                         continue;
                     }
-                    e.no_direct_map_epoch = 0;
                     e.no_direct_fail = 0;
                     direct_linear_count++;
                     if (prof)
@@ -4443,8 +4561,7 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
                         if (mem_linear_location(blk.host, &ch, &co))
                             kind = 8; // closed physical chunk
                     }
-                    if (kind) {
-                        e.no_direct_map_epoch = cur_map_epoch;
+                    if (kind && map_epoch_now() == cur_map_epoch) {
                         e.no_direct_win_gen = cur_win_gen;
                         e.no_direct_fail = kind;
                         dir_fail = kind;

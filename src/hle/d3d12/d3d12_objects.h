@@ -656,9 +656,13 @@ struct ConsoleResource {
 };
 
 void console_resource_init();
-// Hands an unmapped placed-view reserved desktop texture to the recycle pool (takes ownership of
-// one reference; `point` gates reuse and must cover the tile unmaps and every numbered submission
-// that referenced the texture). Lock order: g_sync.lock, then pool drain gate, then pool lock.
+// Acquires a retired, unmapped reserved desktop texture matching `desc` (in D3D12_BARRIER_LAYOUT_COMMON)
+// from the recycle pool, or nullptr if none is ready. Lock order: g_sync.lock, then pool drain gate, then
+// pool lock.
+ID3D12Resource* console_reserved_texture_acquire(const D3D12_RESOURCE_DESC& desc);
+// Hands an unmapped placed-view or compaction-clone reserved desktop texture to the recycle pool (takes
+// ownership of one reference; `point` gates reuse and must cover the tile unmaps and every numbered
+// submission that referenced the texture). Lock order: g_sync.lock, then pool drain gate, then pool lock.
 void console_reserved_texture_retire(ID3D12Resource* texture, const GpuRetirePoint& point);
 
 // CPU access to a texture's memory in the console layout (resource_cpu.cpp): the WriteToSubresource and

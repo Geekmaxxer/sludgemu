@@ -50,8 +50,9 @@ static struct {
     u32 serial; // heaps made so far
 } g_pool = {SRWLOCK_INIT};
 
-// Lock-free fast-path count of live GPU_TILE_TEXTURE heaps currently marked draining.
+// Lock-free fast-path count and heap mask of live GPU_TILE_TEXTURE heaps currently marked draining.
 static volatile long g_tex_draining_count = 0;
+static volatile LONG64 g_tex_draining_mask[GPU_TILE_HEAP_MASK_WORDS];
 
 static void release_tile_locked(u32 tile) {
     TileHeap& h = g_pool.heaps[tile / GPU_TILE_HEAP_TILES];
@@ -83,11 +84,17 @@ static void seal_locked() {
     g_pool.sealed += open;
 }
 
-// The one place draining state (per-heap flag, pool count, lock-free mirror) changes. Lock held.
+// The one place draining state (per-heap flag, pool count, lock-free mirrors) changes. Lock held.
 static void set_draining_locked(TileHeap& h, bool draining) {
     if ((h.draining != 0) == draining)
         return;
+    u32 slot = (u32)(&h - g_pool.heaps);
+    u64 bit = 1ull << (slot & 63u);
     InterlockedExchange(&h.draining, draining ? 1 : 0);
+    if (draining)
+        InterlockedOr64(&g_tex_draining_mask[slot >> 6], (LONG64)bit);
+    else
+        InterlockedAnd64(&g_tex_draining_mask[slot >> 6], (LONG64)~bit);
     g_pool.tex_draining_count += draining ? 1 : -1;
     InterlockedExchange(&g_tex_draining_count, (long)g_pool.tex_draining_count);
 }
@@ -246,6 +253,7 @@ static bool create_heap_locked(u32 slot, GpuTileClass kind) {
     h.free = GPU_TILE_HEAP_TILES;
     h.viewed = h.retiring = false;
     InterlockedExchange(&h.draining, 0); // a fresh slot was never draining: no count to adjust
+    InterlockedAnd64(&g_tex_draining_mask[slot >> 6], (LONG64) ~(1ull << (slot & 63u)));
     memset(h.taken, 0, sizeof(h.taken));
     MemoryBarrier();
     h.heap = heap;
@@ -373,14 +381,19 @@ bool gpu_tiles_update_compaction() {
 }
 
 bool gpu_tile_pool_has_draining() {
-    return InterlockedCompareExchange(&g_tex_draining_count, 0, 0) > 0;
+    return *(const volatile long*)&g_tex_draining_count > 0;
 }
 
 bool gpu_tile_is_draining(u32 tile) {
     if (tile == GPU_NO_TILE)
         return false;
     u32 h = tile / GPU_TILE_HEAP_TILES;
-    return MAX_TILE_HEAPS > h && InterlockedCompareExchange(&g_pool.heaps[h].draining, 0, 0) != 0;
+    return MAX_TILE_HEAPS > h && *(const volatile LONG*)&g_pool.heaps[h].draining != 0;
+}
+
+void gpu_tile_draining_mask(GpuTileHeapMask* out) {
+    for (u32 i = 0; i < GPU_TILE_HEAP_MASK_WORDS; i++)
+        out->words[i] = (u64) * (const volatile LONG64*)&g_tex_draining_mask[i];
 }
 
 void gpu_tiles_free(u32 count, const u32* tiles) {
