@@ -102,7 +102,7 @@ static void cross3(const f32 a[3], const f32 b[3], f32 out[3]) {
 }
 
 // Verifies rt_instances.hlsl writes the header root pointer (0x15 at +48), ObjectToWorld at +0..+47,
-// metadata + nodes_key at +48..+63, instance index at +112, and WorldToObject packed as
+// metadata + nodes_key at +48..+63, instance index and parent (the root) at +112, and WorldToObject packed as
 // (t.xyz, inv[0..2].xyz) across bytes +64..+111 matching the console BVH instance node layout.
 static void test_rt_instances_layout(Gpu& g, ID3D12GraphicsCommandList7* list, const RtComputePass& pass) {
     const u32 dir_bits = 4;
@@ -213,7 +213,7 @@ static void test_rt_instances_layout(Gpu& g, ID3D12GraphicsCommandList7* list, c
             const f32* o2w = (const f32*)node;
             for (u32 k = 0; k < 12; k++)
                 CHECK(near_f32(o2w[k], xforms[i][k], 1e-6f));
-            // Metadata + nodes_key at +48..+63 and instance index at +112..+127.
+            // Metadata + nodes_key at +48..+63, instance index and parent at +112..+127.
             const u32* meta = (const u32*)(node + 48);
             u32 expected_key = (u32)(leaves_as[i] >> 8);
             CHECK(meta[0] == d3_x[i]);
@@ -221,7 +221,7 @@ static void test_rt_instances_layout(Gpu& g, ID3D12GraphicsCommandList7* list, c
             CHECK(meta[2] == 0u);
             CHECK(meta[3] == expected_key);
             const u32* tail = (const u32*)(node + 112);
-            CHECK(tail[0] == i && tail[1] == 0u && tail[2] == 0u && tail[3] == 0u);
+            CHECK(tail[0] == i && tail[1] == 0x15u && tail[2] == 0u && tail[3] == 0u);
 
             // Inverse transform at +64..+111 read in console layout: (t.xyz, inv[0..2].xyz).
             const f32* inv = (const f32*)(node + 64);
