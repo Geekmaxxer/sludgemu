@@ -73,7 +73,8 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
     }
     // The stand-in node: the transform, the title's InstanceID and mask, contribution and flags, then the
     // structure's nodes' address >> 8, the inverse transform stored as (t.xyz, inv[0..2].xyz) across bytes
-    // 64-111 (matching the console BVH instance node layout), and the instance's index.
+    // 64-111 (matching the console BVH instance node layout), the instance's index, and the pointer to its
+    // parent node: the root, which has no parent. Walks whose stack is empty climb these links to their end.
     uint nodes_key = (leaves.x >> 8) | (leaves.y << 24);
     float4 w0, w1, w2;
     invert(asfloat(d0), asfloat(d1), asfloat(d2), w0, w1, w2);
@@ -90,7 +91,7 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
     nodes.Store4(node + 64, asuint(float4(w0.w, w1.w, w2.w, w0.x)));
     nodes.Store4(node + 80, asuint(float4(w0.y, w0.z, w1.x, w1.y)));
     nodes.Store4(node + 96, asuint(float4(w1.z, w2.x, w2.y, w2.z)));
-    nodes.Store4(node + 112, uint4(i, 0, 0, 0));
+    nodes.Store4(node + 112, uint4(i, ROOT_POINTER, 0, 0));
 
     uint mask = d3.x & 0xFF000000u; // InstanceMask (the top byte of InstanceID's dword)
     if ((desktop.x | desktop.y) == 0 || nodes_key == 0) {
