@@ -9,10 +9,47 @@
 // mapped memory, so they take what the console's do. A tile is a number naming its heap and its place
 // in it. Thread safe.
 
-#define GPU_TILE_SIZE       KiB(64)
-#define GPU_TILE_HEAP_TILES 1024u // 64 MiB heaps
-#define GPU_TILE_MAX_HEAPS  256u  // 16 GiB of tiles
-#define GPU_NO_TILE         0xffffffffu
+#define GPU_TILE_SIZE            KiB(64)
+#define GPU_TILE_HEAP_TILES      1024u // 64 MiB heaps
+#define GPU_TILE_MAX_HEAPS       256u  // 16 GiB of tiles
+#define GPU_TILE_HEAP_MASK_WORDS (GPU_TILE_MAX_HEAPS / 64u)
+#define GPU_NO_TILE              0xffffffffu
+
+static_assert((GPU_TILE_MAX_HEAPS % 64u) == 0, "GPU_TILE_MAX_HEAPS must be a multiple of 64");
+
+struct GpuTileHeapMask {
+    u64 words[GPU_TILE_HEAP_MASK_WORDS];
+};
+
+inline void gpu_tile_heap_mask_clear(GpuTileHeapMask* m) {
+    for (u32 i = 0; i < GPU_TILE_HEAP_MASK_WORDS; i++)
+        m->words[i] = 0;
+}
+
+inline void gpu_tile_heap_mask_set_heap(GpuTileHeapMask* m, u32 heap) {
+    if (heap < GPU_TILE_MAX_HEAPS)
+        m->words[heap >> 6] |= 1ull << (heap & 63u);
+}
+
+inline void gpu_tile_heap_mask_set_tile(GpuTileHeapMask* m, u32 tile) {
+    if (tile != GPU_NO_TILE)
+        gpu_tile_heap_mask_set_heap(m, tile / GPU_TILE_HEAP_TILES);
+}
+
+inline bool gpu_tile_heap_mask_test_heap(const GpuTileHeapMask& m, u32 heap) {
+    return heap < GPU_TILE_MAX_HEAPS && ((m.words[heap >> 6] >> (heap & 63u)) & 1ull) != 0;
+}
+
+inline bool gpu_tile_heap_mask_test_tile(const GpuTileHeapMask& m, u32 tile) {
+    return tile != GPU_NO_TILE && gpu_tile_heap_mask_test_heap(m, tile / GPU_TILE_HEAP_TILES);
+}
+
+inline bool gpu_tile_heap_mask_intersects(const GpuTileHeapMask& a, const GpuTileHeapMask& b) {
+    u64 acc = 0;
+    for (u32 i = 0; i < GPU_TILE_HEAP_MASK_WORDS; i++)
+        acc |= a.words[i] & b.words[i];
+    return acc != 0;
+}
 
 enum GpuTileClass : u8 {
     GPU_TILE_PINNED = 0,  // page tables, render target tiles, 4 KiB slots (mapped by pool views)
@@ -116,6 +153,7 @@ bool gpu_tiles_update_compaction();
 // Lock-free fast checks for live compaction.
 bool gpu_tile_pool_has_draining();
 bool gpu_tile_is_draining(u32 tile);
+void gpu_tile_draining_mask(GpuTileHeapMask* out);
 
 // Tiles a reserved resource stopped using; handed out again once the GPU finished the work submitted
 // before this call. Unmap them first on a queue that work counted later waits for (textures: the tile

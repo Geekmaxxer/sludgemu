@@ -189,10 +189,7 @@ static void flush_reserved_drain_out(void** to_release, u32 rel_n, void** to_ret
         gpu_retire_batch((IUnknown* const*)to_retire, ret_n);
 }
 
-static ID3D12Resource* acquire_reserved_texture(const D3D12_RESOURCE_DESC1& desc) {
-    ReservedTextureKey key;
-    if (!reserved_texture_key_from_desc1(desc, &key))
-        return nullptr;
+static ID3D12Resource* acquire_reserved_texture_key(const ReservedTextureKey& key) {
     u64 now_ms = GetTickCount64();
     void* to_release[RESERVED_POOL_DRAIN_MAX];
     u32 rel_n = 0;
@@ -212,6 +209,20 @@ static ID3D12Resource* acquire_reserved_texture(const D3D12_RESOURCE_DESC1& desc
     }
     flush_reserved_drain_out(to_release, rel_n, to_retire, ret_n);
     return tex;
+}
+
+static ID3D12Resource* acquire_reserved_texture(const D3D12_RESOURCE_DESC1& desc) {
+    ReservedTextureKey key;
+    if (!reserved_texture_key_from_desc1(desc, &key))
+        return nullptr;
+    return acquire_reserved_texture_key(key);
+}
+
+ID3D12Resource* console_reserved_texture_acquire(const D3D12_RESOURCE_DESC& desc) {
+    ReservedTextureKey key;
+    if (!reserved_texture_key_from_desc(desc, &key))
+        return nullptr;
+    return acquire_reserved_texture_key(key);
 }
 
 void console_reserved_texture_retire(ID3D12Resource* texture, const GpuRetirePoint& point) {
