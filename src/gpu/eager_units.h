@@ -22,6 +22,9 @@
 // copies, clears and other writes the GPU makes on our behalf note nothing (the page tables keep such pages
 // lazy, see gpu_page_tables_tracked_writes).
 
+// Eager units at most at a time: gpu_eager_add hands out slots 1..GPU_EAGER_SLOTS.
+#define GPU_EAGER_SLOTS 1024u
+
 // Makes the slot table and the passes; once, after gpu_directory_init. Logged and left without on failure
 // (no unit is ever made eager then).
 void gpu_eager_init();

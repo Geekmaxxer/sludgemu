@@ -592,7 +592,7 @@ static void drop_snapshot(Unit* u) {
     g_pt.snapshots--;
 }
 
-#define PT_EAGER_SLOTS 1024u
+#define PT_EAGER_SLOTS GPU_EAGER_SLOTS
 
 // Eager GPU VA registered with gpu_eager_add() for each live eager slot (indexed by u->eager - 1),
 // maintained exclusively under g_pt.lock so aliased frames whose u->va is a CPU-only alias still
@@ -3184,6 +3184,7 @@ static void make_eager(Unit* u, u64 key, u64 fault_va, void* host_ptr, const voi
         return;
     u64 page = 0;
     u64 window_va = 0;
+    bool aliased = false;
     if (key & FRAME_KEY) {
         u64 vas[16];
         u32 n = mem_frame_addresses((key & ~FRAME_KEY) << MEM_PAGE_NUMBER_SHIFT, vas, ARRAY_COUNT(vas));
@@ -3217,6 +3218,7 @@ static void make_eager(Unit* u, u64 key, u64 fault_va, void* host_ptr, const voi
         page = pt_eager_gpu_va(u->tile, info, n);
         if (!page)
             return;
+        aliased = n > 1;
         MemRange fmr = {};
         if (fault_va && mem_query_range((const void*)fault_va, &fmr) && (fmr.flags & MEM_RANGE_CPU_ACCESS) &&
             !(fmr.flags & MEM_RANGE_GPU))
@@ -3236,7 +3238,7 @@ static void make_eager(Unit* u, u64 key, u64 fault_va, void* host_ptr, const voi
     if (!view)
         return;
     GpuAddress w;
-    bool has_window = (key & FRAME_KEY) ? gpu_window_physical_page(host_ptr, window_va, &w)
+    bool has_window = (key & FRAME_KEY) ? gpu_window_physical_page(host_ptr, window_va, aliased, &w)
                                         : gpu_window_translate_escaped(window_va, MEM_PAGE_SIZE, true, &w);
     if (!has_window)
         return;

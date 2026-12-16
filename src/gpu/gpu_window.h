@@ -138,13 +138,12 @@ bool gpu_window_find(u64 address, GpuAddress* out, bool* escaped_out = nullptr);
 // returned lockless and unleased, as before.
 bool gpu_window_translate_escaped(u64 address, u64 size, bool bind, GpuAddress* out);
 
-// Opens a GPU-accessible window over a single 64 KiB physical frame (`host`: its address in the
-// linear physical view, `fallback_va`: a CPU-accessible title VA for capture-tool mirror fallback).
-// Reuses an already-open 256 MiB chunk window when present (`out->permanent == true`, zero extra
-// WDDM shared memory); otherwise opens a 64 KiB private heap directly over that single frame
-// (`out->permanent == false`, caller owns `out->buffer` and must Release it once retired) instead
-// of pinning a full 256 MiB physical chunk.
-bool gpu_window_physical_page(void* host, u64 fallback_va, GpuAddress* out);
+// A GPU-accessible window over a single 64 KiB physical frame (`host`: its address in the linear
+// physical view, `fallback_va`: a CPU-accessible title VA for the capture-tool mirror fallback). Its chunk's
+// 256 MiB window where one is open, or where the frame shows at one address only (`aliased` false: opened
+// now, it stays; `out->permanent`). An aliased frame otherwise gets a 64 KiB heap of its own
+// (`out->permanent` false: the caller owns `out->buffer` and releases it once retired).
+bool gpu_window_physical_page(void* host, u64 fallback_va, bool aliased, GpuAddress* out);
 
 // Consumes ONE caller-owned reference on a private window buffer (from gpu_window_find/find_span or
 // a cache entry holding such a reference, with the window span [base,end)) and marks that window

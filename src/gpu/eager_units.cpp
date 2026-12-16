@@ -25,7 +25,7 @@ static_assert(SHADER_EAGER_SUMMARY_OFFSET == 1056768 && SHADER_EAGER_BITS_OFFSET
 
 // Slots that can be live at once: each has a snapshot of its page in video memory (64 KiB), what the tile
 // and title memory last agreed on (see cs_sync). The translator's tables could name more.
-#define LIVE_SLOTS     1024u
+#define LIVE_SLOTS     GPU_EAGER_SLOTS
 #define SNAPSHOT_BYTES 65536u
 static_assert(LIVE_SLOTS <= SHADER_EAGER_SLOTS, "live slots are slots the tables can name");
 
