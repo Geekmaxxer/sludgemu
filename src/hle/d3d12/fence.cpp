@@ -9,7 +9,9 @@
 #include "common/log.h"
 #include "common/profile.h"
 #include "gpu/gpu.h"
+#include "gpu/page_tables.h"
 #include "core/memory.h"
+#include "hle/d3d12/counter_sync.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/d3d12_tables.h"
 #include "hle/d3d12/texture_sync.h"
@@ -32,6 +34,17 @@ static FenceBlock* g_blocks[FENCE_MAX_BLOCKS];
 static void release_cpu_writes() {
     console_descriptor_sync_written();
     gpu_page_tables_release();
+    texture_sync_note_release();
+}
+
+// Same release for a queue submission whose work has not reached `desktop` yet: GPU-side page-table
+// wait avoids blocking the submitting thread on gpu_queue_wait(g_pt.slot).
+static void release_cpu_writes_for_queue(ID3D12CommandQueue* desktop) {
+    console_descriptor_sync_written();
+    if (desktop)
+        gpu_page_tables_submit(desktop);
+    else
+        gpu_page_tables_release();
     texture_sync_note_release();
 }
 
@@ -114,15 +127,41 @@ ConsoleFence* console_fence_at(u64 address) {
 struct CounterFence {
     u64 address; // 0: free
     ID3D12Fence* fence;
-    u64 waited;   // the highest value queued GPU work waits for
-    bool trapped; // CPU stores to the counter are trapped (see console_counter_wait)
+    CounterTrapState trap;
 };
 
 static CounterFence g_counters[COUNTER_CAPACITY];
+static u32 g_fence_to_counter[COUNTER_CAPACITY]; // idx + 1 into g_counters (0: free), append-only
+static u32 g_active_counters[COUNTER_CAPACITY];  // indices into g_counters, length g_counter_count
 static u32 g_counter_count = 0;
+
+#define COUNTER_DEFER_GRACE_MS 15u
+static PTP_TIMER g_defer_timer = nullptr; // protected by g_fence_lock exclusive
+static bool g_defer_timer_armed = false;  // protected by g_fence_lock exclusive
 
 static u32 counter_hash(u64 address) {
     return (u32)((address >> 3) * 0x9E3779B97F4A7C15ull >> 54) & (COUNTER_CAPACITY - 1);
+}
+
+static u32 fence_ptr_hash(ID3D12Fence* fence) {
+    return (u32)(((u64)(uintptr_t)fence >> 4) * 0x9E3779B97F4A7C15ull >> 54) & (COUNTER_CAPACITY - 1);
+}
+
+// Lock-free lookup of a permanent CounterFence by its desktop ID3D12Fence*. Entries are published
+// via release store after `fence` and `trap` are initialized.
+static CounterFence* find_counter_by_fence_lockfree(ID3D12Fence* fence) {
+    if (!fence)
+        return nullptr;
+    for (u32 i = fence_ptr_hash(fence), n = 0; n < COUNTER_CAPACITY;
+         i = (i + 1) & (COUNTER_CAPACITY - 1), n++) {
+        u32 entry = *(const volatile u32*)&g_fence_to_counter[i];
+        if (!entry)
+            return nullptr;
+        CounterFence* c = &g_counters[entry - 1];
+        if (*(ID3D12Fence* const volatile*)&c->fence == fence)
+            return c;
+    }
+    return nullptr;
 }
 
 // Caller holds g_fence_lock (shared or exclusive).
@@ -165,9 +204,16 @@ ID3D12Fence* console_sync_fence(u64 address) {
         if (SUCCEEDED(gpu_device()->CreateFence(*(volatile u64*)address, D3D12_FENCE_FLAG_NONE,
                                                 IID_PPV_ARGS(&fence)))) {
             c->fence = fence;
-            c->waited = 0;
-            c->trapped = false;
-            g_counter_count++;
+            c->trap = {};
+            u32 idx = (u32)(c - g_counters);
+            g_active_counters[g_counter_count++] = idx;
+            for (u32 i = fence_ptr_hash(fence), n = 0; n < COUNTER_CAPACITY;
+                 i = (i + 1) & (COUNTER_CAPACITY - 1), n++) {
+                if (!g_fence_to_counter[i]) {
+                    InterlockedExchange((volatile long*)&g_fence_to_counter[i], (LONG)(idx + 1));
+                    break;
+                }
+            }
             InterlockedExchange64((volatile LONG64*)&c->address, (LONG64)address);
         }
     } else {
@@ -245,39 +291,142 @@ static const ConsoleEntry k_fence_impl[] = {
     CONSOLE_ENTRY(12, fence_get_gpu_address_x),
 };
 
-// The counter reached `value`: the trap goes once nothing waits for more. Every store to a trapped
-// page costs two exceptions, and the title's memory around a counter may be anything later, so traps
-// last only while GPU work waits. g_fence_lock held exclusively.
-static void release_trap_locked(CounterFence* c, u64 value) {
-    if (c->trapped && value >= c->waited) {
+// The counter's trap is no longer needed: release it. Every store to a trapped page costs two
+// exceptions, and the title's memory around a counter may be anything later, so traps last only
+// while GPU work waits without a covering GPU signal. g_fence_lock held exclusively.
+static void release_trap_locked(CounterFence* c) {
+    if (c->trap.trapped) {
         mem_untrap_stores((const void*)c->address, sizeof(u64));
-        c->trapped = false;
+        c->trap.trapped = false;
     }
+}
+
+static void set_defer_timer_ms(u32 ms) {
+    LONGLONG due = -(LONGLONG)ms * 10000ll;
+    FILETIME ft;
+    ft.dwLowDateTime = (DWORD)due;
+    ft.dwHighDateTime = (DWORD)((ULONGLONG)due >> 32);
+    SetThreadpoolTimer(g_defer_timer, &ft, 0, 2);
+}
+
+static void CALLBACK on_defer_timer(PTP_CALLBACK_INSTANCE, void*, PTP_TIMER) {
+    AcquireSRWLockExclusive(&g_fence_lock);
+    u64 now_ms = GetTickCount64();
+    bool any_pending = false;
+    for (u32 i = 0; i < g_counter_count; i++) {
+        CounterFence* c = &g_counters[g_active_counters[i]];
+        if (!c->trap.trap_deferred)
+            continue;
+        if (!mem_is_mapped((const void*)c->address, sizeof(u64))) {
+            c->trap.trap_deferred = false;
+            release_trap_locked(c);
+            continue;
+        }
+        u64 comp = c->fence->GetCompletedValue();
+        u64 now = (comp != UINT64_MAX && comp >= c->trap.waited) ? comp : *(volatile u64*)c->address;
+        CounterWaitAction act = counter_deferred_check(&c->trap, comp, now, now_ms, COUNTER_DEFER_GRACE_MS);
+        if (act.signal_cpu_writes) {
+            release_cpu_writes();
+            c->fence->Signal(now);
+            comp = now;
+        }
+        if (act.arm_trap) {
+            mem_trap_stores((const void*)c->address, sizeof(u64));
+            c->trap.trapped = true;
+            // Re-read after arming the trap so a store racing with mem_trap_stores isn't missed.
+            now = *(volatile u64*)c->address;
+            CounterWaitAction post = counter_store_decide(&c->trap, comp, now);
+            if (post.signal_cpu_writes) {
+                release_cpu_writes();
+                c->fence->Signal(now);
+            }
+            if (post.untrap)
+                release_trap_locked(c);
+        } else if (act.untrap) {
+            release_trap_locked(c);
+        }
+        if (c->trap.trap_deferred)
+            any_pending = true;
+    }
+    if (any_pending) {
+        set_defer_timer_ms(COUNTER_DEFER_GRACE_MS);
+    } else {
+        g_defer_timer_armed = false;
+    }
+    ReleaseSRWLockExclusive(&g_fence_lock);
+}
+
+static bool ensure_defer_timer_armed_locked() {
+    if (!g_defer_timer)
+        g_defer_timer = CreateThreadpoolTimer(on_defer_timer, nullptr, nullptr);
+    if (!g_defer_timer)
+        return false;
+    if (!g_defer_timer_armed) {
+        g_defer_timer_armed = true;
+        set_defer_timer_ms(COUNTER_DEFER_GRACE_MS);
+    }
+    return true;
+}
+
+void console_counter_note_gpu_signal(ID3D12Fence* fence, u64 value) {
+    CounterFence* c = find_counter_by_fence_lockfree(fence);
+    if (!c)
+        return;
+    if (value <= *(const volatile u64*)&c->trap.gpu_signaled && !*(const volatile bool*)&c->trap.trapped &&
+        !*(const volatile bool*)&c->trap.trap_deferred)
+        return;
+    AcquireSRWLockExclusive(&g_fence_lock);
+    if (counter_gpu_signal_note(&c->trap, value))
+        release_trap_locked(c);
+    ReleaseSRWLockExclusive(&g_fence_lock);
 }
 
 // GPU work on a queue waits for the counter at `address` to reach `value`. Titles release such work
 // by storing the value from the CPU, which the trap reports (on_counter_store); trapped before the
 // counter is read, so no store is missed.
-void console_counter_wait(u64 address, u64 value) {
+bool console_counter_wait_submit(u64 address, u64 value, ID3D12CommandQueue* desktop) {
+    bool released_pt = false;
     AcquireSRWLockExclusive(&g_fence_lock);
     CounterFence* c = find_counter(address);
     ID3D12Fence* fence = c && c->address == address ? c->fence : nullptr;
     if (fence) {
-        c->waited = value > c->waited ? value : c->waited;
-        u64 now = *(volatile u64*)address;
-        if (now < c->waited && !c->trapped) {
+        bool other_waiter = c->trap.trapped || c->trap.trap_deferred;
+        u64 comp = fence->GetCompletedValue();
+        u64 now = (comp != UINT64_MAX && comp >= value) ? comp : *(volatile u64*)address;
+        CounterWaitAction act = counter_wait_decide(&c->trap, value, comp, now, GetTickCount64());
+        if (act.signal_cpu_writes) {
+            release_cpu_writes_for_queue(other_waiter ? nullptr : desktop);
+            released_pt = true;
+            fence->Signal(now);
+            comp = now;
+        }
+        if (act.defer_trap && !ensure_defer_timer_armed_locked()) {
+            c->trap.trap_deferred = false;
+            act.arm_trap = true;
+        }
+        if (act.arm_trap) {
             mem_trap_stores((const void*)address, sizeof(u64));
-            c->trapped = true;
+            c->trap.trapped = true;
             // Re-read after arming the trap so a store racing with mem_trap_stores isn't missed.
             now = *(volatile u64*)address;
+            CounterWaitAction post = counter_store_decide(&c->trap, comp, now);
+            if (post.signal_cpu_writes) {
+                release_cpu_writes_for_queue(other_waiter ? nullptr : desktop);
+                released_pt = true;
+                fence->Signal(now);
+            }
+            if (post.untrap)
+                release_trap_locked(c);
+        } else if (act.untrap) {
+            release_trap_locked(c);
         }
-        if (now > fence->GetCompletedValue()) {
-            release_cpu_writes();
-            fence->Signal(now);
-        }
-        release_trap_locked(c, now);
     }
     ReleaseSRWLockExclusive(&g_fence_lock);
+    return released_pt;
+}
+
+void console_counter_wait(u64 address, u64 value) {
+    (void)console_counter_wait_submit(address, value, nullptr);
 }
 
 // A CPU store into a counter GPU work waits on: the counter's fence follows it.
@@ -286,11 +435,14 @@ static void on_counter_store(u64 base, u64) {
     CounterFence* c = find_counter(base);
     if (c && c->address == base) {
         u64 value = *(volatile u64*)base;
-        if (value > c->fence->GetCompletedValue()) {
+        u64 comp = c->fence->GetCompletedValue();
+        CounterWaitAction act = counter_store_decide(&c->trap, comp, value);
+        if (act.signal_cpu_writes) {
             release_cpu_writes();
             c->fence->Signal(value);
         }
-        release_trap_locked(c, value);
+        if (act.untrap)
+            release_trap_locked(c);
     }
     ReleaseSRWLockExclusive(&g_fence_lock);
 }
@@ -324,20 +476,24 @@ void console_fences_dump() {
             if (!c.address || !c.fence)
                 continue;
             u64 comp = c.fence->GetCompletedValue();
-            if (comp < c.waited || c.trapped)
+            if (comp < c.trap.waited || c.trap.trapped)
                 stuck_counters++;
             if (mem_is_mapped((const void*)c.address, sizeof(u64))) {
                 u64 mem_val = *(volatile u64*)c.address;
                 LOG_I("d3d12",
-                      "  counter addr=0x%llx desktop=0x%llx completed=%llu waited=%llu mem=%llu trapped=%d",
+                      "  counter addr=0x%llx desktop=0x%llx completed=%llu waited=%llu gpu_sig=%llu mem=%llu "
+                      "trapped=%d",
                       (unsigned long long)c.address, (unsigned long long)(uintptr_t)c.fence,
-                      (unsigned long long)comp, (unsigned long long)c.waited, (unsigned long long)mem_val,
-                      (int)c.trapped);
+                      (unsigned long long)comp, (unsigned long long)c.trap.waited,
+                      (unsigned long long)c.trap.gpu_signaled, (unsigned long long)mem_val,
+                      (int)c.trap.trapped);
             } else {
                 LOG_I("d3d12",
-                      "  counter addr=0x%llx desktop=0x%llx completed=%llu waited=%llu mem=<unmapped> trapped=%d",
+                      "  counter addr=0x%llx desktop=0x%llx completed=%llu waited=%llu gpu_sig=%llu "
+                      "mem=<unmapped> trapped=%d",
                       (unsigned long long)c.address, (unsigned long long)(uintptr_t)c.fence,
-                      (unsigned long long)comp, (unsigned long long)c.waited, (int)c.trapped);
+                      (unsigned long long)comp, (unsigned long long)c.trap.waited,
+                      (unsigned long long)c.trap.gpu_signaled, (int)c.trap.trapped);
             }
         }
         LOG_I("d3d12", "  live_fences=%u mismatched=%u stuck_or_trapped_counters=%u counters=%u", live_fences,

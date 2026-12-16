@@ -8,6 +8,7 @@
 #include "gpu/reuse_order.h"
 #include "gpu/ring_space.h"
 #include "hle/d3d12/allocator_spill.h"
+#include "hle/d3d12/counter_sync.h"
 #include "hle/d3d12/queue_backlog.h"
 #include "gpu/upload_attempt.h"
 
@@ -995,6 +996,115 @@ static void test_backlog_coalesce_execute() {
     }
 }
 
+static void test_counter_sync() {
+    // 1. Already completed wait neither signals nor arms trap, and untraps iff completed >= waited.
+    {
+        CounterTrapState s = {10, 0, 0, true, false};
+        CounterWaitAction a = counter_wait_decide(&s, 5, 6, 6, 100);
+        CHECK(!a.signal_cpu_writes && !a.arm_trap && !a.defer_trap && !a.untrap);
+        CHECK(s.waited == 10);
+        CounterWaitAction b = counter_wait_decide(&s, 5, 10, 10, 100);
+        CHECK(!b.signal_cpu_writes && !b.arm_trap && !b.defer_trap && b.untrap);
+    }
+
+    // 2. Device removed (UINT64_MAX) never signals or arms trap, clears deferral, and releases any trap.
+    {
+        CounterTrapState s = {10, 5, 50, true, true};
+        CounterWaitAction a = counter_wait_decide(&s, 20, UINT64_MAX, 5, 100);
+        CHECK(!a.signal_cpu_writes && !a.arm_trap && !a.defer_trap && a.untrap && !s.trap_deferred);
+        CounterWaitAction b = counter_store_decide(&s, UINT64_MAX, 20);
+        CHECK(!b.signal_cpu_writes && !b.arm_trap && b.untrap);
+        s.trapped = false;
+        CounterWaitAction c = counter_wait_decide(&s, 20, UINT64_MAX, 5, 100);
+        CHECK(!c.signal_cpu_writes && !c.arm_trap && !c.defer_trap && !c.untrap);
+    }
+
+    // 3. Wait covered by gpu_signaled never arms or defers trap and never triggers signal_cpu_writes
+    //    even when WriteBufferImmediate wrote mem_val > completed ahead of Queue::Signal.
+    {
+        CounterTrapState s = {0, 10, 0, false, false};
+        CounterWaitAction a = counter_wait_decide(&s, 10, 9, 9, 100);
+        CHECK(!a.signal_cpu_writes && !a.arm_trap && !a.defer_trap && !a.untrap && s.waited == 0);
+        CounterWaitAction b = counter_wait_decide(&s, 10, 9, 10, 100);
+        CHECK(!b.signal_cpu_writes && !b.arm_trap && !b.defer_trap && !b.untrap && s.waited == 0);
+    }
+
+    // 4. Never-GPU-signaled counter (gpu_signaled == 0) arms trap immediately on uncovered wait.
+    {
+        CounterTrapState s = {0, 0, 0, false, false};
+        CounterWaitAction a = counter_wait_decide(&s, 1, 0, 0, 100);
+        CHECK(!a.signal_cpu_writes && a.arm_trap && !a.defer_trap && !a.untrap && s.waited == 1 &&
+              !s.trap_deferred);
+    }
+
+    // 5. Previously GPU-signaled counter (gpu_signaled > 0) defers trapping on uncovered wait,
+    //    and a matching counter_gpu_signal_note clears deferral without ever arming a trap.
+    {
+        CounterTrapState s = {0, 10, 0, false, false};
+        CounterWaitAction a = counter_wait_decide(&s, 11, 10, 10, 1000);
+        CHECK(!a.signal_cpu_writes && !a.arm_trap && a.defer_trap && !a.untrap && s.waited == 11 &&
+              s.trap_deferred && s.deferred_since_ms == 1000);
+        CHECK(!counter_gpu_signal_note(&s, 11));
+        CHECK(s.gpu_signaled == 11 && !s.trap_deferred);
+    }
+
+    // 6. counter_deferred_check stays deferred before grace expiry, arms trap at/after grace, and
+    //    signals CPU writes without trapping if CPU wrote mem_val before grace expiry.
+    {
+        CounterTrapState s = {11, 10, 1000, false, true};
+        CounterWaitAction early = counter_deferred_check(&s, 10, 10, 1010, 15);
+        CHECK(!early.signal_cpu_writes && !early.arm_trap && !early.untrap && s.trap_deferred);
+        CounterWaitAction expired = counter_deferred_check(&s, 10, 10, 1015, 15);
+        CHECK(!expired.signal_cpu_writes && expired.arm_trap && !expired.untrap && !s.trap_deferred);
+
+        CounterTrapState s2 = {11, 10, 1000, false, true};
+        CounterWaitAction cpu_wrote = counter_deferred_check(&s2, 10, 11, 1005, 15);
+        CHECK(cpu_wrote.signal_cpu_writes && !cpu_wrote.arm_trap && !cpu_wrote.untrap && !s2.trap_deferred);
+    }
+
+    // 7. counter_gpu_signal_note advances gpu_signaled and requests untrap iff trapped && >= waited.
+    {
+        CounterTrapState s = {11, 10, 0, true, false};
+        CHECK(!counter_gpu_signal_note(&s, 10) && s.gpu_signaled == 10);
+        CHECK(counter_gpu_signal_note(&s, 11) && s.gpu_signaled == 11);
+        s.trapped = false;
+        CHECK(!counter_gpu_signal_note(&s, 12) && s.gpu_signaled == 12);
+    }
+
+    // 8. CPU already wrote mem_val >= value > gpu_signaled: signals CPU writes, does not arm/defer
+    //    trap, and untraps if previously trapped.
+    {
+        CounterTrapState s = {11, 10, 0, true, false};
+        CounterWaitAction a = counter_wait_decide(&s, 11, 10, 11, 100);
+        CHECK(a.signal_cpu_writes && !a.arm_trap && !a.defer_trap && a.untrap);
+        s.trapped = false;
+        CounterWaitAction b = counter_wait_decide(&s, 12, 11, 12, 100);
+        CHECK(b.signal_cpu_writes && !b.arm_trap && !b.defer_trap && !b.untrap);
+    }
+
+    // 9. counter_store_decide ignores spurious stores and GPU-covered values, signals & untraps on
+    //    real CPU progress, and untraps without signaling when gpu_signaled already covers waited.
+    {
+        CounterTrapState s = {11, 10, 0, true, false};
+        CounterWaitAction spur = counter_store_decide(&s, 10, 10);
+        CHECK(!spur.signal_cpu_writes && !spur.untrap);
+        CounterWaitAction gpu_race = counter_store_decide(&s, 9, 10);
+        CHECK(!gpu_race.signal_cpu_writes && !gpu_race.untrap);
+        CounterWaitAction cpu_sig = counter_store_decide(&s, 10, 11);
+        CHECK(cpu_sig.signal_cpu_writes && cpu_sig.untrap);
+        s.gpu_signaled = 11;
+        CounterWaitAction gpu_cov = counter_store_decide(&s, 10, 11);
+        CHECK(!gpu_cov.signal_cpu_writes && gpu_cov.untrap);
+    }
+
+    // 10. Lower wait while trapped does not reduce waited or prematurely untrap when completed < waited.
+    {
+        CounterTrapState s = {15, 10, 0, true, false};
+        CounterWaitAction a = counter_wait_decide(&s, 12, 10, 10, 100);
+        CHECK(!a.signal_cpu_writes && !a.arm_trap && !a.defer_trap && !a.untrap && s.waited == 15);
+    }
+}
+
 void test_submission() {
     test_reuse_order();
     test_reuse_drop_oldest();
@@ -1008,4 +1118,5 @@ void test_submission() {
     test_allocator_spill_tier();
     test_list_tail_trim();
     test_list_pool_trim_criteria();
+    test_counter_sync();
 }
