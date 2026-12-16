@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "hle/d3d12/command_args.h"
+#include "hle/d3d12/root_view_cache.h"
 #include "test.h"
 
 static void test_copy_flags() {
@@ -274,6 +275,57 @@ static void test_copyable_footprints_match_desktop() {
     device->Release();
 }
 
+static void test_root_view_cache() {
+    RootViewEpochTable table = {};
+    const u64 cbv_va = 0x580000000ull; // 4 MiB bucket 0x1600
+    const u64 tex_va = 0x200000000ull; // unrelated 4 MiB bucket 0x800
+    u32 e0 = root_view_epoch_read(&table, cbv_va);
+
+    // Unrelated mapping change leaves cbv_va epoch untouched.
+    root_view_epoch_bump_range(&table, tex_va, MiB(8));
+    CHECK(root_view_epoch_read(&table, cbv_va) == e0);
+
+    // Mapping change inside cbv_va's own 4 MiB bucket invalidates it.
+    root_view_epoch_bump_range(&table, cbv_va + KiB(64), KiB(64));
+    u32 e1 = root_view_epoch_read(&table, cbv_va);
+    CHECK(e1 != e0);
+
+    // Mapping change inside the adjacent (b + 1) 4 MiB bucket also invalidates cbv_va (4 MiB reach).
+    root_view_epoch_bump_range(&table, cbv_va + MiB(4), KiB(64));
+    u32 e2 = root_view_epoch_read(&table, cbv_va);
+    CHECK(e2 != e1);
+
+    // Mapping change two buckets ahead (b + 2) cannot be reached by a 4 MiB view from cbv_va.
+    root_view_epoch_bump_range(&table, cbv_va + MiB(8), KiB(64));
+    CHECK(root_view_epoch_read(&table, cbv_va) == e2);
+
+    // Null/zero/huge range or bump_all invalidates every bucket.
+    root_view_epoch_bump_range(&table, 0, 0);
+    u32 e3 = root_view_epoch_read(&table, cbv_va);
+    CHECK(e3 != e2);
+    root_view_epoch_bump_all(&table);
+    CHECK(root_view_epoch_read(&table, cbv_va) != e3);
+
+    // g_root_views entry merge: coalesces flags on same key when pin_pages >= prev_pages.
+    const u64 page_idx = 0x12345ull;
+    const u64 base_key = (page_idx << (ROOT_VIEW_EPOCH_BITS + ROOT_VIEW_PAGES_BITS + ROOT_VIEW_FLAG_BITS)) |
+                         (7ull << (ROOT_VIEW_PAGES_BITS + ROOT_VIEW_FLAG_BITS));
+    u64 entry = 0;
+    CHECK(root_view_entry_merge(0, base_key, 2, 4 /* unaligned */, &entry));
+    CHECK(entry == (base_key | (2ull << ROOT_VIEW_FLAG_BITS) | 4ull));
+    // Wider SRV (64 pages, wide=2) on same key merges flags (4 | 2 = 6).
+    u64 entry2 = 0;
+    CHECK(root_view_entry_merge(entry, base_key, 64, 2 /* wide */, &entry2));
+    CHECK(entry2 == (base_key | (64ull << ROOT_VIEW_FLAG_BITS) | 6ull));
+    // Redundant lookup with subset of flags and <= pages produces no write.
+    u64 entry3 = 0;
+    CHECK(!root_view_entry_merge(entry2, base_key, 2, 4, &entry3));
+    // Smaller pin_pages with a brand-new flag does not falsely carry wider prior flags.
+    u64 entry4 = 0;
+    CHECK(root_view_entry_merge(base_key | (64ull << ROOT_VIEW_FLAG_BITS) | 2ull, base_key, 2, 4, &entry4));
+    CHECK(entry4 == (base_key | (2ull << ROOT_VIEW_FLAG_BITS) | 4ull));
+}
+
 void test_command_args() {
     test_copy_flags();
     test_quad_sample_mask();
@@ -283,4 +335,5 @@ void test_command_args() {
     test_sample_positions();
     test_copyable_footprints();
     test_copyable_footprints_match_desktop();
+    test_root_view_cache();
 }
