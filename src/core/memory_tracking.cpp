@@ -801,12 +801,36 @@ static bool collect_stripes_sorted(u64 start, u64 end, u16* stripes, u32* count,
     return true;
 }
 
+// A long batch lets mapping changes in now and then: it holds the range lock shared for every
+// VirtualProtect, and a mapping change waiting for the lock holds up every fault behind it (SRW locks queue
+// new shared owners behind a waiting exclusive one). The batch holds it at most this long at a time.
+#define YIELD_US 50u
+
+// Releases the range lock for whatever waits for it exclusively and takes it again. Runs whose range was
+// released or remapped meanwhile are dropped (emptied): the mapping change set their pages' protection
+// from the counts, as it does for any new view.
+static void yield_range_lock(VaRun* runs, u32 count) {
+    SmallList<u64, 64> generations;
+    for (u32 k = 0; k < count; k++)
+        generations.push(runs[k].range->va_generation);
+    ReleaseSRWLockShared(&g_mem.range_lock);
+    AcquireSRWLockShared(&g_mem.range_lock);
+    for (u32 k = 0; k < count; k++) {
+        VaRun& r = runs[k];
+        bool same = r.range->va_generation == generations.items[k] &&
+                    (!(r.canon_start & CANON_FRAME) || canonical(r.range, r.start, true) == r.canon_start);
+        if (!same)
+            r.end = 0;
+    }
+}
+
 // Synchronizes OS page protections for all collected VA runs to each page's current tracking level.
 // Called with g_mem.range_lock held and g_track.lock NOT held; serializes VirtualProtect per 64 KiB
 // VA stripe (acquiring multiple stripes strictly in ascending index order to coalesce contiguous
 // multi-stripe runs into a single VirtualProtect call) so concurrent threads racing on the same page
-// always converge on the latest count.
-static void sync_va_runs(const VaRunList& raw_runs, const StripeTrack& track) {
+// always converge on the latest count. With `yield` (long batches), lets mapping changes take the range
+// lock between groups (yield_range_lock).
+static void sync_va_runs(const VaRunList& raw_runs, const StripeTrack& track, bool yield = false) {
     if (!raw_runs.count)
         return;
     if (raw_runs.count == 1 && track.count == 1) {
@@ -851,7 +875,12 @@ static void sync_va_runs(const VaRunList& raw_runs, const StripeTrack& track) {
         }
     }
     u64 high_va = 0;
+    u64 held_since = yield ? prof_now_qpc() : 0;
     for (u32 i = 0; i < pieces.count;) {
+        if (yield && i && prof_qpc_to_us(prof_now_qpc() - held_since) >= YIELD_US) {
+            yield_range_lock(pieces.items + i, pieces.count - i);
+            held_since = prof_now_qpc();
+        }
         if (pieces.items[i].end <= high_va) {
             i++;
             continue;
@@ -1780,7 +1809,7 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
         ReleaseSRWLockExclusive(&g_track.lock);
         if (runs.count) {
             u64 a0 = prof ? prof_now_qpc() : 0;
-            sync_va_runs(runs, stripe_track);
+            sync_va_runs(runs, stripe_track, true);
             if (prof)
                 apply_ticks = prof_now_qpc() - a0;
         }
