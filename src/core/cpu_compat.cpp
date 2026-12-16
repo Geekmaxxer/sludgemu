@@ -2,8 +2,9 @@
 // INSERTQ (all AMD only), and CLWB (also missing on older Intel CPUs).
 //
 // EXTRQ and INSERTQ extract or insert a bit field in the low 64 bits of an XMM register. Compilers
-// emit them for packing (half floats, for one). The handler carries out each one on the registers in
-// the exception context and resumes after it.
+// emit them for packing (half floats, for one). Immediate forms (6-7 bytes) are patched in place on
+// first use with a call to a near-RIP native stub; shorter register forms fall back to emulating the
+// instruction in the exception context.
 //
 // MONITORX/MWAITX wait for a store to a watched address, but may also return early for any reason,
 // so callers always re-check what they wait for. A MONITORX becomes a no-op and an MWAITX a PAUSE:
@@ -28,11 +29,11 @@
 //        jb  L                            cmp rP, rEnd
 //                                         jb  L
 //
-// Trapping once per line would cost an exception per 64 bytes. Instead the handler runs the loop
-// to its exit: canonical forward loops are bulk-zeroed in page-ordered memset slices inside one
-// SEH frame (falling back to line-by-line on any fault for exact reporting), and consecutive CLZERO
-// loops separated only by simple register setup / alignment NOPs are chained within the same #UD
-// exception. The title then continues natively with the exact registers and flags the loop left.
+// Trapping once per line would cost an exception per 64 bytes. Canonical 12-byte Pattern-1 loops
+// (`clzero; add rax, 64; cmp rax, rEnd; jb -12`) are patched in place on first use with a call to a
+// near-RIP native loop stub (exact register/flag/fault semantics, zero subsequent #UD traps). Other
+// CLZERO forms and loops fall back to the handler, which runs the loop to its exit in page-ordered
+// memset slices inside one SEH frame and chains consecutive loops within one #UD exception.
 
 #include "core/cpu_compat.h"
 
@@ -44,17 +45,21 @@
 #include "common/log.h"
 #include "common/thread_slot.h"
 #include "core/clzero_emu.h"
+#include "core/cpu_patch.h"
 #include "loader/loader.h"
 
 static volatile long g_reported = 0;
 static volatile long g_reported_sse4a = 0;
 static volatile LONG64 g_sse4a_traps = 0;
+static volatile long g_sse4a_patched = 0;
+static volatile long g_clzero_patched = 0;
 static bool g_emulate_clzero = false;
 static bool g_emulate_sse4a = false;
 static bool g_patch_monitorx = false;
 static bool g_patch_clwb = false;
 static volatile long g_reported_clwb = 0;
 static SRWLOCK g_patch_lock = SRWLOCK_INIT;
+static CpuPatchState g_patch_state = {};
 
 // Host CPUID: CLZERO is extended leaf 0x80000008 EBX bit 0, MONITORX/MWAITX leaf 0x80000001 ECX bit 29.
 static bool host_has_clzero() {
@@ -173,6 +178,62 @@ static u32 emulate_sse4a(const u8* ip, const u8* end, CONTEXT* ctx) {
     return at;
 }
 
+// Patches an immediate-form SSE4a EXTRQ/INSERTQ at `ip` in place with a call to a near-RIP native
+// stub (or detects another thread already patched it). Returns true if execution should resume at `ip`.
+static bool patch_sse4a_imm(u8* ip, const PeImage* image) {
+    AcquireSRWLockExclusive(&g_patch_lock);
+    if (cpu_patch_site_known(&g_patch_state, ip) && ip[0] == 0xe8) {
+        ReleaseSRWLockExclusive(&g_patch_lock);
+        return true;
+    }
+    CpuPatchSse4aImm op = {};
+    bool ok = false;
+    if (cpu_patch_decode_sse4a_imm(ip, image->base + image->size, &op) &&
+        g_patch_state.site_count < CPU_PATCH_SITES_LIMIT) {
+        u8 stub[128];
+        u32 stub_len = cpu_patch_emit_sse4a_stub(op, g_patch_state.use_avx, stub, sizeof(stub));
+        const u8* target = stub_len ? cpu_patch_alloc_near(&g_patch_state, ip, stub, stub_len) : nullptr;
+        if (target && cpu_patch_write_call(ip, op.insn_len, target)) {
+            cpu_patch_site_record(&g_patch_state, ip);
+            InterlockedIncrement(&g_sse4a_patched);
+            if (!InterlockedExchange(&g_reported_sse4a, 1))
+                LOG_I("cpu", "host CPU lacks SSE4a: patching it in place (%s), first at %s+0x%x",
+                      g_patch_state.use_avx ? "AVX" : "SSE2", image->name, image->rva_of(ip));
+            ok = true;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_patch_lock);
+    return ok;
+}
+
+// Patches a canonical 12-byte Pattern-1 CLZERO loop at `ip` in place with a call to a near-RIP native
+// loop stub (or detects another thread already patched it). Returns true if execution should resume at `ip`.
+static bool patch_clzero_pat1(u8* ip, const PeImage* image) {
+    AcquireSRWLockExclusive(&g_patch_lock);
+    if (cpu_patch_site_known(&g_patch_state, ip) && ip[0] == 0xe8) {
+        ReleaseSRWLockExclusive(&g_patch_lock);
+        return true;
+    }
+    CpuPatchClzeroPat1 op = {};
+    bool ok = false;
+    if (cpu_patch_decode_clzero_pat1(ip, image->base + image->size, &op) &&
+        g_patch_state.site_count < CPU_PATCH_SITES_LIMIT) {
+        u8 stub[128];
+        u32 stub_len = cpu_patch_emit_clzero_pat1_stub(op, g_patch_state.use_avx, stub, sizeof(stub));
+        const u8* target = stub_len ? cpu_patch_alloc_near(&g_patch_state, ip, stub, stub_len) : nullptr;
+        if (target && cpu_patch_write_call(ip, op.insn_len, target)) {
+            cpu_patch_site_record(&g_patch_state, ip);
+            InterlockedIncrement(&g_clzero_patched);
+            if (!InterlockedExchange(&g_reported, 1))
+                LOG_I("cpu", "host CPU lacks CLZERO: patching loops in place (%s), first at %s+0x%x",
+                      g_patch_state.use_avx ? "AVX" : "GPR", image->name, image->rva_of(ip));
+            ok = true;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_patch_lock);
+    return ok;
+}
+
 // MONITORX (0F 01 FA) becomes a 3-byte NOP, MWAITX (0F 01 FB) a PAUSE and a NOP.
 static const u8 k_monitorx_patch[3] = {0x0f, 0x1f, 0x00};
 static const u8 k_mwaitx_patch[3] = {0xf3, 0x90, 0x90};
@@ -248,7 +309,17 @@ static LONG CALLBACK compat_handler(EXCEPTION_POINTERS* ep) {
     const PeImage* image = g_loader.find_containing(ip);
     if (!image || ip + 3 > image->base + image->size)
         return EXCEPTION_CONTINUE_SEARCH;
+    // Another thread may be mid-patch (0x06) or have just published call rel32 (0xE8) while we trapped.
+    if (ip[0] == 0x06 || ip[0] == 0xe8) {
+        AcquireSRWLockExclusive(&g_patch_lock);
+        bool patched = cpu_patch_site_known(&g_patch_state, ip) && ip[0] == 0xe8;
+        ReleaseSRWLockExclusive(&g_patch_lock);
+        if (patched)
+            return EXCEPTION_CONTINUE_EXECUTION; // resumes on the patched call rel32
+    }
     if (g_emulate_sse4a) {
+        if ((ip[0] == 0x66 || ip[0] == 0xf2) && patch_sse4a_imm(ip, image))
+            return EXCEPTION_CONTINUE_EXECUTION; // resumes on the patched call rel32
         if (u32 length = emulate_sse4a(ip, image->base + image->size, ep->ContextRecord)) {
             LONG64 traps = InterlockedIncrement64(&g_sse4a_traps);
             if (!InterlockedExchange(&g_reported_sse4a, 1))
@@ -261,6 +332,8 @@ static LONG CALLBACK compat_handler(EXCEPTION_POINTERS* ep) {
         }
     }
     if (g_emulate_clzero && clzero_is_op(ip)) {
+        if (patch_clzero_pat1(ip, image))
+            return EXCEPTION_CONTINUE_EXECUTION; // resumes on the patched call rel32
         if (!InterlockedExchange(&g_reported, 1))
             LOG_I("cpu", "host CPU lacks CLZERO: emulating it, first at %s+0x%x", image->name,
                   image->rva_of(ip));
@@ -278,6 +351,7 @@ void cpu_compat_init() {
     g_patch_monitorx = !host_has_monitorx();
     g_emulate_sse4a = !host_has_sse4a();
     g_patch_clwb = !host_has_clwb();
+    g_patch_state.use_avx = cpu_patch_host_has_avx();
     if (!g_emulate_clzero && !g_patch_monitorx && !g_emulate_sse4a && !g_patch_clwb)
         return;
     LOG_I("cpu", "host CPU lacks%s%s%s%s; handling them for console code", g_emulate_clzero ? " CLZERO" : "",
