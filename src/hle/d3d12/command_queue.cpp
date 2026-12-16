@@ -803,7 +803,6 @@ static void queue_destroy(void* object) {
     gpu_list_pool_release(&queue->writers);
     gpu_list_pool_release(&queue->uploaders);
     gpu_list_pool_release(&queue->deferred_lists);
-    gpu_list_pool_release(&queue->activations);
     gpu_ring_release(&queue->scratch);
     gpu_ring_release(&queue->staging);
 }
@@ -873,8 +872,6 @@ struct SubmitBatch {
     u32 after_generation;
     u64 after;
     u64 upload_gen;
-    bool has_activation;
-    u32 activation_entry;
 };
 
 // Submits the batch. Returns the submission's number, or `last` if there was nothing. Queue lock held.
@@ -883,10 +880,6 @@ static u64 flush(ConsoleCommandQueue* self, SubmitBatch* b, u64 last, bool* pt_s
         return last;
     u64 number = submit(self, b->count, b->lists, b->after_slot, b->after_generation, b->after, b->upload_gen,
                         false, pt_synced);
-    if (b->has_activation) {
-        gpu_list_pool_submitted(&self->activations, b->activation_entry, number);
-        b->has_activation = false;
-    }
     b->count = 0;
     b->after_slot = GPU_NO_QUEUE;
     return number;
@@ -996,28 +989,10 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
     // What a burst of uploads grew the rings to goes back (their regions taken so far are submitted).
     gpu_ring_trim(&self->scratch);
     gpu_ring_trim(&self->staging);
-    // Activations decided below look at the tiles of target textures the lists write: textures made or
-    // remapped since the last submission get theirs first. Not while work is held back, which must not
-    // see mappings change ahead of it (see upload_textures); its run maps them.
-    for (UINT i = 0; i < count && !self->backlog.count; i++) {
-        if (lists[i] && lists[i]->target_write_count) {
-            if (exec_t0) {
-                u64 tt0 = prof_now_qpc();
-                target_tiles_submit();
-                prof_record(PROF_TARGET_TILES, prof_qpc_to_us(prof_now_qpc() - tt0), 0, "d3d12",
-                            "TargetTilesSubmit");
-            } else {
-                target_tiles_submit();
-            }
-            break;
-        }
-    }
     SubmitBatch b;
     b.count = 0;
     b.after_slot = GPU_NO_QUEUE;
     b.upload_gen = (tile_uploads_done && tile_uploads_drained) ? upload_rel_gen : 0;
-    b.has_activation = false;
-    b.activation_entry = 0;
     bool pt_synced = false;
     bool hoisted_mirror = gpu_tile_queue() != nullptr;
     if (hoisted_mirror) {
@@ -1047,7 +1022,6 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
             drain_wake_uploads([&] { upload_textures(self); });
     }
     u64 last = 0; // the call's last submission
-    u64 target_prelude_ticks = 0;
     for (UINT i = 0; i < count; i++) {
         ConsoleCommandList* list = lists[i];
         if (!list)
@@ -1096,45 +1070,14 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
             if (!bs.top && rt_structure_publish_bottom(bs.address, bs.location, bs.nodes))
                 pt_synced = false;
         }
-        u32 write_cursor = 0; // the list's first target texture write not handed on yet
         for (u32 s = 0; s < list->segment_count; s++) {
             const ListSegment& seg = list->segments[s];
             if (b.count == SUBMIT_BATCH)
                 last = flush(self, &b, last, &pt_synced);
-            if (seg.closed) { // a part that didn't close would remove the device (logged at Close)
-                // Target textures whose first writes in the list start the part, and whose tiles another
-                // class wrote last, are activated just before it (target_writes.h). Coalesced with
-                // seg.list in the same SubmitBatch; flush first if an activation is already pending or
-                // there isn't room for both lists.
-                if (self->type == D3D12_COMMAND_LIST_TYPE_DIRECT && list->target_write_count) {
-                    if (b.has_activation || b.count + 2 > SUBMIT_BATCH)
-                        last = flush(self, &b, last, &pt_synced);
-                    u64 tp0 = exec_t0 ? prof_now_qpc() : 0;
-                    u32 entry;
-                    ID3D12CommandList* activation =
-                        list_targets_prelude(list, s, write_cursor, &self->activations,
-                                             gpu_queue_completed(self->slot), &entry);
-                    if (tp0)
-                        target_prelude_ticks += prof_now_qpc() - tp0;
-                    if (activation) {
-                        b.lists[b.count++] = activation;
-                        b.has_activation = true;
-                        b.activation_entry = entry;
-                    }
-                }
+            if (seg.closed) // a part that didn't close would remove the device (logged at Close)
                 b.lists[b.count++] = seg.list;
-            }
-            // In submission order, its writes own their tiles from here on.
-            if (list->target_write_count) {
-                u64 tp0 = exec_t0 ? prof_now_qpc() : 0;
-                list_targets_after(list, s, seg.closed, &write_cursor);
-                if (tp0)
-                    target_prelude_ticks += prof_now_qpc() - tp0;
-            }
             if (s + 1 == list->segment_count)
                 break;
-            if (seg.sync == LIST_SYNC_TARGETS)
-                continue; // nothing between the two parts but what the activation above puts there
             if (seg.sync == LIST_SYNC_WAIT) {
                 u64 comp = seg.fence->GetCompletedValue();
                 if (comp != UINT64_MAX && comp >= seg.value)
@@ -1157,8 +1100,6 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
             }
             case LIST_SYNC_DEFERRED:
                 last = submit_deferred(self, seg.deferred, &b, last, &pt_synced);
-                break;
-            case LIST_SYNC_TARGETS:
                 break;
             }
             if (qs0)
@@ -1201,8 +1142,6 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
     // submission, built structures or not, so drops retire during trace-only stretches too instead of
     // stalling until the next build; a no-op atomic read when nothing is waiting.
     rt_structures_submitted();
-    if (exec_t0 && target_prelude_ticks)
-        prof_record(PROF_TARGET_PRELUDE, prof_qpc_to_us(target_prelude_ticks), 0, "d3d12", "TargetPrelude");
     if (gpu_options().serialize)
         gpu_queue_wait(self->slot, submission); // diagnostics: the GPU runs one submission at a time
     if (exec_t0)
@@ -1567,7 +1506,5 @@ HRESULT console_create_command_queue(ConsoleDevice* device, const D3D12_COMMAND_
     queue->writers.name = "fence value writes";
     queue->uploaders.name = "texture uploads";
     queue->deferred_lists.name = "deferred dispatches";
-    queue->activations.type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-    queue->activations.name = "render target activations";
     return console_return(queue, iid, out);
 }

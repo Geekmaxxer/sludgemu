@@ -37,17 +37,13 @@ struct SlotMarker {
 
 // Render target and depth views also note the desktop format and sample count after the marker
 // (their console slots are far larger), which desktop pipelines are made for, and the target texture they
-// write (target_tiles_id, 0 for none) with the subresources and whether depth writes are off, which
-// command lists note writes of (see target_tiles.h). Title copies of the slot carry it along.
+// write (target_tiles_id, 0 for none), which binding or clearing them touches (see target_tiles.h). Title
+// copies of the slot carry it along.
 struct TargetMarker {
     SlotMarker slot;
     u32 format;
     u32 samples;
     u32 target;
-    u32 mip;
-    u32 first_slice;
-    u32 slice_count;
-    u32 read_only;
 };
 static_assert(sizeof(TargetMarker) <= CONSOLE_DESCRIPTOR_SIZE_RTV, "target marker fits");
 
@@ -114,17 +110,12 @@ void write_record_view(const ViewKey& key, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
     }
 }
 
-// `range` (mip, slices) and `read_only` describe what the view writes of `r`, when it has a desktop texture.
 static void finish_target_write(const DescriptorSlot& slot, DXGI_FORMAT format, const ConsoleResource* r,
-                                ID3D12Resource* desktop, const TargetRange& range, bool read_only) {
+                                ID3D12Resource* desktop) {
     TargetMarker marker = {{SLOT_MARKER_MAGIC, (u32)slot.type, slot.cpu.ptr}, (u32)format, 1};
     if (desktop) {
         marker.samples = desktop->GetDesc().SampleDesc.Count;
         marker.target = target_tiles_id(r);
-        marker.mip = range.first_mip;
-        marker.first_slice = range.first_slice;
-        marker.slice_count = range.slice_count;
-        marker.read_only = read_only ? 1 : 0;
     } else {
         marker.format = DXGI_FORMAT_UNKNOWN;
     }
@@ -144,9 +135,13 @@ bool view_target_info(u64 console_handle, TargetViewInfo* out) {
     out->format = marker.format;
     out->samples = marker.samples;
     out->target = marker.target;
-    out->range = {marker.mip, 1, marker.first_slice, marker.slice_count};
-    out->read_only = marker.read_only != 0;
     return true;
+}
+
+void view_target_touch(u64 console_handle) {
+    TargetViewInfo info;
+    if (view_target_info(console_handle, &info) && info.target)
+        target_tiles_touch_id(info.target);
 }
 
 
@@ -581,51 +576,6 @@ static u32 rtv_plane(const D3D12_RENDER_TARGET_VIEW_DESC& d) {
     if (d.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2D)
         return d.Texture2D.PlaneSlice;
     return d.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DARRAY ? d.Texture2DArray.PlaneSlice : 0;
-}
-
-// The subresources a render target view writes: one mip of some array slices (3D textures: of their one
-// slice, whatever depth slices the view names).
-static TargetRange rtv_range(const D3D12_RENDER_TARGET_VIEW_DESC& d) {
-    switch (d.ViewDimension) {
-    case D3D12_RTV_DIMENSION_TEXTURE1D:
-        return {d.Texture1D.MipSlice, 1, 0, 1};
-    case D3D12_RTV_DIMENSION_TEXTURE1DARRAY:
-        return {d.Texture1DArray.MipSlice, 1, d.Texture1DArray.FirstArraySlice, d.Texture1DArray.ArraySize};
-    case D3D12_RTV_DIMENSION_TEXTURE2DARRAY:
-        return {d.Texture2DArray.MipSlice, 1, d.Texture2DArray.FirstArraySlice, d.Texture2DArray.ArraySize};
-    case D3D12_RTV_DIMENSION_TEXTURE2DMS:
-        return {0, 1, 0, 1};
-    case D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY:
-        return {0, 1, d.Texture2DMSArray.FirstArraySlice, d.Texture2DMSArray.ArraySize};
-    case D3D12_RTV_DIMENSION_TEXTURE3D:
-        return {d.Texture3D.MipSlice, 1, 0, 1};
-    default: // 2D
-        return {d.Texture2D.MipSlice, 1, 0, 1};
-    }
-}
-
-static TargetRange dsv_range(const D3D12_DEPTH_STENCIL_VIEW_DESC& d) {
-    switch (d.ViewDimension) {
-    case D3D12_DSV_DIMENSION_TEXTURE1D:
-        return {d.Texture1D.MipSlice, 1, 0, 1};
-    case D3D12_DSV_DIMENSION_TEXTURE1DARRAY:
-        return {d.Texture1DArray.MipSlice, 1, d.Texture1DArray.FirstArraySlice, d.Texture1DArray.ArraySize};
-    case D3D12_DSV_DIMENSION_TEXTURE2DARRAY:
-        return {d.Texture2DArray.MipSlice, 1, d.Texture2DArray.FirstArraySlice, d.Texture2DArray.ArraySize};
-    case D3D12_DSV_DIMENSION_TEXTURE2DMS:
-        return {0, 1, 0, 1};
-    case D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY:
-        return {0, 1, d.Texture2DMSArray.FirstArraySlice, d.Texture2DMSArray.ArraySize};
-    default: // 2D
-        return {d.Texture2D.MipSlice, 1, 0, 1};
-    }
-}
-
-// Whether a depth view writes nothing: depth read-only, and stencil read-only or absent.
-static bool dsv_read_only(const D3D12_DEPTH_STENCIL_VIEW_DESC& d) {
-    bool stencil = d.Format == DXGI_FORMAT_D24_UNORM_S8_UINT || d.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
-    return (d.Flags & D3D12_DSV_FLAG_READ_ONLY_DEPTH) &&
-           (!stencil || (d.Flags & D3D12_DSV_FLAG_READ_ONLY_STENCIL));
 }
 
 // The texture's desktop counterpart; nullptr (the view becomes null) for a null resource or one with
@@ -1443,7 +1393,7 @@ void WINAPI device_create_render_target_view(ConsoleDevice* self, void* resource
         d = null_rtv(d.ViewDimension);
     }
     self->desktop->CreateRenderTargetView(desktop, &d, slot.cpu);
-    finish_target_write(slot, d.Format, r, desktop, rtv_range(d), false);
+    finish_target_write(slot, d.Format, r, desktop);
 }
 
 void WINAPI device_create_depth_stencil_view(ConsoleDevice* self, void* resource,
@@ -1463,7 +1413,7 @@ void WINAPI device_create_depth_stencil_view(ConsoleDevice* self, void* resource
         d = null_dsv(d.ViewDimension);
     }
     self->desktop->CreateDepthStencilView(desktop, &d, slot.cpu);
-    finish_target_write(slot, d.Format, r, desktop, dsv_range(d), dsv_read_only(d));
+    finish_target_write(slot, d.Format, r, desktop);
 }
 
 void WINAPI device_create_sampler(ConsoleDevice* self, const D3D12_SAMPLER_DESC* desc,

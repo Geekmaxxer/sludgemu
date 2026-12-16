@@ -5,7 +5,6 @@
 #include <intrin.h>
 
 #include "hle/d3d12/depth_twins.h"
-#include "hle/d3d12/target_writes.h"
 #include "hle/d3d12/texture_sync.h"
 
 #include "common/log.h"
@@ -436,14 +435,10 @@ static void record_depth_stencil_copy(ConsoleCommandList* self, TwinCopy* t) {
     }
 }
 
-// Records the copy immediately after its entry barriers, then restores its final layouts. Activation
-// may split the list before the copy; it must not move later title barriers ahead of the copy.
+// Records the copy immediately after its entry barriers, then restores its final layouts.
 static void record_twin_copy(ConsoleCommandList* self, TwinCopy* t) {
     if (t->copy == DEPTH_TWIN_COPY_TO_DEPTH) {
-        TargetRange range = {t->range.first_mip, t->range.mip_count, t->range.first_slice, t->range.slice_count};
-        if (t->range.all)
-            range = {0, ~0u, 0, ~0u};
-        list_targets_layer_copy(self, t->r, range, D3D12_BARRIER_LAYOUT_COPY_DEST);
+        target_tiles_touch(t->r);
         depth_twins_count(DEPTH_TWIN_COPIES_TO_DEPTH);
     } else {
         depth_twins_count(DEPTH_TWIN_COPIES_TO_TWIN);
@@ -662,11 +657,8 @@ static bool add_transition(BarrierBatch* b, const D3D12_RESOURCE_TRANSITION_BARR
     o.SyncAfter = console_barrier_state_sync(t.StateAfter, b->self->type);
     o.LayoutBefore = console_texture_layout(r, before);
     o.LayoutAfter = console_texture_layout(r, after);
-    if (r->target) {
-        u32 tid = target_tiles_touch_and_id(r);
-        if (b->self->type != D3D12_COMMAND_LIST_TYPE_BUNDLE)
-            list_targets_note_layout_id(b->self, tid, o.LayoutAfter);
-    }
+    if (r->target)
+        target_tiles_touch(r);
     check_depth_read_queue(b->self, o.LayoutBefore, o.LayoutAfter);
     o.AccessBefore = texture_access(r, narrowed_access(t.StateBefore, k_texture_access));
     o.AccessAfter = texture_access(r, narrowed_access(t.StateAfter, k_texture_access));
@@ -813,7 +805,6 @@ void console_record_barrier_groups(ConsoleCommandList* self, u32 count, const D3
     eb.buf_reads_win_mask = 0;
     bool snapped = false;
     bool direct = self->type == D3D12_COMMAND_LIST_TYPE_DIRECT;
-    bool bundle = self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE;
     bool dump_armed = frame_dump_armed();
     for (u32 gi = 0; gi < count; gi++) {
         const D3D12_BARRIER_GROUP& g = groups[gi];
@@ -924,11 +915,8 @@ void console_record_barrier_groups(ConsoleCommandList* self, u32 count, const D3
                 D3D12_BARRIER_LAYOUT title_after = console_desktop_layout(b.LayoutAfter);
                 b.LayoutBefore = console_texture_layout(r, title_before);
                 b.LayoutAfter = console_texture_layout(r, title_after);
-                if (r->target) {
-                    u32 tid = target_tiles_touch_and_id(r);
-                    if (!bundle)
-                        list_targets_note_layout_id(self, tid, b.LayoutAfter);
-                }
+                if (r->target)
+                    target_tiles_touch(r);
                 if (!direct)
                     check_depth_read_queue(self, b.LayoutBefore, b.LayoutAfter);
                 b.AccessBefore = texture_access(r, b.AccessBefore);
