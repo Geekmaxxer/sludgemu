@@ -1,9 +1,10 @@
 // GameInput.dll HLE: passes real host input devices (physical gamepads, keyboard, mouse) through
 // to Windows' System32 GameInput.dll while also exposing a virtual Xbox Wireless Controller driven
-// by live keyboard bindings (when the title window is focused) and optional SLUDGE_PAD_SCRIPT
-// events for deterministic testing.
+// by live keyboard bindings and HID gamepads (when the title window is focused) and optional
+// SLUDGE_PAD_SCRIPT events for deterministic testing.
 
 #include "hle/input/gameinput.h"
+#include "hle/input/hid_pad.h"
 #include "hle/input/pad_script.h"
 
 #include <stddef.h>
@@ -54,18 +55,15 @@ static const GUID k_iid_reading = {
 static const GUID k_iid_device = {
     0x31dd86fb, 0x4c1b, 0x408a, {0x86, 0x8f, 0x43, 0x9b, 0x3c, 0xd4, 0x71, 0x25}};
 
-struct GiGamepadState {
-    u32 buttons;
-    f32 left_trigger;
-    f32 right_trigger;
-    f32 left_thumbstick_x;
-    f32 left_thumbstick_y;
-    f32 right_thumbstick_x;
-    f32 right_thumbstick_y;
-};
-
 struct GiUiNavigationState {
     u32 buttons;
+};
+
+struct GiRumbleParams {
+    f32 low_frequency;
+    f32 high_frequency;
+    f32 left_trigger;
+    f32 right_trigger;
 };
 
 struct GiBatteryState {
@@ -379,6 +377,8 @@ static GiGamepadState sample_live_gamepad_state() {
             s.left_trigger = 1.0f;
         if (key_down(VK_LCONTROL))
             s.right_trigger = 1.0f;
+        if (!gamepad_state_active(s))
+            s = hid_pad_state();
     }
 
     if (g_pad_script.count) {
@@ -472,7 +472,12 @@ static HRESULT WINAPI vdev_CreateForceFeedbackEffect(VirtualDevice*, u32, const 
 static bool WINAPI vdev_IsForceFeedbackMotorPoweredOn(VirtualDevice*, u32) { return false; }
 static void WINAPI vdev_SetForceFeedbackMotorGain(VirtualDevice*, u32, f32) {}
 static HRESULT WINAPI vdev_SetHapticMotorState(VirtualDevice*, u32, const void*) { return S_OK; }
-static void WINAPI vdev_SetRumbleState(VirtualDevice*, const void*) {}
+static void WINAPI vdev_SetRumbleState(VirtualDevice*, const GiRumbleParams* params) {
+    if (params)
+        hid_pad_set_rumble(params->low_frequency, params->high_frequency);
+    else
+        hid_pad_set_rumble(0.0f, 0.0f);
+}
 static void WINAPI vdev_SetInputSynchronizationState(VirtualDevice*, bool) {}
 static void WINAPI vdev_SendInputSynchronizationHint(VirtualDevice*) {}
 static void WINAPI vdev_PowerOff(VirtualDevice*) {}
@@ -1118,6 +1123,7 @@ static void init_gameinput_locked() {
     g_virtual_device_info.display_name = &k_virtual_gamepad_name;
 
     parse_pad_script();
+    hid_pad_start();
 
     HMODULE host_mod = LoadLibraryExW(L"GameInput.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (host_mod) {

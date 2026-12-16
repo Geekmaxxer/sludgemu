@@ -3836,6 +3836,7 @@ void test_xdsp();
 void test_xma();
 void test_layout_addressing();
 void test_bcpack();
+void test_dstorage_swizzle();
 void test_shader_translate();
 void test_console_pipeline();
 void test_shader_lanes();
@@ -3882,6 +3883,7 @@ void test_overlay();
 void test_root_deserializer();
 void test_pixel_link();
 void test_pad_script();
+void test_hid_pad();
 void test_frame_pacing();
 void test_clzero();
 
@@ -3944,6 +3946,7 @@ int main(int argc, char** argv) {
     test_xma();
     test_layout_addressing();
     test_bcpack();
+    test_dstorage_swizzle();
     test_shader_ir();
     test_shader_translate_ir();
     test_shader_translate();
@@ -3992,6 +3995,7 @@ int main(int argc, char** argv) {
     test_root_deserializer();
     test_pixel_link();
     test_pad_script();
+    test_hid_pad();
     test_frame_pacing();
     test_clzero();
     printf("%s (%d failures)\n", g_failures ? "FAILED" : "passed", g_failures);

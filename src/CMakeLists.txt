@@ -103,6 +103,8 @@ add_executable(sludgemu WIN32
     hle/audio/xdsp.cpp
     hle/input/gameinput.h
     hle/input/gameinput.cpp
+    hle/input/hid_pad.h
+    hle/input/hid_pad.cpp
     hle/input/pad_script.h
     hle/input/pad_script.cpp
     hle/kernel/overrides.h
@@ -180,6 +182,7 @@ add_executable(sludgemu WIN32
     hle/fidelityfx/fidelityfx.cpp
     hle/dstorage/bcpack.cpp
     hle/dstorage/dstorage.cpp
+    hle/dstorage/swizzle.cpp
 
     gpu/agility.cpp
     gpu/streamline.h
@@ -357,7 +360,7 @@ add_custom_command(OUTPUT ${overlay_icon}
     DEPENDS ${overlay_png} ${PROJECT_SOURCE_DIR}/cmake/png_to_rgba_header.ps1
     COMMENT "Embedding sludgemu32.png as overlay icon pixels")
 target_sources(sludgemu PRIVATE ${overlay_icon})
-target_link_libraries(sludgemu PRIVATE sludge_shader agility sludge_options shell32 user32 winmm synchronization delayimp
+target_link_libraries(sludgemu PRIVATE sludge_shader agility sludge_options shell32 user32 hid cfgmgr32 winmm synchronization delayimp
     dstorage libdeflate::libdeflate_static opus addrlib xaudio2 d3d12 dxgi dxc fidelityfx streamline_headers imgui implot)
 
 # Loaded only when a title uses DirectStorage or XAudio2.

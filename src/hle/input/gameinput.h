@@ -21,5 +21,15 @@ static const u32 GI_BTN_RB = 0x0800u;
 static const u32 GI_BTN_LS = 0x1000u;
 static const u32 GI_BTN_RS = 0x2000u;
 
+struct GiGamepadState {
+    u32 buttons;
+    f32 left_trigger;
+    f32 right_trigger;
+    f32 left_thumbstick_x;
+    f32 left_thumbstick_y;
+    f32 right_thumbstick_x;
+    f32 right_thumbstick_y;
+};
+
 // Stable non-zero 32-byte APP_LOCAL_DEVICE_ID for the virtual Xbox gamepad.
 const u8* gameinput_virtual_gamepad_id();

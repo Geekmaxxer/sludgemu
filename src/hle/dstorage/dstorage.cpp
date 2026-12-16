@@ -22,7 +22,9 @@
 #include "core/vfs.h"
 #include "gpu/gpu.h"
 #include "gpu/overlay_telemetry.h"
+#include "hle/d3d12/d3d12_objects.h"
 #include "hle/dstorage/bcpack.h"
+#include "hle/dstorage/swizzle.h"
 #include "hle/hle.h"
 
 // --- console ABI ---------------------------------------------------------------------------------
@@ -131,7 +133,39 @@ struct ConsoleErrorRecord {
 };
 static_assert(sizeof(ConsoleErrorRecord) == 656, "console error record layout");
 
-#define CONSOLE_STATS_SIZE 256
+struct ConsolePriorityStats {
+    u32 current_queues;
+    u32 max_queues;
+    u32 total_queues;
+    u32 total_statuses;
+    u32 total_signals;
+    u32 pending_requests;
+    u32 total_requests;
+    u64 total_source_bytes;
+    u64 total_destination_bytes;
+};
+
+struct ConsoleStats {
+    ConsolePriorityStats priorities[4]; // low to realtime
+    u8 current_disks;
+    u8 max_disks;
+    u32 total_disks;
+    u32 pending_storage_requests;
+    u32 total_storage_requests;
+    u32 storage_retries;
+    u32 storage_errors;
+    u32 pending_decompressions;
+    u32 total_decompressions;
+    u32 decompression_errors;
+    u32 staging_stalls;
+    u32 current_files;
+    u32 max_files;
+    u32 total_files;
+    u32 current_memory;
+    u32 max_memory;
+    u32 errors;
+};
+static_assert(sizeof(ConsoleStats) == 256, "console statistics layout");
 
 static const GUID IID_ConsoleFile = {
     0x43704f9f, 0x27c6, 0x4a9f, {0x88, 0x15, 0xd1, 0x65, 0x27, 0x89, 0x4d, 0xf4}};
@@ -161,6 +195,11 @@ static const GUID IID_ConsoleQueue2 = {
 #define FORMAT_UNSUPPORTED   0xFF // the request can't be expressed; it fails with E_NOTIMPL
 #define FORMAT_COPY          ((u8)DSTORAGE_CUSTOM_COMPRESSION_0) // no operation: our decoder copies
 
+// The most a desktop request reads or writes: the size of the desktop staging buffer. The console takes
+// requests of up to 1 GiB whatever its staging buffer's size, so larger ones are sent in parts (see
+// send_large).
+#define DESKTOP_MAX_REQUEST ((u32)DSTORAGE_STAGING_BUFFER_SIZE_32MB)
+
 static u8 custom_format(u64 options) {
     u8 format = 0;
     if (options & OPT_ZLIB)
@@ -172,6 +211,16 @@ static u8 custom_format(u64 options) {
     format |= (u8)(bcpack << FORMAT_BCPACK_SHIFT);
     format |= (u8)(swizzle << FORMAT_SWIZZLE_SHIFT);
     return format ? (u8)(DSTORAGE_CUSTOM_COMPRESSION_0 | format) : (u8)DSTORAGE_COMPRESSION_FORMAT_NONE;
+}
+
+// The console options a desktop request's format stands for.
+static u64 console_options(u8 format) {
+    if (format < DSTORAGE_CUSTOM_COMPRESSION_0 || format == FORMAT_UNSUPPORTED)
+        return 0;
+    u64 bcpack = (format & FORMAT_BCPACK_MASK) >> FORMAT_BCPACK_SHIFT;
+    u64 swizzle = (format & FORMAT_SWIZZLE_MASK) >> FORMAT_SWIZZLE_SHIFT;
+    return ((format & FORMAT_ZLIB) ? OPT_ZLIB : 0) | bcpack << OPT_BCPACK_SHIFT |
+           swizzle << OPT_SWIZZLE_SHIFT;
 }
 
 // --- request statistics --------------------------------------------------------------------------
@@ -195,6 +244,25 @@ void dstorage_overlay_stats(OverlayStreamStats* out) {
     out->swizzle = (u64)g_swizzle_count;
     out->pages = (u64)g_page_count;
     out->scattered = (u64)g_scattered_count;
+}
+
+// What titles get from GetStats. Work in progress, and what only the console's storage stack has (virtual
+// disks, device requests, its memory), stay 0.
+static ConsoleStats g_stats = {};
+static SRWLOCK g_stats_lock = SRWLOCK_INIT;
+
+static void count_open(u32* current, u32* max, u32* total) {
+    AcquireSRWLockExclusive(&g_stats_lock);
+    ++*total;
+    if (++*current > *max)
+        *max = *current;
+    ReleaseSRWLockExclusive(&g_stats_lock);
+}
+
+static void count_close(u32* current) {
+    AcquireSRWLockExclusive(&g_stats_lock);
+    --*current;
+    ReleaseSRWLockExclusive(&g_stats_lock);
 }
 
 static void count_request(const ConsoleRequest& r) {
@@ -245,14 +313,43 @@ static u8* contiguous_pages(const ULONG_PTR* pages, u16 offset, u32 size) {
 // destinations: the desktop request writes a staging buffer of ours, through our decoder (a plain
 // copy for uncompressed data), which spreads it over the pages before the request completes.
 // Scattered sources are gathered into a buffer of ours when the queue is processed, which is when
-// the console reads them. (A request canceled before it reaches the decoder keeps its buffers.)
+// the console reads them.
+// Requests too large for a desktop one that need our decoder are here too: desktop requests fetch the
+// source in parts, and the decoder thread that gets the last part decodes the whole.
 struct Scatter {
-    u8* staging;            // the desktop destination (owned)
+    const u8* key; // the desktop destination (of the first part): what the decoder finds the request by
+    u64 key_size;  // reaches all parts' destinations
+    u8* staging;   // what the decoder writes (owned if there are pages)
     const ULONG_PTR* pages; // the title's page array: valid until the request completes
     u16 page_offset;
     u32 size;
-    u8* gathered; // the desktop source, or nullptr (owned)
+    u8* gathered; // the source's pages, or nullptr (owned)
+    u32 parts;    // not at the decoder yet
+    // Large requests only: their whole source, and how to decode it.
+    u8* fetched; // where the parts go (owned)
+    const void* source;
+    u32 source_size;
+    u8 format;
+    // Completes with the request. One still here then never reached the decoder: canceled, or not read.
+    ID3D12Fence* fence; // owned
+    u64 fence_value;
 };
+
+static void scatter_free(const Scatter& s) {
+    if (s.pages)
+        VirtualFree(s.staging, 0, MEM_RELEASE);
+    if (s.gathered)
+        VirtualFree(s.gathered, 0, MEM_RELEASE);
+    if (s.fetched)
+        VirtualFree(s.fetched, 0, MEM_RELEASE);
+    if (s.fence)
+        s.fence->Release();
+}
+
+static bool device_fence_is_done(void* ctx, u64 token) {
+    u64 completed = ((ID3D12Fence*)ctx)->GetCompletedValue();
+    return completed != UINT64_MAX && completed >= token;
+}
 
 static struct {
     Scatter* items;
@@ -287,8 +384,19 @@ static bool copy_pages(const ULONG_PTR* pages, u16 offset, u32 size, u8* buffer,
 }
 
 static void scatter_add(const Scatter& s) {
+    if (s.fence)
+        s.fence->AddRef();
     InterlockedIncrement(&g_scattered_count);
     AcquireSRWLockExclusive(&g_scatter.lock);
+    for (u32 i = 0; i < g_scatter.count;) {
+        const Scatter& old = g_scatter.items[i];
+        if (old.fence && device_fence_is_done(old.fence, old.fence_value)) {
+            scatter_free(old);
+            g_scatter.items[i] = g_scatter.items[--g_scatter.count];
+        } else {
+            i++;
+        }
+    }
     if (g_scatter.count == g_scatter.capacity) {
         u32 capacity = g_scatter.capacity ? g_scatter.capacity * 2 : 64;
         Scatter* grown = (Scatter*)realloc(g_scatter.items, capacity * sizeof(Scatter));
@@ -301,13 +409,16 @@ static void scatter_add(const Scatter& s) {
     ReleaseSRWLockExclusive(&g_scatter.lock);
 }
 
-// The scattered request writing `staging`, removed from the list; false if there is none.
-static bool scatter_take(const void* staging, Scatter* out) {
+// The scattered request that the desktop one writing `key` is (a part of), removed from the list; false if
+// there is none, or other parts are still to come.
+static bool scatter_take(const void* key, Scatter* out) {
     bool found = false;
     AcquireSRWLockExclusive(&g_scatter.lock);
     for (u32 i = 0; i < g_scatter.count && !found; i++) {
-        if (g_scatter.items[i].staging != staging)
+        if ((u64)key - (u64)g_scatter.items[i].key >= g_scatter.items[i].key_size)
             continue;
+        if (--g_scatter.items[i].parts)
+            break;
         *out = g_scatter.items[i];
         g_scatter.items[i] = g_scatter.items[--g_scatter.count];
         found = true;
@@ -354,34 +465,76 @@ class ConsoleFile final : public IUnknown {
   public:
     REFCOUNTED_IUNKNOWN(k_file_iids)
 
-    virtual void Close() { m_desktop->Close(); }
-
-    // Desktop DirectStorage doesn't expose its handle; titles get one of their own.
-    virtual HANDLE GetHandle() {
-        if (!m_handle) {
-            HANDLE h = CreateFileW(m_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
-                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (InterlockedCompareExchangePointer(&m_handle, h, nullptr) != nullptr &&
-                h != INVALID_HANDLE_VALUE)
-                CloseHandle(h);
+    // Waits for the submitted reads, as on the console; the desktop file fails them.
+    virtual void Close() {
+        AcquireSRWLockExclusive(&m_lock);
+        Read* reads = m_reads;
+        u32 count = m_read_count;
+        bool was_open = m_open;
+        m_reads = nullptr;
+        m_read_count = 0;
+        m_open = false;
+        ReleaseSRWLockExclusive(&m_lock);
+        for (u32 i = 0; i < count; i++) {
+            reads[i].fence->SetEventOnCompletion(reads[i].value, nullptr);
+            reads[i].fence->Release();
         }
-        return m_handle;
+        free(reads);
+        if (was_open)
+            count_close(&g_stats.current_files);
+        m_desktop->Close();
+    }
+
+    // Desktop DirectStorage doesn't expose its handle. Titles close the one they get, so each is new.
+    virtual HANDLE GetHandle() {
+        return CreateFileW(m_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
     }
 
     ConsoleFile(IDStorageFile* desktop, const wchar_t* path) : m_desktop(desktop) {
         wcsncpy(m_path, path, MAX_PATH - 1);
+        count_open(&g_stats.current_files, &g_stats.max_files, &g_stats.total_files);
     }
     ~ConsoleFile() {
+        Close();
         m_desktop->Release();
-        if (m_handle && m_handle != INVALID_HANDLE_VALUE)
-            CloseHandle(m_handle);
     }
+
+    // A queue reads the file until its fence reaches `value`.
+    void add_read(ID3D12Fence* fence, u64 value) {
+        AcquireSRWLockExclusive(&m_lock);
+        u32 i = 0;
+        while (i < m_read_count && m_reads[i].fence != fence)
+            i++;
+        if (i == m_read_count) {
+            Read* grown = (Read*)realloc(m_reads, (m_read_count + 1) * sizeof(Read));
+            if (!grown)
+                FATAL("out of memory for a file's reads");
+            m_reads = grown;
+            m_reads[m_read_count++].fence = fence;
+            fence->AddRef();
+        }
+        m_reads[i].value = value;
+        ReleaseSRWLockExclusive(&m_lock);
+    }
+
+    struct Read {
+        ID3D12Fence* fence; // owned
+        u64 value;
+    };
 
     IDStorageFile* m_desktop;
     wchar_t m_path[MAX_PATH] = {};
-    void* volatile m_handle = nullptr;
+    SRWLOCK m_lock = SRWLOCK_INIT;
+    Read* m_reads = nullptr; // the last one of each queue
+    u32 m_read_count = 0;
+    bool m_open = true;
     volatile long m_refs = 1;
 };
+
+// What the desktop queue fails canceled requests with. Nothing else ends so: our queues and files wait
+// for their requests before they close the desktop ones.
+#define HR_CANCELED HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED)
 
 static const GUID* const k_status_iids[] = {&IID_ConsoleStatusArray};
 
@@ -390,7 +543,13 @@ class ConsoleStatusArray final : public IUnknown {
     REFCOUNTED_IUNKNOWN(k_status_iids)
 
     virtual bool IsComplete(UINT32 index) { return m_desktop->IsComplete(index); }
-    virtual HRESULT GetHResult(UINT32 index) { return m_desktop->GetHResult(index); }
+    // Canceled requests aren't failures on the console.
+    // shortcut: a failure after a canceled request of the same status entry goes unreported, as desktop
+    // entries hold the first only; needs a result per request if a title depends on it.
+    virtual HRESULT GetHResult(UINT32 index) {
+        HRESULT hr = m_desktop->GetHResult(index);
+        return hr == HR_CANCELED ? S_OK : hr;
+    }
 
     explicit ConsoleStatusArray(IDStorageStatusArray* desktop) : m_desktop(desktop) {}
     ~ConsoleStatusArray() { m_desktop->Release(); }
@@ -415,11 +574,6 @@ static ID3D12Fence* create_device_fence() {
     return fence;
 }
 
-static bool device_fence_is_done(void* ctx, u64 token) {
-    u64 completed = ((ID3D12Fence*)ctx)->GetCompletedValue();
-    return completed != UINT64_MAX && completed >= token;
-}
-
 static void device_fence_release(void* ctx, u64) {
     ((ID3D12Fence*)ctx)->Release();
 }
@@ -430,7 +584,14 @@ static const GUID* const k_queue_iids[] = {&IID_ConsoleQueue, &IID_ConsoleQueue1
 enum PendingType : u8 {
     PENDING_REQUEST,
     PENDING_STATUS,
+    PENDING_SIGNAL,
     PENDING_EVENT,
+};
+
+struct FenceSignal {
+    ConsoleFence* fence; // owned
+    u64 value;
+    u64 after; // once sent: the value of the queue's own fence that tells when
 };
 
 struct PendingCommand {
@@ -442,6 +603,7 @@ struct PendingCommand {
             IDStorageStatusArray* array;
             u32 index;
         } status;
+        FenceSignal signal;
         HANDLE event;
     };
 };
@@ -472,18 +634,18 @@ class ConsoleQueue final : public IUnknown {
     }
 
     virtual void EnqueueSignal(ID3D12Fence* fence, UINT64 value) {
-        // Needs the D3D12 layer, which will hand out the desktop fence behind a title fence.
-        static volatile long logged = 0;
-        if (!InterlockedExchange(&logged, 1))
-            LOG_W("dstorage", "EnqueueSignal(%p, %llu): fences are not supported yet; signal dropped", fence,
-                  value);
+        fence->AddRef();
+        PendingCommand c;
+        c.type = PENDING_SIGNAL;
+        c.canceled = false;
+        c.signal = {(ConsoleFence*)fence, value, 0};
+        enqueue(c);
     }
 
     virtual void Submit() {
         AcquireSRWLockExclusive(&m_lock);
         process_locked();
         ReleaseSRWLockExclusive(&m_lock);
-        log_failures();
     }
 
     // Requests being processed are canceled by the desktop queue; waiting ones are dropped.
@@ -498,14 +660,13 @@ class ConsoleQueue final : public IUnknown {
         m_desktop->CancelRequestsWithTag(mask, value);
     }
 
-    virtual void Close() {
-        AcquireSRWLockExclusive(&m_lock);
-        m_pending_count = 0; // never submitted
-        WakeAllConditionVariable(&m_drained);
-        ReleaseSRWLockExclusive(&m_lock);
-        m_desktop->Close();
+    virtual void Close();
+    // Titles close the handle they get.
+    virtual HANDLE GetErrorEvent() {
+        HANDLE process = GetCurrentProcess(), event = nullptr;
+        DuplicateHandle(process, m_error_event, process, &event, 0, FALSE, DUPLICATE_SAME_ACCESS);
+        return event;
     }
-    virtual HANDLE GetErrorEvent() { return m_desktop->GetErrorEvent(); }
     virtual void RetrieveErrorRecord(ConsoleErrorRecord* record);
 
     virtual void Query(ConsoleQueueInfo* info) {
@@ -528,11 +689,28 @@ class ConsoleQueue final : public IUnknown {
         slot_counts(&info->empty_slot_count, &info->requests_until_auto_submit);
     }
 
-    ConsoleQueue(IDStorageQueue1* desktop, const ConsoleQueueDesc1& desc, u16 capacity,
-                 ID3D12Fence* fence)
-        : m_desktop(desktop), m_desc(desc), m_capacity(capacity), m_fence(fence) {}
+    ConsoleQueue(IDStorageQueue1* desktop, const ConsoleQueueDesc1& desc, u16 capacity, ID3D12Fence* fence)
+        : m_desktop(desktop), m_desc(desc), m_capacity(capacity), m_fence(fence) {
+        m_stats = &g_stats.priorities[(desc.base.priority + 1) & 3];
+        count_open(&m_stats->current_queues, &m_stats->max_queues, &m_stats->total_queues);
+        m_errors.first_failure.command_type = DSTORAGE_COMMAND_TYPE_NONE;
+        m_desktop_error = desktop->GetErrorEvent(); // a new handle
+        m_error_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        m_signal_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!m_error_event || !m_signal_event ||
+            !RegisterWaitForSingleObject(&m_error_wait, m_desktop_error, on_desktop_error, this, INFINITE,
+                                         WT_EXECUTEDEFAULT) ||
+            !RegisterWaitForSingleObject(&m_signal_wait, m_signal_event, on_signal_event, this, INFINITE,
+                                         WT_EXECUTEDEFAULT))
+            FATAL("cannot wait for a queue's events (%lu)", GetLastError());
+    }
     ~ConsoleQueue() {
+        Close();
         m_desktop->Release();
+        CloseHandle(m_desktop_error);
+        CloseHandle(m_error_event);
+        CloseHandle(m_signal_event);
+        free(m_signals);
         if (m_fence)
             m_fence->Release();
         free(m_pending);
@@ -542,8 +720,15 @@ class ConsoleQueue final : public IUnknown {
 
     void enqueue(const PendingCommand& c);
     void process_locked();
-    void log_failures();
+    void drop_pending();
+    void send_signal(const FenceSignal& s);
+    void deliver_signals();
+    static void CALLBACK on_signal_event(void* queue, BOOLEAN) { ((ConsoleQueue*)queue)->deliver_signals(); }
+    void collect_errors();
+    void add_errors(const DSTORAGE_ERROR_RECORD& d);
+    static void CALLBACK on_desktop_error(void* queue, BOOLEAN) { ((ConsoleQueue*)queue)->collect_errors(); }
     void send(const ConsoleRequest* r);
+    void send_large(DSTORAGE_REQUEST d, Scatter s);
     void add_write(u64 base, u64 size, bool frames = false, bool via_linear = false);
     void finish_writes();
     bool auto_submit() const { return !(m_desc.options & QUEUE_OPTION_NO_AUTO_SUBMIT); }
@@ -560,7 +745,8 @@ class ConsoleQueue final : public IUnknown {
     }
 
     IDStorageQueue1* m_desktop;
-    u32 m_failures_logged = 0;
+    ConsolePriorityStats* m_stats; // under g_stats_lock
+    bool m_closed = false;
     ConsoleQueueDesc1 m_desc;
     u16 m_capacity;
     SRWLOCK m_lock = SRWLOCK_INIT;
@@ -568,12 +754,26 @@ class ConsoleQueue final : public IUnknown {
     PendingCommand* m_pending = nullptr;                    // grown up to m_capacity
     u32 m_pending_count = 0;
     u32 m_pending_allocated = 0;
-    MemSpan* m_writes = nullptr; // what the requests passed on since the last completion command write
+    MemSpan* m_writes = nullptr;    // what the requests passed on since the last completion command write
     bool* m_write_linear = nullptr; // VA span written via linear physical view (only flush taken pages)
     u32 m_write_count = 0;
     u32 m_write_capacity = 0;
     ID3D12Fence* m_fence = nullptr; // ours: released in the destructor; nullptr: event fallback
     u64 m_fence_value = 0;          // last signal value issued on m_fence; under m_lock only
+    // Title fences to signal, in order. From the CPU rather than by the desktop queue: the GPU's copies of
+    // what the requests wrote are updated before work waiting on the fence runs.
+    SRWLOCK m_signal_lock = SRWLOCK_INIT;
+    FenceSignal* m_signals = nullptr;
+    u32 m_signal_count = 0;
+    u32 m_signal_capacity = 0;
+    HANDLE m_signal_event; // m_fence got where the first one is due
+    HANDLE m_signal_wait;
+    // The title's error record and event. The desktop queue's count canceled requests as failures.
+    SRWLOCK m_error_lock = SRWLOCK_INIT;
+    ConsoleErrorRecord m_errors = {};
+    HANDLE m_error_event;
+    HANDLE m_desktop_error;
+    HANDLE m_error_wait;
     volatile long m_refs = 1;
 };
 
@@ -602,16 +802,32 @@ void ConsoleQueue::enqueue(const PendingCommand& c) {
 
 // The pending commands go to the desktop queue, in order, and it is submitted.
 void ConsoleQueue::process_locked() {
+    if (m_closed) {
+        drop_pending();
+        return;
+    }
+    ConsolePriorityStats sent = {};
+    u32 decompressions = 0;
     for (u32 i = 0; i < m_pending_count; i++) {
         const PendingCommand& c = m_pending[i];
         switch (c.type) {
         case PENDING_REQUEST:
+            sent.total_requests++;
+            sent.total_source_bytes += c.request.source_size;
+            sent.total_destination_bytes += c.request.destination_size;
+            decompressions += (c.request.options & (OPT_ZLIB | OPT_BCPACK_MASK << OPT_BCPACK_SHIFT)) != 0;
             if (!c.canceled)
                 send(&c.request);
             break;
         case PENDING_STATUS:
+            sent.total_statuses++;
             finish_writes();
             m_desktop->EnqueueStatus(c.status.array, c.status.index);
+            break;
+        case PENDING_SIGNAL:
+            sent.total_signals++;
+            finish_writes();
+            send_signal(c.signal);
             break;
         case PENDING_EVENT:
             finish_writes();
@@ -623,6 +839,90 @@ void ConsoleQueue::process_locked() {
     m_pending_count = 0;
     m_desktop->Submit();
     WakeAllConditionVariable(&m_drained);
+
+    AcquireSRWLockExclusive(&g_stats_lock);
+    m_stats->total_statuses += sent.total_statuses;
+    m_stats->total_signals += sent.total_signals;
+    m_stats->total_requests += sent.total_requests;
+    m_stats->total_source_bytes += sent.total_source_bytes;
+    m_stats->total_destination_bytes += sent.total_destination_bytes;
+    g_stats.total_decompressions += decompressions;
+    ReleaseSRWLockExclusive(&g_stats_lock);
+}
+
+// Forgets the commands that were never submitted. m_lock held.
+void ConsoleQueue::drop_pending() {
+    for (u32 i = 0; i < m_pending_count; i++) {
+        if (m_pending[i].type == PENDING_SIGNAL)
+            console_release(m_pending[i].signal.fence);
+    }
+    m_pending_count = 0;
+    WakeAllConditionVariable(&m_drained);
+}
+
+// Waits for the submitted commands, as on the console; the desktop queue aborts them.
+void ConsoleQueue::Close() {
+    AcquireSRWLockExclusive(&m_lock);
+    drop_pending();
+    if (m_closed) {
+        ReleaseSRWLockExclusive(&m_lock);
+        return;
+    }
+    m_closed = true;
+    HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!done)
+        FATAL("cannot create an event to close a queue with (%lu)", GetLastError());
+    m_desktop->EnqueueSetEvent(done);
+    m_desktop->Submit();
+    ReleaseSRWLockExclusive(&m_lock);
+    WaitForSingleObject(done, INFINITE);
+    CloseHandle(done);
+
+    UnregisterWaitEx(m_signal_wait, INVALID_HANDLE_VALUE); // once their callbacks are done
+    UnregisterWaitEx(m_error_wait, INVALID_HANDLE_VALUE);
+    deliver_signals();
+    collect_errors();
+    m_desktop->Close();
+    count_close(&m_stats->current_queues);
+}
+
+// m_lock held.
+void ConsoleQueue::send_signal(const FenceSignal& s) {
+    if (!m_fence) {
+        LOG_E("dstorage", "no fence to time a title's fence signal by; signal dropped");
+        console_release(s.fence);
+        return;
+    }
+    u64 after = ++m_fence_value;
+    AcquireSRWLockExclusive(&m_signal_lock);
+    if (m_signal_count == m_signal_capacity) {
+        u32 capacity = m_signal_capacity ? m_signal_capacity * 2 : 16;
+        FenceSignal* grown = (FenceSignal*)realloc(m_signals, capacity * sizeof(FenceSignal));
+        if (!grown)
+            FATAL("out of memory for fence signals");
+        m_signals = grown;
+        m_signal_capacity = capacity;
+    }
+    m_signals[m_signal_count++] = {s.fence, s.value, after};
+    if (m_signal_count == 1)
+        m_fence->SetEventOnCompletion(after, m_signal_event);
+    ReleaseSRWLockExclusive(&m_signal_lock);
+    m_desktop->EnqueueSignal(m_fence, after);
+}
+
+void ConsoleQueue::deliver_signals() {
+    AcquireSRWLockExclusive(&m_signal_lock);
+    u32 done = 0;
+    while (done < m_signal_count && device_fence_is_done(m_fence, m_signals[done].after)) {
+        console_fence_signal_cpu(m_signals[done].fence, m_signals[done].value);
+        console_release(m_signals[done].fence);
+        done++;
+    }
+    m_signal_count -= done;
+    memmove(m_signals, m_signals + done, m_signal_count * sizeof(FenceSignal));
+    if (done && m_signal_count)
+        m_fence->SetEventOnCompletion(m_signals[0].after, m_signal_event);
+    ReleaseSRWLockExclusive(&m_signal_lock);
 }
 
 void ConsoleQueue::add_write(u64 base, u64 size, bool frames, bool via_linear) {
@@ -656,8 +956,8 @@ void ConsoleQueue::finish_writes() {
         fence = m_fence;
         value = ++m_fence_value;
         fence->AddRef();
-        mem_expect_device_writes_polled(device_fence_is_done, device_fence_release, fence, value,
-                                        m_writes, m_write_count);
+        mem_expect_device_writes_polled(device_fence_is_done, device_fence_release, fence, value, m_writes,
+                                        m_write_count);
     } else if ((done = CreateEventW(nullptr, TRUE, FALSE, nullptr)) != nullptr) {
         mem_expect_device_writes(done, m_writes, m_write_count);
     } else {
@@ -796,14 +1096,28 @@ void ConsoleQueue::send(const ConsoleRequest* r) {
     // Scattered pages go through our decoder (see Scatter).
     bool ok = (scatter.pages ? scatter.staging != nullptr : destination != nullptr) &&
               (!(r->options & OPT_SOURCE_MEMORY) || source);
-    if (ok && (scatter.pages || scatter.gathered)) {
-        if (scatter.pages)
-            d.Destination.Memory.Buffer = scatter.staging;
-        else
-            scatter.staging = (u8*)destination; // what the decoder finds the request by
-        if (d.Options.CompressionFormat == DSTORAGE_COMPRESSION_FORMAT_NONE)
+    if (ok) {
+        // finish_writes() signals the next value after this request.
+        if (m_fence && d.Options.SourceType == DSTORAGE_REQUEST_SOURCE_FILE)
+            r->file->add_read(m_fence, m_fence_value + 1);
+        if (!scatter.pages)
+            scatter.staging = (u8*)destination;
+        scatter.key = scatter.staging;
+        scatter.key_size = 1;
+        scatter.size = r->destination_size;
+        scatter.parts = 1;
+        scatter.fence = m_fence;
+        scatter.fence_value = m_fence_value + 1;
+        d.Destination.Memory.Buffer = scatter.staging;
+        bool decoded = scatter.pages || scatter.gathered;
+        if (decoded && d.Options.CompressionFormat == DSTORAGE_COMPRESSION_FORMAT_NONE)
             d.Options.CompressionFormat = (DSTORAGE_COMPRESSION_FORMAT)FORMAT_COPY;
-        scatter_add(scatter);
+        if (r->source_size > DESKTOP_MAX_REQUEST || r->destination_size > DESKTOP_MAX_REQUEST) {
+            send_large(d, scatter);
+            return;
+        }
+        if (decoded)
+            scatter_add(scatter);
     }
     if (!ok) {
         // Page numbers that aren't frames, or no memory for a staging buffer. Keep the request in
@@ -828,17 +1142,71 @@ void ConsoleQueue::send(const ConsoleRequest* r) {
     m_desktop->EnqueueRequest(&d);
 }
 
-// Failures reach titles through status arrays (and error records, if they ask); new ones are logged
-// too. The queue's error event is set from the first failure on, so only then is the record read.
-void ConsoleQueue::log_failures() {
-    HANDLE error = m_desktop->GetErrorEvent();
-    if (!error || WaitForSingleObject(error, 0) != WAIT_OBJECT_0)
+// Sends `d`, which reads or writes more than a desktop request may, in parts: straight to its destination,
+// or if our decoder has work to do, to a buffer it decodes the whole from (see Scatter).
+void ConsoleQueue::send_large(DSTORAGE_REQUEST d, Scatter s) {
+    bool memory = d.Options.SourceType == DSTORAGE_REQUEST_SOURCE_MEMORY;
+    const u8* source = memory ? (const u8*)d.Source.Memory.Source : nullptr;
+    u64 file_offset = memory ? 0 : d.Source.File.Offset;
+    u32 size = memory ? d.Source.Memory.Size : d.Source.File.Size;
+    u8* destination = (u8*)d.Destination.Memory.Buffer;
+    if (d.Options.CompressionFormat != DSTORAGE_COMPRESSION_FORMAT_NONE) {
+        s.format = (u8)d.Options.CompressionFormat;
+        s.source_size = size;
+        if (memory) { // needs no fetching: a byte brings the decoder in
+            static const u8 k_byte = 0;
+            s.source = source;
+            source = &k_byte;
+            size = 1;
+        }
+        s.fetched = staging_alloc(size);
+        if (!s.fetched)
+            FATAL("out of memory for a request of %u bytes", size);
+        if (!memory)
+            s.source = s.fetched;
+        destination = s.fetched;
+        s.key = s.fetched;
+        s.key_size = size;
+        s.parts = (u32)(((u64)size + DESKTOP_MAX_REQUEST - 1) / DESKTOP_MAX_REQUEST);
+        scatter_add(s);
+        d.Options.CompressionFormat = (DSTORAGE_COMPRESSION_FORMAT)FORMAT_COPY;
+    } else if (size != d.UncompressedSize) {
+        m_desktop->EnqueueRequest(&d); // invalid: fails
         return;
+    }
+    for (u64 at = 0; at < size; at += DESKTOP_MAX_REQUEST) {
+        u32 part = size - at < DESKTOP_MAX_REQUEST ? (u32)(size - at) : DESKTOP_MAX_REQUEST;
+        if (memory) {
+            d.Source.Memory.Source = source + at;
+            d.Source.Memory.Size = part;
+        } else {
+            d.Source.File.Offset = file_offset + at;
+            d.Source.File.Size = part;
+        }
+        d.Destination.Memory.Buffer = destination + at;
+        d.Destination.Memory.Size = part;
+        d.UncompressedSize = part;
+        m_desktop->EnqueueRequest(&d);
+    }
+}
+
+// Takes the desktop queue's failures since the last time.
+void ConsoleQueue::collect_errors() {
+    AcquireSRWLockExclusive(&m_error_lock);
     DSTORAGE_ERROR_RECORD d;
     m_desktop->RetrieveErrorRecord(&d);
-    if (d.FailureCount <= m_failures_logged)
-        return;
-    m_failures_logged = d.FailureCount;
+    if (d.FailureCount && d.FirstFailure.HResult != HR_CANCELED) {
+        add_errors(d);
+        SetEvent(m_error_event);
+    }
+    ReleaseSRWLockExclusive(&m_error_lock);
+}
+
+// Logs failures and adds them to the title's record, which describes the first. m_error_lock held.
+void ConsoleQueue::add_errors(const DSTORAGE_ERROR_RECORD& d) {
+    AcquireSRWLockExclusive(&g_stats_lock);
+    g_stats.errors += d.FailureCount;
+    ReleaseSRWLockExclusive(&g_stats_lock);
     const DSTORAGE_REQUEST& req = d.FirstFailure.Request.Request;
     if (d.FirstFailure.CommandType == DSTORAGE_COMMAND_TYPE_REQUEST)
         LOG_W("dstorage", "%u requests failed; the first (0x%08lx): %s, %u bytes into %p", d.FailureCount,
@@ -848,19 +1216,17 @@ void ConsoleQueue::log_failures() {
     else
         LOG_W("dstorage", "%u commands failed; the first (0x%08lx) of type %d", d.FailureCount,
               (unsigned long)d.FirstFailure.HResult, d.FirstFailure.CommandType);
-}
 
-void ConsoleQueue::RetrieveErrorRecord(ConsoleErrorRecord* record) {
-    DSTORAGE_ERROR_RECORD d;
-    m_desktop->RetrieveErrorRecord(&d);
-    memset(record, 0, sizeof(*record));
-    record->failure_count = d.FailureCount;
-    record->first_failure.hr = d.FirstFailure.HResult;
-    record->first_failure.command_type = d.FirstFailure.CommandType;
+    m_errors.failure_count += d.FailureCount;
+    if (m_errors.failure_count != d.FailureCount)
+        return;
+    auto& first = m_errors.first_failure;
+    first.hr = d.FirstFailure.HResult;
+    first.command_type = d.FirstFailure.CommandType;
     switch (d.FirstFailure.CommandType) {
     case DSTORAGE_COMMAND_TYPE_REQUEST: {
-        const DSTORAGE_REQUEST& req = d.FirstFailure.Request.Request;
-        ConsoleErrorRequest& out = record->first_failure.request;
+        ConsoleErrorRequest& out = first.request;
+        out.options = console_options((u8)req.Options.CompressionFormat);
         out.destination = req.Destination.Memory.Buffer;
         out.destination_size = req.Destination.Memory.Size;
         memcpy(out.filename, d.FirstFailure.Request.Filename, sizeof(out.filename));
@@ -874,34 +1240,44 @@ void ConsoleQueue::RetrieveErrorRecord(ConsoleErrorRecord* record) {
         }
         out.cancellation_tag = req.CancellationTag;
         memcpy(out.name, d.FirstFailure.Request.RequestName, sizeof(out.name));
-        LOG_W("dstorage", "request failed (0x%08lx): %s", (unsigned long)d.FirstFailure.HResult, out.name);
         break;
     }
     case DSTORAGE_COMMAND_TYPE_STATUS:
         // The desktop status array can't be mapped back to the title's object; the index can.
-        record->first_failure.status.index = d.FirstFailure.Status.Index;
-        break;
-    case DSTORAGE_COMMAND_TYPE_SIGNAL:
-        record->first_failure.signal.fence = d.FirstFailure.Signal.Fence;
-        record->first_failure.signal.value = d.FirstFailure.Signal.Value;
+        first.status.index = d.FirstFailure.Status.Index;
         break;
     case DSTORAGE_COMMAND_TYPE_EVENT:
-        record->first_failure.event.handle = d.FirstFailure.Event.Handle;
+        first.event.handle = d.FirstFailure.Event.Handle;
         break;
     default:
         break;
     }
 }
 
+void ConsoleQueue::RetrieveErrorRecord(ConsoleErrorRecord* record) {
+    collect_errors(); // the title may have the failure from a status entry before the event's callback ran
+    AcquireSRWLockExclusive(&m_error_lock);
+    *record = m_errors;
+    memset(&m_errors, 0, sizeof(m_errors));
+    m_errors.first_failure.command_type = DSTORAGE_COMMAND_TYPE_NONE;
+    ResetEvent(m_error_event);
+    ReleaseSRWLockExclusive(&m_error_lock);
+}
+
 // --- decoding ------------------------------------------------------------------------------------
 
 static IDStorageCustomDecompressionQueue* g_decompression_queue = nullptr;
 
+struct Scratch {
+    u8* data;
+    u64 size;
+};
+
 // A decoder thread's own state: the inflater, and room for data between two decoding steps.
 struct Decoder {
     libdeflate_decompressor* inflater;
-    u8* scratch;
-    u64 scratch_size;
+    Scratch packed;     // inflated, but still BCPack
+    Scratch unswizzled; // decoded otherwise
 };
 
 // Inflates `src` into up to `capacity` bytes of `dst`; `*size` gets the inflated size. Zlib streams
@@ -925,14 +1301,14 @@ static HRESULT inflate(libdeflate_decompressor* d, const void* src, u64 src_size
     return S_OK;
 }
 
-static u8* decoder_scratch(Decoder* d, u64 size) {
-    if (size <= d->scratch_size)
-        return d->scratch;
-    u8* grown = (u8*)realloc(d->scratch, size);
+static u8* scratch_room(Scratch* s, u64 size) {
+    if (size <= s->size)
+        return s->data;
+    u8* grown = (u8*)realloc(s->data, size);
     if (!grown)
         return nullptr;
-    d->scratch = grown;
-    d->scratch_size = size;
+    s->data = grown;
+    s->size = size;
     return grown;
 }
 
@@ -943,7 +1319,7 @@ static HRESULT inflate_bcpack(Decoder* d, const DSTORAGE_CUSTOM_DECOMPRESSION_RE
                               u64* packed_size) {
     u64 capacity = req.DstSize > 4096 ? req.DstSize : 4096;
     for (u32 attempt = 0; attempt < 3; attempt++, capacity *= 2) {
-        u8* scratch = decoder_scratch(d, capacity);
+        u8* scratch = scratch_room(&d->packed, capacity);
         if (!scratch)
             return E_OUTOFMEMORY;
         size_t size = 0;
@@ -965,17 +1341,16 @@ static HRESULT decode_format(Decoder* d, const DSTORAGE_CUSTOM_DECOMPRESSION_REQ
     u8 format = (u8)req.CompressionFormat;
     if (format == FORMAT_UNSUPPORTED)
         return E_NOTIMPL;
-    if (format == FORMAT_COPY) {
-        if (req.SrcSize != req.DstSize)
-            return E_INVALIDARG;
-        memcpy(req.DstBuffer, req.SrcBuffer, req.DstSize);
-        return S_OK;
-    }
-    if (format & FORMAT_SWIZZLE_MASK) {
-        static volatile long logged = 0;
-        if (InterlockedIncrement(&logged) <= 8)
-            LOG_E("dstorage", "custom format 0x%02x (destination swizzling) is not implemented yet", format);
-        return E_NOTIMPL;
+    if (u32 swizzle = (format & FORMAT_SWIZZLE_MASK) >> FORMAT_SWIZZLE_SHIFT) {
+        DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST plain = req;
+        plain.CompressionFormat = (DSTORAGE_COMPRESSION_FORMAT)(format & ~FORMAT_SWIZZLE_MASK);
+        plain.DstBuffer = scratch_room(&d->unswizzled, req.DstSize);
+        if (!plain.DstBuffer)
+            return E_OUTOFMEMORY;
+        HRESULT hr = decode_format(d, plain);
+        if (SUCCEEDED(hr) && !dstorage_swizzle(swizzle, plain.DstBuffer, req.DstBuffer, req.DstSize))
+            hr = E_INVALIDARG;
+        return hr;
     }
     u32 bc_format = (format & FORMAT_BCPACK_MASK) >> FORMAT_BCPACK_SHIFT;
     if (bc_format) {
@@ -995,7 +1370,10 @@ static HRESULT decode_format(Decoder* d, const DSTORAGE_CUSTOM_DECOMPRESSION_REQ
     }
     if (format & FORMAT_ZLIB)
         return inflate(d->inflater, req.SrcBuffer, req.SrcSize, req.DstBuffer, req.DstSize);
-    return E_NOTIMPL;
+    if (req.SrcSize != req.DstSize)
+        return E_INVALIDARG;
+    memcpy(req.DstBuffer, req.SrcBuffer, req.DstSize);
+    return S_OK;
 }
 
 // Decodes a request; a scattered one is spread over its pages, before the request completes.
@@ -1004,18 +1382,23 @@ static HRESULT decode(Decoder* d, const DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST& r
     Scatter s;
     if (!scatter_take(req.DstBuffer, &s))
         return hr;
-    if (s.pages) {
-        if (SUCCEEDED(hr) && !copy_pages(s.pages, s.page_offset, s.size, s.staging, true))
-            hr = E_INVALIDARG;
-        VirtualFree(s.staging, 0, MEM_RELEASE); // the desktop queue is done with it
+    if (s.source) { // a large request's last part
+        DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST whole = req;
+        whole.CompressionFormat = (DSTORAGE_COMPRESSION_FORMAT)s.format;
+        whole.SrcBuffer = s.source;
+        whole.SrcSize = s.source_size;
+        whole.DstBuffer = s.staging;
+        whole.DstSize = s.size;
+        hr = decode_format(d, whole);
     }
-    if (s.gathered)
-        VirtualFree(s.gathered, 0, MEM_RELEASE);
+    if (s.pages && SUCCEEDED(hr) && !copy_pages(s.pages, s.page_offset, s.size, s.staging, true))
+        hr = E_INVALIDARG;
+    scatter_free(s); // the desktop queue is done with its buffers
     return hr;
 }
 
 static DWORD WINAPI decoder_thread(void*) {
-    Decoder decoder = {libdeflate_alloc_decompressor(), nullptr, 0};
+    Decoder decoder = {libdeflate_alloc_decompressor(), {}, {}};
     if (!decoder.inflater)
         FATAL("out of memory starting a DirectStorage decoder");
     HANDLE event = g_decompression_queue->GetEvent();
@@ -1031,6 +1414,8 @@ static DWORD WINAPI decoder_thread(void*) {
             for (UINT32 i = 0; i < count; i++) {
                 results[i].Id = requests[i].Id;
                 results[i].Result = decode(&decoder, requests[i]);
+                if (FAILED(results[i].Result))
+                    InterlockedIncrement(&g_stats.decompression_errors);
             }
             g_decompression_queue->SetRequestResults(count, results);
         }
@@ -1096,12 +1481,15 @@ class ConsoleFactory : public IUnknown {
     // Console core affinity has no desktop meaning; the host schedules DirectStorage's threads.
     virtual HRESULT SetCpuAffinity(UINT64 affinity) { return S_OK; }
     virtual void SetDebugFlags(UINT32 flags) { g_desktop_factory->SetDebugFlags(flags); }
-    virtual HRESULT SetStagingBufferSize(UINT32 size) {
-        return g_desktop_factory->SetStagingBufferSize(size);
-    }
+    // Sizes console memory only: a smaller desktop buffer would refuse requests the console takes.
+    virtual HRESULT SetStagingBufferSize(UINT32 size) { return S_OK; }
 
     // IDStorageFactoryX1
-    virtual void GetStats(void* stats) { memset(stats, 0, CONSOLE_STATS_SIZE); }
+    virtual void GetStats(ConsoleStats* stats) {
+        AcquireSRWLockShared(&g_stats_lock);
+        *stats = g_stats;
+        ReleaseSRWLockShared(&g_stats_lock);
+    }
 
     // IDStorageFactoryX2
     virtual HRESULT CreateQueue1(const ConsoleQueueDesc1* desc, REFIID iid, void** out) {
