@@ -689,6 +689,39 @@ static void test_pt_pin_batch() {
     pt_pin_batch_flush(&batch, count_unpin);
     CHECK(unpin_total == PT_PIN_CREDIT_MAX + 5);
 
+    // Lazy pt_pin_batch_init on uninitialized memory + hash-table backward-shift eviction integrity.
+    {
+        PtPinBatch lazy;
+        memset(&lazy, 0xA5, sizeof(lazy));
+        pt_pin_batch_init(&lazy);
+        CHECK(pt_pin_batch_find(&lazy, page0, PT_PAGE_SIZE) == PT_PIN_BATCH_SLOTS);
+        unpin_calls = 0;
+        unpin_total = 0;
+        const u32 total_spans = PT_PIN_BATCH_SLOTS + 40u;
+        for (u32 i = 0; i < total_spans; i++) {
+            u64 b = seg2 + (u64)i * PT_PAGE_SIZE;
+            pt_pin_batch_release(&lazy, b, PT_PAGE_SIZE, count_unpin);
+            // Every currently retained span [max(0, i+1-64) .. i] must remain findable after eviction.
+            u32 oldest = i + 1 > PT_PIN_BATCH_SLOTS ? (i + 1 - PT_PIN_BATCH_SLOTS) : 0;
+            CHECK(pt_pin_batch_find(&lazy, b, PT_PAGE_SIZE) < PT_PIN_BATCH_SLOTS);
+            if (oldest > 0)
+                CHECK(pt_pin_batch_find(&lazy, seg2 + (u64)(oldest - 1) * PT_PAGE_SIZE, PT_PAGE_SIZE) ==
+                      PT_PIN_BATCH_SLOTS);
+            CHECK(pt_pin_batch_find(&lazy, seg2 + (u64)oldest * PT_PAGE_SIZE, PT_PAGE_SIZE) <
+                  PT_PIN_BATCH_SLOTS);
+        }
+        CHECK(unpin_total == 40u);
+        pt_pin_batch_flush(&lazy, count_unpin);
+        CHECK(unpin_total == total_spans);
+        CHECK(pt_pin_batch_find(&lazy, seg2 + (u64)(total_spans - 1) * PT_PAGE_SIZE, PT_PAGE_SIZE) ==
+              PT_PIN_BATCH_SLOTS);
+        // Reuse after flush works cleanly.
+        pt_pin_batch_release(&lazy, page0, PT_PAGE_SIZE, count_unpin);
+        CHECK(pt_pin_batch_find(&lazy, page0, PT_PAGE_SIZE) == 0);
+        pt_pin_batch_flush(&lazy, count_unpin);
+        CHECK(unpin_total == total_spans + 1u);
+    }
+
     // Randomized 2,000-op stress loop against a real hierarchical l0/l1/l2 refcount model.
     s32* l0 = (s32*)calloc(PT_SEGMENT_PAGES, sizeof(s32));
     s32* l1 = (s32*)calloc(PT_VIEW_REF_L1_COUNT, sizeof(s32));

@@ -881,10 +881,17 @@ static bool try_write_native_buffer(const DescriptorSlot& slot, u64 address, u64
     bool pre_is_pt = false;
     u32 pre_gen = 0;
     if (base && translate_bytes) {
-        pre_gen = gpu_window_generation();
+        if (slot.visible_cpu.ptr)
+            pre_gen = gpu_window_generation();
         u64 sub_t0 = prof_enabled() ? prof_now_qpc() : 0;
-        have_translated =
-            gpu_translate(base, translate_bytes, access, &translated, &pre_is_pt, false, reads_window);
+        if (gpu_page_tables_classify_fast(base, translate_bytes, access, 0, &translated) ==
+            GPU_PT_FAST_READY) {
+            have_translated = true;
+            pre_is_pt = true;
+        } else {
+            have_translated =
+                gpu_translate(base, translate_bytes, access, &translated, &pre_is_pt, false, reads_window);
+        }
         if (sub_t0)
             prof_add_view_sub(1, prof_now_qpc() - sub_t0);
         if (!have_translated) {
@@ -908,7 +915,6 @@ static bool try_write_native_buffer(const DescriptorSlot& slot, u64 address, u64
 // A shader resource view the title made of buffer memory at `address`.
 static void write_title_buffer_srv(const DescriptorSlot& slot, u64 address,
                                    const D3D12_SHADER_RESOURCE_VIEW_DESC& d, bool reads_window = false) {
-    PtTrackedWrites tracked_writes; // stores through the view note eager units (gpu/eager_units.h)
     bool raw = (d.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0;
     u32 stride = d.Buffer.StructureByteStride;
     GpuAddress private_addr = {};
@@ -1124,7 +1130,6 @@ bool write_raw_buffer_view(u64 address, u64 bytes, GpuAccess access, bool reads_
 
 void native_buffer_view_key(u64 q0, u64 q1, ViewKey* key, ID3D12Resource** leased_out, u64* pt_base_out,
                             u64* pt_bytes_out) {
-    PtTrackedWrites tracked_writes; // stores through the view note eager units (gpu/eager_units.h)
     u64 base = q0 & NATIVE_CBV_ADDRESS_MASK;
     u32 stride = (u32)(q0 >> 48) & 0x3FFFu;
     u32 records = (u32)q1;
@@ -1132,12 +1137,16 @@ void native_buffer_view_key(u64 q0, u64 q1, ViewKey* key, ID3D12Resource** lease
     bool raw = stride == 0;
     u32 num_elems = raw ? (records / 4u) : records;
     bool is_uav = kind == NATIVE_BUF_KIND_UAV;
+    if (is_uav)
+        gpu_page_tables_tracked_writes(true);
     GpuAccess access = is_uav ? GPU_WRITE : GPU_READ;
     bool reads_window = kind == NATIVE_BUF_KIND_SRV_WIN;
     BufferViewPlan plan =
         title_buffer_plan(is_uav ? SHADOW_VIEW_UAV : SHADOW_VIEW_SRV, DXGI_FORMAT_UNKNOWN, stride, raw);
     BufferView v = buffer_view(base, 0, num_elems, DXGI_FORMAT_UNKNOWN, stride, raw, access, reads_window,
                                pt_base_out != nullptr && pt_bytes_out != nullptr);
+    if (is_uav)
+        gpu_page_tables_tracked_writes(false);
     ID3D12Resource* desktop = buffer_view_key(v, plan.kind, key);
     u32 bits[4];
     buffer_descriptor_bits(base, 0, num_elems, DXGI_FORMAT_UNKNOWN, stride, raw, desktop != nullptr, bits);
@@ -1508,14 +1517,18 @@ static void copy_range(ConsoleDevice* self, u64 dest, u64 src, u32 count, D3D12_
         return;
     if (dst_hint)
         *dst_hint = d.heap;
-    bool s_ok = src_hint ? console_descriptor_slots_hint(src, count, *src_hint, &s)
-                         : console_descriptor_slots(src, count, &s);
-    if (!s_ok)
+    ConsoleDescriptorHeap* use_src_hint = (src_hint && *src_hint) ? *src_hint : d.heap;
+    if (!console_descriptor_slots_hint(src, count, use_src_hint, &s))
         return;
     if (src_hint)
         *src_hint = s.heap;
     if (d.type != s.type) {
         LOG_E_ONCE("d3d12", "descriptor copy between heap types %d and %d", s.type, d.type);
+        return;
+    }
+    if (count == 1 &&
+        (d.type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || d.type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)) {
+        console_descriptor_copy_single(d, s);
         return;
     }
     if (d.type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV || d.type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV)
@@ -1604,14 +1617,14 @@ void WINAPI device_create_placed_raw_srv_x(ConsoleDevice* self, const D3D12_RESO
     DescriptorSlot slot;
     if (!resource_desc || !desc || !console_descriptor_slots(dest.ptr, 1, &slot))
         return;
-    D3D12_SHADER_RESOURCE_VIEW_DESC d = desc->view;
-    srv_cube_as_array(&d);
     if (resource_desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
-        d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+        desc->view.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
         bool reads_window = (resource_desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
         write_title_buffer_srv(slot, desc->location, desc->view, reads_window);
         return;
     }
+    D3D12_SHADER_RESOURCE_VIEW_DESC d = desc->view;
+    srv_cube_as_array(&d);
     ID3D12Resource* desktop = nullptr;
     ConsoleResource* texture = nullptr;
     u32 bits[8] = {};

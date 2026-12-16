@@ -1,5 +1,7 @@
 #pragma once
 
+#include <string.h>
+
 #include "common/types.h"
 
 // The GPU page tables' entries (gpu/page_tables.h) and how many of them map each tile of video memory.
@@ -279,9 +281,13 @@ inline u16 pt_subpage_mask_4k(u64 page_va, u64 req_va, u64 req_size) {
 // transfers pending unpins directly to matching acquires with zero atomics, and pre-acquires a small
 // credit batch on repeat hits to the same single-page span. Entries always match exact page-aligned
 // (base, bytes) spans so the hierarchical l0/l1/l2 refcount tree stays exact.
-#define PT_PIN_BATCH_SLOTS  16u
+#define PT_PIN_BATCH_SLOTS  64u
+#define PT_PIN_BATCH_HASH   128u
 #define PT_PIN_BULK_ACQUIRE 16u
 #define PT_PIN_CREDIT_MAX   4096u
+static_assert(PT_PIN_BATCH_SLOTS < 256u && (PT_PIN_BATCH_HASH & (PT_PIN_BATCH_HASH - 1)) == 0 &&
+                  PT_PIN_BATCH_HASH >= PT_PIN_BATCH_SLOTS * 2,
+              "PtPinBatch hash table must be power-of-two with <= 50% load factor");
 
 struct PtPinBatchEntry {
     u64 base;
@@ -291,14 +297,68 @@ struct PtPinBatchEntry {
 
 struct PtPinBatch {
     PtPinBatchEntry entries[PT_PIN_BATCH_SLOTS];
+    u8 hash[PT_PIN_BATCH_HASH]; // 1-based entry index (0: empty), cleared lazily on first insert
     u32 count;
     u32 evict;
+    bool hash_ready;
 };
 
+inline void pt_pin_batch_init(PtPinBatch* b) {
+    b->count = 0;
+    b->evict = 0;
+    b->hash_ready = false;
+}
+
+inline u32 pt_pin_batch_hash_idx(u64 pbase, u64 pbytes) {
+    u64 h = ((pbase >> PT_PAGE_SHIFT) ^ ((pbytes >> PT_PAGE_SHIFT) * 0x517cc1b727220a95ull)) *
+            0x9E3779B97F4A7C15ull;
+    return (u32)(h >> 57) & (PT_PIN_BATCH_HASH - 1);
+}
+
+inline void pt_pin_batch_hash_insert(PtPinBatch* b, u64 pbase, u64 pbytes, u32 slot) {
+    if (!b->hash_ready) {
+        memset(b->hash, 0, sizeof(b->hash));
+        b->hash_ready = true;
+    }
+    u32 h = pt_pin_batch_hash_idx(pbase, pbytes);
+    while (b->hash[h] != 0)
+        h = (h + 1) & (PT_PIN_BATCH_HASH - 1);
+    b->hash[h] = (u8)(slot + 1);
+}
+
+inline void pt_pin_batch_hash_erase(PtPinBatch* b, u64 pbase, u64 pbytes, u32 slot) {
+    if (!b->hash_ready)
+        return;
+    u8 target = (u8)(slot + 1);
+    u32 h = pt_pin_batch_hash_idx(pbase, pbytes);
+    while (b->hash[h] != target) {
+        if (b->hash[h] == 0)
+            return;
+        h = (h + 1) & (PT_PIN_BATCH_HASH - 1);
+    }
+    u32 hole = h;
+    u32 cur = (hole + 1) & (PT_PIN_BATCH_HASH - 1);
+    while (b->hash[cur] != 0) {
+        u32 idx = (u32)b->hash[cur] - 1;
+        u32 ideal = pt_pin_batch_hash_idx(b->entries[idx].base, b->entries[idx].bytes);
+        if (((cur - ideal) & (PT_PIN_BATCH_HASH - 1)) >= ((cur - hole) & (PT_PIN_BATCH_HASH - 1))) {
+            b->hash[hole] = b->hash[cur];
+            hole = cur;
+        }
+        cur = (cur + 1) & (PT_PIN_BATCH_HASH - 1);
+    }
+    b->hash[hole] = 0;
+}
+
 inline u32 pt_pin_batch_find(const PtPinBatch* b, u64 pbase, u64 pbytes) {
-    for (u32 i = 0; i < b->count; i++) {
-        if (b->entries[i].base == pbase && b->entries[i].bytes == pbytes)
-            return i;
+    if (!b->count || !b->hash_ready)
+        return PT_PIN_BATCH_SLOTS;
+    u32 h = pt_pin_batch_hash_idx(pbase, pbytes);
+    while (b->hash[h] != 0) {
+        u32 idx = (u32)b->hash[h] - 1;
+        if (b->entries[idx].base == pbase && b->entries[idx].bytes == pbytes)
+            return idx;
+        h = (h + 1) & (PT_PIN_BATCH_HASH - 1);
     }
     return PT_PIN_BATCH_SLOTS;
 }
@@ -317,6 +377,7 @@ template <typename UnpinFn> inline void pt_pin_batch_flush(PtPinBatch* b, UnpinF
     }
     b->count = 0;
     b->evict = 0;
+    b->hash_ready = false;
 }
 
 template <typename UnpinFn>
@@ -348,8 +409,10 @@ inline void pt_pin_batch_release(PtPinBatch* b, u64 pbase, u64 pbytes, UnpinFn&&
             if (b->entries[slot].credits)
                 unpin(b->entries[slot].base, b->entries[slot].bytes, b->entries[slot].credits);
         }
+        pt_pin_batch_hash_erase(b, b->entries[slot].base, b->entries[slot].bytes, slot);
     }
     b->entries[slot] = {pbase, pbytes, 1};
+    pt_pin_batch_hash_insert(b, pbase, pbytes, slot);
 }
 
 template <typename UnpinFn>
@@ -389,12 +452,14 @@ inline void pt_pin_batch_note_acquired(PtPinBatch* b, u64 pbase, u64 pbytes, u32
             if (b->entries[slot].credits)
                 unpin(b->entries[slot].base, b->entries[slot].bytes, b->entries[slot].credits);
         }
+        pt_pin_batch_hash_erase(b, b->entries[slot].base, b->entries[slot].bytes, slot);
     }
     if (extra_credits > PT_PIN_CREDIT_MAX) {
         unpin(pbase, pbytes, extra_credits - PT_PIN_CREDIT_MAX);
         extra_credits = PT_PIN_CREDIT_MAX;
     }
     b->entries[slot] = {pbase, pbytes, extra_credits};
+    pt_pin_batch_hash_insert(b, pbase, pbytes, slot);
 }
 
 // Whether pending unmapped-tile returns need flush_locked() now (either the in-flight readback

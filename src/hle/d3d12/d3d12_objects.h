@@ -973,6 +973,11 @@ void console_descriptor_write_native_buffer(const DescriptorSlot& slot, u64 q0, 
 // without copying into dest.cpu.
 void console_descriptor_copy_records(const DescriptorSlot& dest, const DescriptorSlot& src, u32 count);
 
+// Fused single-slot descriptor copy (CBV_SRV_UAV / SAMPLER): copies console bytes (skipping identical
+// writes), updates heap->records, and publishes to shader-visible/shadow/native in one pass without
+// re-reading or re-decoding the slot.
+void console_descriptor_copy_single(const DescriptorSlot& dest, const DescriptorSlot& src);
+
 // Ages view records (frees those nothing used for a while); cheap when there is nothing to do. Called
 // with each submission, with no lock held.
 void console_descriptor_tick();
