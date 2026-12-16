@@ -3830,6 +3830,210 @@ static void test_directional_in_flight_stripes() {
     CHECK(mem_release(fault_buf));
 }
 
+struct CoalesceRaceArg {
+    u8* buf;
+    u32 pages;
+    u32 client;
+    bool reverse;
+    volatile long* stop;
+};
+
+static DWORD WINAPI coalesce_race_thread(void* ctx) {
+    CoalesceRaceArg* a = (CoalesceRaceArg*)ctx;
+    u32 iter = 0;
+    while (InterlockedCompareExchange(a->stop, 0, 0) == 0) {
+        if (a->reverse) {
+            for (u32 p = a->pages; p > 0; p--) {
+                u32 idx = p - 1;
+                if ((idx & 3u) == (iter & 3u))
+                    *(volatile u64*)(a->buf + (u64)idx * PAGE) = (u64)iter + idx;
+            }
+            mem_unwatch_writes(a->buf, (u64)a->pages * PAGE, a->client);
+        } else {
+            MemWatchTakeOp ops[64];
+            u32 n = a->pages < ARRAY_COUNT(ops) ? a->pages : (u32)ARRAY_COUNT(ops);
+            for (u32 i = 0; i < n; i++)
+                ops[i] = {a->buf + (u64)i * PAGE, PAGE, true, false};
+            mem_watch_and_take_batch(ops, n, a->client, nullptr);
+            mem_watch_writes(a->buf, (u64)a->pages * PAGE, a->client);
+        }
+        iter++;
+    }
+    return 0;
+}
+
+// Verifies cross-stripe VirtualProtect coalescing (ascending lock hierarchy), O(1) doubly-linked
+// watch index removal across hash rehashes, sharded fault-audit counts, and 64 KiB word-batch
+// count/sync fast paths including mixed taken/watched sub-pages.
+static void test_tracking_coalesce_and_index() {
+    const u32 kClientA = 0x54434F31u;
+    const u32 kClientB = 0x54434F32u;
+    u32 errors_before = log_error_count();
+
+    // 1. Cross-stripe coalescing, 4 MiB chunk splitting & multi-thread race stress (5 MiB = 80 pages across
+    // 10 x 512 KiB stripes).
+    {
+        const u32 pages = 80;
+        MemAddressLimits limits = {};
+        u8* buf = (u8*)mem_alloc_virtual(nullptr, (u64)pages * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE,
+                                         limits, MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS, 0);
+        CHECK(buf != nullptr);
+        if (buf) {
+            mem_prepare(buf, (u64)pages * PAGE);
+            memset(buf, 0, (u64)pages * PAGE);
+
+            // Contiguous multi-stripe batch watch (spans 10 stripes -> coalesced & split across
+            // MAX_COALESCE_CHUNK).
+            MemWatchTakeOp ops[80];
+            for (u32 i = 0; i < pages; i++)
+                ops[i] = {buf + (u64)i * PAGE, PAGE, true, false};
+            mem_watch_and_take_batch(ops, pages, kClientA, nullptr);
+            for (u32 i = 0; i < pages; i++)
+                CHECK(!page_writable(buf + (u64)i * PAGE));
+
+            // Concurrent multi-stripe tighten + reverse-order fault/unwatch stress (must not deadlock).
+            volatile long stop = 0;
+            CoalesceRaceArg a1 = {buf, pages, kClientA, false, &stop};
+            CoalesceRaceArg a2 = {buf, pages, kClientB, false, &stop};
+            CoalesceRaceArg a3 = {buf, pages, kClientA, true, &stop};
+            HANDLE h1 = CreateThread(nullptr, 0, coalesce_race_thread, &a1, 0, nullptr);
+            HANDLE h2 = CreateThread(nullptr, 0, coalesce_race_thread, &a2, 0, nullptr);
+            HANDLE h3 = CreateThread(nullptr, 0, coalesce_race_thread, &a3, 0, nullptr);
+            CHECK(h1 && h2 && h3);
+            Sleep(120);
+            InterlockedExchange(&stop, 1);
+            if (h1) {
+                WaitForSingleObject(h1, INFINITE);
+                CloseHandle(h1);
+            }
+            if (h2) {
+                WaitForSingleObject(h2, INFINITE);
+                CloseHandle(h2);
+            }
+            if (h3) {
+                WaitForSingleObject(h3, INFINITE);
+                CloseHandle(h3);
+            }
+
+            mem_end_write_watches(buf, (u64)pages * PAGE);
+            mem_unwatch_writes(buf, (u64)pages * PAGE, kClientA);
+            mem_unwatch_writes(buf, (u64)pages * PAGE, kClientB);
+            for (u32 i = 0; i < pages; i++)
+                CHECK(page_writable(buf + (u64)i * PAGE));
+            CHECK(mem_release(buf));
+        }
+    }
+
+    // 2. Doubly-linked watch index integrity across rehashes (4,500 4 KiB watches across 18 x 1 MiB buckets).
+    {
+        const u32 count = 4500;
+        const u64 host_page = 4096;
+        const u64 bytes = ALIGN_UP((u64)count * host_page, PAGE);
+        MemAddressLimits limits = {};
+        u8* buf = (u8*)mem_alloc_virtual(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, limits,
+                                         MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS, 0);
+        CHECK(buf != nullptr);
+        if (buf) {
+            mem_prepare(buf, bytes);
+            memset(buf, 0, bytes);
+            MemAuditSnapshot snap_before = {}, snap_after = {};
+            CHECK(mem_audit_snapshot(&snap_before, true));
+
+            // Arm 4,500 distinct 4 KiB watches to exercise watch_capacity growth and chained granule/VA
+            // buckets.
+            MemWatchTakeOp batch[256];
+            for (u32 base_i = 0; base_i < count; base_i += 256) {
+                u32 n = count - base_i < 256 ? count - base_i : 256;
+                for (u32 k = 0; k < n; k++)
+                    batch[k] = {buf + (u64)(base_i + k) * host_page, host_page, true, false};
+                mem_watch_and_take_batch(batch, n, kClientA, nullptr);
+            }
+            CHECK(mem_write_watch_armed(buf, host_page, kClientA));
+            CHECK(mem_write_watch_armed(buf + (u64)(count - 1) * host_page, host_page, kClientA));
+
+            // Interleaved removal: unwatch i%3==0 (middle/head/tail mix), CPU-fault i%3==1, keep i%3==2.
+            for (u32 i = 0; i < count; i++) {
+                u8* p = buf + (u64)i * host_page;
+                if (i % 3 == 0) {
+                    mem_unwatch_writes(p, host_page, kClientA);
+                } else if (i % 3 == 1) {
+                    *(volatile u32*)p = i + 1;
+                }
+            }
+            for (u32 i = 0; i < count; i++) {
+                u8* p = buf + (u64)i * host_page;
+                bool expect_armed = (i % 3 == 2);
+                CHECK(mem_write_watch_armed(p, host_page, kClientA) == expect_armed);
+                CHECK(page_writable(p) == !expect_armed);
+            }
+
+            // End remaining watches in bulk and verify every page is writable again.
+            mem_end_write_watches(buf, bytes);
+            for (u32 i = 0; i < count; i++) {
+                u8* p = buf + (u64)i * host_page;
+                CHECK(!mem_write_watch_armed(p, host_page, kClientA));
+                CHECK(page_writable(p));
+            }
+
+            CHECK(mem_audit_snapshot(&snap_after, true));
+            u64 cat_tot = 0, out_tot = 0, cath_tot = 0, outh_tot = 0;
+            for (u32 i = 0; i != MEM_AUDIT_CATEGORY_COUNT; i++) {
+                cat_tot += snap_after.cat[i];
+                cath_tot += snap_after.cat_handled[i];
+            }
+            for (u32 i = 0; i != 5; i++) {
+                out_tot += snap_after.outcome[i];
+                outh_tot += snap_after.outcome_handled[i];
+            }
+            CHECK(cat_tot == out_tot && cath_tot == outh_tot);
+            CHECK(snap_after.outcome_handled[3] >= count / 3); // tracked write faults
+            CHECK(mem_release(buf));
+        }
+    }
+
+    // 3. 64 KiB word-batch fast paths + stacked watches + mixed taken/watched sub-page fallback.
+    {
+        MemAddressLimits limits = {};
+        u8* buf = (u8*)mem_alloc_virtual(nullptr, PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, limits,
+                                         MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS, 0);
+        CHECK(buf != nullptr);
+        if (buf) {
+            mem_prepare(buf, PAGE);
+            memset(buf, 0, PAGE);
+
+            // Single 64 KiB 0 -> 1 -> 0 fast path.
+            mem_watch_writes(buf, PAGE, kClientA);
+            CHECK(!page_writable(buf));
+            mem_unwatch_writes(buf, PAGE, kClientA);
+            CHECK(page_writable(buf));
+
+            // Stacked dual-client 0 -> 1 -> 2 -> 1 -> 0 (must stay RO until second client unwatches).
+            mem_watch_writes(buf, PAGE, kClientA);
+            mem_watch_writes(buf, PAGE, kClientB);
+            CHECK(!page_writable(buf));
+            mem_unwatch_writes(buf, PAGE, kClientA);
+            CHECK(!page_writable(buf));
+            mem_unwatch_writes(buf, PAGE, kClientB);
+            CHECK(page_writable(buf));
+
+            // Mixed 4 KiB taken + 64 KiB watched: write to untaken sub-page ends watch, taken stays NOACCESS.
+            mem_watch_writes(buf, PAGE, kClientA);
+            CHECK(mem_take_pages(buf + 4096, 4096));
+            *(volatile u32*)(buf + 8192) = 0x55AAu;
+            CHECK(page_writable(buf));
+            CHECK(page_writable(buf + 8192));
+            CHECK(!page_writable(buf + 4096));
+            MEMORY_BASIC_INFORMATION mbi = {};
+            CHECK(VirtualQuery(buf + 4096, &mbi, sizeof(mbi)) && (mbi.Protect & 0xFF) == PAGE_NOACCESS);
+            mem_give_pages(buf + 4096, 4096);
+            CHECK(page_writable(buf + 4096));
+            CHECK(mem_release(buf));
+        }
+    }
+
+    CHECK(log_error_count() == errors_before);
+}
+
 void test_xapu_decode();
 void test_xapu_convert();
 void test_xdsp();
@@ -3934,6 +4138,7 @@ int main(int argc, char** argv) {
     test_backing_alias_preserves_watch();
     test_concurrent_write_watches();
     test_directional_in_flight_stripes();
+    test_tracking_coalesce_and_index();
     test_device_writes();
     test_shared_tiles();
     test_tile_classes();
